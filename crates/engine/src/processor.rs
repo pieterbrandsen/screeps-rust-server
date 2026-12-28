@@ -461,6 +461,12 @@ pub fn process_room(ctx: &TickCtx, room: RoomIdx, prev: &Arc<RoomSnapshot>, inte
     out
 }
 
+/// Headless simulation fast path: runs identical Screeps game rules and object updates, skipping
+/// viewer/client-only JSON (`map_view`, `event_log`, `d.json()` pre-warming) and cross-room index diffs.
+pub fn process_room_headless(ctx: &TickCtx, room: RoomIdx, prev: &Arc<RoomSnapshot>, intents: crate::intents::RoomIntents) -> RoomResult {
+    run_room_opts(ctx, room, ctx.terrain.get(room), prev, intents, OBJECT_TICKS, true)
+}
+
 /// P4 (§5.5): in RoomIdx order, ids/seq for inserts, install snapshots, user ops, indexes/presence,
 /// activations (T+1), notifications, history; then a second pass for `foreign_inserts`.
 pub fn install(w: &mut World, results: Vec<RoomResult>) {
@@ -586,6 +592,7 @@ pub struct RoomScope<'a> {
     pub keepers: Vec<live::O>,
     pub invaders: Vec<live::O>,
     pub invader_core: Option<live::O>,
+    pub has_portals: bool,
     pub objects_to_history: Vec<live::O>,
     pub movement: intents::movement::Movement,
     /// Room stream, seeded on first draw.
@@ -660,13 +667,17 @@ const INVADER_ID: &str = "2";
 
 /// `process_room` with an explicit tick table, so tests can stand in fakes for other packages' stubs.
 pub(crate) fn run_room<'a>(ctx: &'a TickCtx<'a>, room: RoomIdx, terrain: &'a RoomTerrain, prev: &RoomSnapshot, intents: RoomIntents, ticks: &[(&str, TickFn)]) -> RoomResult {
-    let started = std::time::Instant::now();
+    run_room_opts(ctx, room, terrain, prev, intents, ticks, false)
+}
+
+fn run_room_opts<'a>(ctx: &'a TickCtx<'a>, room: RoomIdx, terrain: &'a RoomTerrain, prev: &RoomSnapshot, intents: RoomIntents, ticks: &[(&str, TickFn)], headless: bool) -> RoomResult {
+    let started = if headless { None } else { Some(std::time::Instant::now()) };
     let mut scope = load(ctx, room, terrain, prev);
     // oldRoomInfo = _.clone(roomInfo): shallow.
     let old_room_info = O::new();
     live::assign(&old_room_info, &scope.room_info);
     let mut out = match run_steps(&mut scope, intents, ticks) {
-        Ok(activate) => save(scope, prev, &old_room_info, activate),
+        Ok(activate) => save_opts(scope, prev, &old_room_info, activate, headless),
         Err(e) => {
             // PROC-ERROR / COMPAT-CRASH-ROOM: every buffered write is dropped, no activation; fire-and-forget
             // notifications and stats stay.
@@ -677,7 +688,9 @@ pub(crate) fn run_room<'a>(ctx: &'a TickCtx<'a>, room: RoomIdx, terrain: &'a Roo
             out
         }
     };
-    out.cost_ns = started.elapsed().as_nanos().min(u32::MAX as u128) as u32;
+    if let Some(s) = started {
+        out.cost_ns = s.elapsed().as_nanos().min(u32::MAX as u128) as u32;
+    }
     out
 }
 
@@ -725,6 +738,7 @@ fn load<'a>(ctx: &'a TickCtx<'a>, room: RoomIdx, terrain: &'a RoomTerrain, prev:
         keepers: Vec::new(),
         invaders: Vec::new(),
         invader_core: None,
+        has_portals: false,
         objects_to_history: Vec::new(),
         movement: Default::default(),
         rng: policy::room_stream(ctx.seed, ctx.time, room_name),
@@ -884,7 +898,11 @@ fn run_steps(scope: &mut RoomScope, intents: RoomIntents, ticks: &[(&str, TickFn
     }
 
     // PROC-TICK-LOOP (processor.js:342-483).
-    let kinds: Vec<K> = ticks.iter().map(|(t, _)| K::named(t)).collect();
+    let kinds: Vec<K> = if std::ptr::eq(ticks.as_ptr(), OBJECT_TICKS.as_ptr()) {
+        Vec::new()
+    } else {
+        ticks.iter().map(|(t, _)| K::named(t)).collect()
+    };
     let quiet_ok = std::ptr::eq(ticks.as_ptr(), OBJECT_TICKS.as_ptr()) && !ctx.config.history && ctx.hooks.object_ticks.is_empty() && ctx.hooks.post_object.is_empty();
     let mut quiet = Quiet { time: scope.game_time as f64, level: V::Undef, wall_hits_max: 0.0, rampart_hits_max: 0.0 };
     for slot in scope.room_objects.key_order() {
@@ -1070,6 +1088,9 @@ fn prescan(scope: &mut RoomScope, object: &O, game_time: &V, activate: &mut bool
     }
     if kind == K::Tombstone || kind == K::Portal {
         *activate = true;
+        if kind == K::Portal {
+            scope.has_portals = true;
+        }
     }
     // `hasNewbieWalls` (constructedWall with decayTime and user) is computed but never used.
     if kind == K::Extension {
@@ -1169,29 +1190,50 @@ pub(crate) fn js_key_order<'k>(keys: impl Iterator<Item = &'k str>) -> Vec<usize
 fn dispatch_intents(object: &O, object_intents: &V, user: Option<UserIdx>, scope: &mut RoomScope) -> Result<(), Crash> {
     let ctx = scope.ctx;
     let ty = object.get(atom!("type"));
-    for &(t, name, f) in OBJECT_INTENTS {
-        if !eq_str(&ty, t) {
-            continue;
+    let kind = K::of(&ty);
+    // Direct jump table instead of scanning all 14 OBJECT_INTENTS entries and calling Atom::intern() per object.
+    match kind {
+        K::Creep => intents::creeps::intents::run(object, object_intents, scope)?,
+        K::PowerCreep => intents::power_creeps::intents::run(object, object_intents, scope)?,
+        K::Link => intents::links::intents::run(object, object_intents, scope)?,
+        K::Tower => intents::towers::intents::run(object, object_intents, scope)?,
+        K::Lab => intents::labs::intents::run(object, object_intents, scope)?,
+        K::Spawn => intents::spawns::intents::run(object, object_intents, scope)?,
+        K::Rampart => {
+            let intent = prop(object_intents, Atom::intern("setPublic"))?;
+            if truthy(&intent) { intents::ramparts::set_public::run(object, &intent, scope)?; }
         }
-        match name {
-            None => f(object, object_intents, scope)?,
-            Some(n) => {
-                let intent = prop(object_intents, Atom::intern(n))?;
-                if truthy(&intent) {
-                    f(object, &intent, scope)?;
-                }
+        K::Terminal => {
+            let intent = prop(object_intents, Atom::intern("send"))?;
+            if truthy(&intent) { intents::terminal::send::run(object, &intent, scope)?; }
+        }
+        K::Nuker => {
+            let intent = prop(object_intents, Atom::intern("launchNuke"))?;
+            if truthy(&intent) { intents::nukers::launch_nuke::run(object, &intent, scope)?; }
+        }
+        K::PowerSpawn => intents::power_spawns::intents::run(object, object_intents, scope)?,
+        K::InvaderCore => intents::invader_core::intents::run(object, object_intents, scope)?,
+        K::Factory => {
+            let intent = prop(object_intents, Atom::intern("produce"))?;
+            if truthy(&intent) { intents::factories::produce::run(object, &intent, scope)?; }
+        }
+        K::Controller => {
+            let unclaim = prop(object_intents, Atom::intern("unclaim"))?;
+            if truthy(&unclaim) { intents::controllers::unclaim::run(object, &unclaim, scope)?; }
+            let safe = prop(object_intents, Atom::intern("activateSafeMode"))?;
+            if truthy(&safe) { intents::controllers::activate_safe_mode::run(object, &safe, scope)?; }
+        }
+        K::Observer => {
+            let observe = prop(object_intents, atom!("observeRoom"))?;
+            if truthy(&observe) {
+                object.set(atom!("observeRoom"), prop(&observe, atom!("roomName"))?);
             }
         }
-    }
-    if eq_str(&ty, "observer") {
-        let observe = prop(object_intents, atom!("observeRoom"))?;
-        if truthy(&observe) {
-            object.set(atom!("observeRoom"), prop(&observe, atom!("roomName"))?);
-        }
+        _ => {}
     }
     // INT-NOTIFY-ATTACKED.
     let notify = prop(object_intents, atom!("notifyWhenAttacked"))?;
-    if truthy(&notify) && (crate::utils::construction_cost(&ty).is_some() || eq_str(&ty, "creep") || eq_str(&ty, "powerCreep")) {
+    if truthy(&notify) && (crate::utils::construction_cost(&ty).is_some() || kind == K::Creep || kind == K::PowerCreep) {
         let enabled = truthy(&prop(&notify, atom!("enabled"))?);
         scope.bulk.update(Target::Obj(object), &obj! { "notifyWhenAttacked" => V::Bool(enabled) })?;
     }
@@ -1222,6 +1264,38 @@ fn tick_object(object: &O, game_time: &V, ticks: &[(&str, TickFn)], kinds: &[K],
             if eq_str(&ty, t) {
                 f(object, scope)?;
             }
+        }
+    } else if std::ptr::eq(ticks.as_ptr(), OBJECT_TICKS.as_ptr()) {
+        // Direct jump table matching OBJECT_TICKS order with zero linear scan.
+        match kind {
+            K::InvaderCore => intents::invader_core::tick::tick(object, scope)?,
+            K::Energy => intents::energy::tick::tick(object, scope)?,
+            K::Source => intents::sources::tick::tick(object, scope)?,
+            K::Deposit => intents::deposits::tick::tick(object, scope)?,
+            K::Mineral => intents::minerals::tick::tick(object, scope)?,
+            K::Creep => intents::creeps::tick::tick(object, scope)?,
+            K::PowerCreep => intents::power_creeps::tick::tick(object, scope)?,
+            K::Spawn => intents::spawns::tick::tick(object, scope)?,
+            K::Rampart => intents::ramparts::tick::tick(object, scope)?,
+            K::Extension => intents::extensions::tick::tick(object, scope)?,
+            K::Road => intents::roads::tick::tick(object, scope)?,
+            K::ConstructionSite => intents::construction_sites::tick::tick(object, scope)?,
+            K::KeeperLair => intents::keeper_lairs::tick::tick(object, scope)?,
+            K::Portal => intents::portals::tick::tick(object, scope)?,
+            K::ConstructedWall => intents::constructed_walls::tick::tick(object, scope)?,
+            K::Link => intents::links::tick::tick(object, scope)?,
+            K::Extractor => intents::extractors::tick::tick(object, scope)?,
+            K::Tower => intents::towers::tick::tick(object, scope)?,
+            K::Controller => intents::controllers::tick::tick(object, scope)?,
+            K::Lab => intents::labs::tick::tick(object, scope)?,
+            K::Container => intents::containers::tick::tick(object, scope)?,
+            K::Terminal => intents::terminal::tick::tick(object, scope)?,
+            K::Tombstone => intents::tombstones::tick::tick(object, scope)?,
+            K::Ruin => intents::ruins::tick::tick(object, scope)?,
+            K::Factory => intents::factories::tick::tick(object, scope)?,
+            K::Nuke => intents::nukes::tick::tick(object, scope)?,
+            K::Storage => intents::storages::tick::tick(object, scope)?,
+            _ => {}
         }
     } else {
         for (i, k) in kinds.iter().enumerate() {
@@ -1318,13 +1392,13 @@ fn tick_object(object: &O, game_time: &V, ticks: &[(&str, TickFn)], kinds: &[K],
 }
 
 /// processor.js:493-518: execute the writers, event log, map view, activation, roomInfo.
-fn save(scope: RoomScope, prev: &RoomSnapshot, old_room_info: &O, mut activate: bool) -> RoomResult {
+fn save_opts(scope: RoomScope, prev: &RoomSnapshot, old_room_info: &O, mut activate: bool, headless: bool) -> RoomResult {
     let RoomScope { ctx, room_objects, room_info, bulk, bulk_users, bulk_flags, event_log, map_view, objects_to_history, mut out, .. } = scope;
-    let map_view = map_view.to_json();
+    let map_view = if headless { String::new() } else { map_view.to_json() };
     let object_ops = bulk.execute();
     out.user_ops = bulk_users.execute();
     let flag_ops = bulk_flags.execute();
-    let event_log = json_ascii(&V::Arr(A::from_vec(event_log)));
+    let event_log = if headless { String::from("[]") } else { json_ascii(&V::Arr(A::from_vec(event_log))) };
 
     // roomInfo.active may be set in intents (ACT-RULE 7).
     if truthy(&room_info.get(atom!("active"))) {

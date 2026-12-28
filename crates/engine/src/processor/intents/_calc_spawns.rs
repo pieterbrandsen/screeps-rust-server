@@ -1268,6 +1268,7 @@ pub(crate) mod oracle {
             keepers: Vec::new(),
             invaders: Vec::new(),
             invader_core: None,
+            has_portals: false,
             objects_to_history: Vec::new(),
             movement: Movement::default(),
             rng: room_stream(ctx.seed, ctx.time, room_name),

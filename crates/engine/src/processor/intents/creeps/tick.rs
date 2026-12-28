@@ -48,20 +48,24 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
         movement::execute(object, scope)?;
 
         let user = object.get(atom!("user"));
-        if utils::is_at_edge(&V::Obj(object.clone())) && !eq_str(&user, "2") && !eq_str(&user, "3") {
+        let x_val = object.get(atom!("x"));
+        let y_val = object.get(atom!("y"));
+        let xn = to_number(&x_val);
+        let yn = to_number(&y_val);
+        let at_edge = xn == 0.0 || yn == 0.0 || xn == 49.0 || yn == 49.0;
+        if at_edge && !eq_str(&user, "2") && !eq_str(&user, "3") {
             let (room_x, room_y) = utils::room_name_to_xy(&to_js_string(&object.get(atom!("room"))));
-            let (mut x, mut y, mut room) = (object.get(atom!("x")), object.get(atom!("y")), object.get(atom!("room")));
-            let at = |k, n: f64| loose_eq(&object.get(k), &V::Num(n));
-            if at(atom!("x"), 0.0) {
+            let (mut x, mut y, mut room) = (x_val.clone(), y_val.clone(), object.get(atom!("room")));
+            if xn == 0.0 {
                 x = V::Num(49.0);
                 room = V::str(&utils::get_room_name_from_xy(room_x - 1.0, room_y));
-            } else if at(atom!("y"), 0.0) {
+            } else if yn == 0.0 {
                 y = V::Num(49.0);
                 room = V::str(&utils::get_room_name_from_xy(room_x, room_y - 1.0));
-            } else if at(atom!("x"), 49.0) {
+            } else if xn == 49.0 {
                 x = V::Num(0.0);
                 room = V::str(&utils::get_room_name_from_xy(room_x + 1.0, room_y));
-            } else if at(atom!("y"), 49.0) {
+            } else if yn == 49.0 {
                 y = V::Num(0.0);
                 room = V::str(&utils::get_room_name_from_xy(room_x, room_y + 1.0));
             }
@@ -70,11 +74,11 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
         }
 
         // since NPC creeps may appear right on portals without `ageTime` defined at the first tick
-        if truthy(&object.get(atom!("ageTime"))) {
+        if scope.has_portals && truthy(&object.get(atom!("ageTime"))) {
             let portal = scope
                 .room_objects
-                .near(&object.get(atom!("x")), &object.get(atom!("y")))
-                .find(|&i| type_is(i, "portal") && loose_eq(&i.get(atom!("x")), &object.get(atom!("x"))) && loose_eq(&i.get(atom!("y")), &object.get(atom!("y"))))
+                .near(&x_val, &y_val)
+                .find(|&i| type_is(i, "portal") && loose_eq(&i.get(atom!("x")), &x_val) && loose_eq(&i.get(atom!("y")), &y_val))
                 .cloned();
             if let Some(portal) = portal {
                 update(scope, object, &obj! { "interRoom" => portal.get(atom!("destination")) })?;
