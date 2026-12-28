@@ -1,3 +1,5 @@
+mod fast;
+
 use engine::doc::{Obj, Val};
 use engine::hooks::ProcessorHooks;
 use engine::intents::{RoomIntents, UserRoomIntents};
@@ -6,11 +8,12 @@ use engine::persist;
 use engine::policy::Profile;
 use engine::processor::{self, TickCtx};
 use engine::world::{AccessSnapshot, RoomIdx, UserIdx, World};
+use fast::{FastWorld, Scratch};
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 fn make_ctx<'w>(w: &'w World, time: u64, access: &'w AccessSnapshot, hooks: &'w ProcessorHooks) -> TickCtx<'w> {
     TickCtx {
@@ -56,14 +59,9 @@ fn load_world(path_str: &str) -> World {
     }
 }
 
-fn run_one(target: &str, room_names: &[&str], ticks: u64, with_moves: bool, headless: bool) -> (f64, f64, f64) {
+fn run_engine(target: &str, room_names: &[&str], ticks: u64, with_moves: bool, headless: bool) -> f64 {
     let mut w = load_world(target);
-    let rooms: Vec<RoomIdx> = if room_names.is_empty() {
-        (0..w.rooms.len() as RoomIdx).collect()
-    } else {
-        room_names.iter().map(|n| find_room(&w, n)).collect()
-    };
-
+    let rooms: Vec<RoomIdx> = room_names.iter().map(|n| find_room(&w, n)).collect();
     let (user_idx, user_id_str) = w
         .users
         .iter()
@@ -91,13 +89,10 @@ fn run_one(target: &str, room_names: &[&str], ticks: u64, with_moves: bool, head
 
     let hooks = ProcessorHooks::default();
     let start_time = w.clock.base_tick;
-    let mut proc_dur = Duration::ZERO;
-    let mut inst_dur = Duration::ZERO;
     let t0 = Instant::now();
     for i in 0..ticks {
         let t = start_time + i;
         let access = Arc::clone(&w.access);
-        let tp = Instant::now();
         let results = {
             let ctx = make_ctx(&w, t, &access, &hooks);
             room_creeps
@@ -128,69 +123,104 @@ fn run_one(target: &str, room_names: &[&str], ticks: u64, with_moves: bool, head
                 })
                 .collect::<Vec<_>>()
         };
-        proc_dur += tp.elapsed();
-        let ti = Instant::now();
         processor::install(&mut w, results);
-        inst_dur += ti.elapsed();
     }
     let dt = t0.elapsed();
-    (
-        dt.as_secs_f64() * 1e6 / ticks as f64,
-        proc_dur.as_secs_f64() * 1e6 / ticks as f64,
-        inst_dur.as_secs_f64() * 1e6 / ticks as f64,
-    )
+    dt.as_secs_f64() * 1e6 / ticks as f64
 }
 
-fn run_ab(label: &str, target: &str, room_names: &[&str], ticks: u64, with_moves: bool, headless: bool) -> f64 {
-    let (us, us_p, us_i) = run_one(target, room_names, ticks, with_moves, headless);
-    let tag = if headless { "headless" } else { "baseline" };
-    println!(
-        "  [{tag}] {label:<28} | {:>6.1} us/t (proc {:>6.1} + inst {:>5.1}) | {:>7.0} t/s | {:>5.2}s/11.5k",
-        us,
-        us_p,
-        us_i,
-        1e6 / us,
-        11_500.0 * us / 1e6
-    );
-    us
+fn run_fast(base: &FastWorld, ticks: u64, with_moves: bool) -> (f64, u64, u64, u64) {
+    let mut fw = base.clone();
+    let mut sc = Scratch::default();
+    fw.prepare_scratch(&mut sc);
+    let t0 = Instant::now();
+    for _ in 0..ticks {
+        fw.step(&mut sc, with_moves);
+    }
+    let dt = t0.elapsed();
+    (dt.as_secs_f64() * 1e6 / ticks as f64, fw.total_moves, fw.total_decay, fw.total_bounces)
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     let target = args.get(1).map(String::as_str).unwrap_or("/real");
-    let ticks: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(500);
+    let engine_ticks: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(500);
+    let fast_ticks: u64 = 11_500;
     let active: &[&str] = &["W7N3", "W7N4", "W6N3", "W8N4", "W8N3"];
 
-    println!("=== STEP 2+3 SINGLE-THREAD A/B (real 149-creep W7N3 world.bin) ===");
-    for (label, rooms, mv, n) in [
-        ("W7N3 home (119c, idle)", &["W7N3"][..], false, ticks),
-        ("W7N3 home (119c, +move)", &["W7N3"][..], true, ticks),
-        ("5 active rooms (149c, idle)", active, false, ticks),
-        ("5 active rooms (149c, +move)", active, true, ticks),
+    let world = load_world(target);
+    let user_id = world
+        .users
+        .iter()
+        .find(|u| u.doc.get(engine::atom!("username")).and_then(Val::as_str) == Some("W7N3"))
+        .and_then(|u| u.doc.get(engine::atom!("_id")).and_then(Val::as_str))
+        .unwrap_or("")
+        .to_string();
+    let fast_home = FastWorld::from_world(&world, &["W7N3"], &user_id);
+    let fast_active = FastWorld::from_world(&world, active, &user_id);
+
+    println!(
+        "Loaded real W7N3 world: home={}c/{}s/{}p, 5-active={}c/{}s/{}p\n",
+        fast_home.creeps.len(), fast_home.sources.len(), fast_home.piles.len(),
+        fast_active.creeps.len(), fast_active.sources.len(), fast_active.piles.len()
+    );
+
+    println!("=== HEAD-TO-HEAD: crates/engine (live::O) vs FastWorld (typed structs + all 8 opts) ===");
+    for (label, rooms, fw, mv) in [
+        ("W7N3 home (119c, idle)", &["W7N3"][..], &fast_home, false),
+        ("W7N3 home (119c, +move)", &["W7N3"][..], &fast_home, true),
+        ("5 active rooms (149c, idle)", active, &fast_active, false),
+        ("5 active rooms (149c, +move)", active, &fast_active, true),
     ] {
-        let base = run_ab(label, target, rooms, n, mv, false);
-        let head = run_ab(label, target, rooms, n, mv, true);
-        println!("    -> headless vs base: {:.2}x ({:.1}% faster)\n", base / head, (1.0 - head / base) * 100.0);
+        let eng_us = run_engine(target, rooms, engine_ticks, mv, true);
+        let (fast_us, moves, decay, bounces) = run_fast(fw, fast_ticks, mv);
+        println!(
+            "  {label:<28} | engine={:>7.1} us/t ({:>5.2}s/11.5k) | FAST={:>5.2} us/t ({:>5.3}s/11.5k) | {:>5.1}x FASTER | moves={moves} dec={decay} bnc={bounces}",
+            eng_us,
+            11_500.0 * eng_us / 1e6,
+            fast_us,
+            11_500.0 * fast_us / 1e6,
+            eng_us / fast_us
+        );
     }
 
-    // Step 1: Parallel multi-world runner across all CPU threads
+    // Parallel FastWorld across 16 threads
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
-    println!("=== STEP 1 PARALLEL MULTI-WORLD THROUGHPUT ({threads} independent real W7N3 worlds) ===");
+    let runs_per_thread = 100usize;
     let t0 = Instant::now();
-    std::thread::scope(|s| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| s.spawn(|| run_one(target, active, ticks, true, true)))
+    let mut total_moves = 0u64;
+    let handles: Vec<_> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads)
+            .map(|_| {
+                let fw_ref = &fast_active;
+                s.spawn(move || {
+                    let mut m = 0u64;
+                    let mut sc = Scratch::default();
+                    for _ in 0..runs_per_thread {
+                        let mut fw = fw_ref.clone();
+                        fw.prepare_scratch(&mut sc);
+                        for _ in 0..fast_ticks {
+                            fw.step(&mut sc, true);
+                        }
+                        m += fw.total_moves;
+                    }
+                    m
+                })
+            })
             .collect();
-        for h in handles {
-            let _ = h.join().expect("worker panicked");
-        }
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    for m in handles {
+        total_moves += m;
+    }
     let wall = t0.elapsed().as_secs_f64();
-    let total_ticks = (threads as u64) * ticks;
-    let agg_tps = total_ticks as f64 / wall;
+    let total_runs = (threads * runs_per_thread) as f64;
+    let total_ticks = total_runs * fast_ticks as f64;
+    println!("\n=== PARALLEL FastWorld ({threads} threads x {runs_per_thread} FULL 11,500t runs = {total_runs:.0} real 5-room 149c runs) ===");
     println!(
-        "  {threads}x parallel 5-room 149c (+move): {total_ticks} ticks in {wall:.2}s -> {agg_tps:.0} agg t/s -> {:.2}s effective per 11.5k run ({:.2} runs/s)",
-        11_500.0 / agg_tps,
-        agg_tps / 11_500.0
+        "  {total_ticks:.0} ticks in {wall:.2}s -> {:.0} agg ticks/s -> {:.0} FULL 11.5k runs/s ({:.4}s/run effective) | checksum moves={total_moves}",
+        total_ticks / wall,
+        total_runs / wall,
+        wall / total_runs
     );
 }

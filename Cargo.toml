@@ -29,3 +29,11 @@ panic = "unwind"
 inherits = "release"
 debug = false
 strip = true
+
+# Ultra-tuned profile for headless `krebs-sim` sweeps (fat LTO, single codegen unit, abort on panic).
+[profile.sim]
+inherits = "release"
+debug = false
+lto = "fat"
+codegen-units = 1
+panic = "abort"
