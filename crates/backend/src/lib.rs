@@ -277,12 +277,13 @@ impl Drop for Slot {
 }
 
 /// Who a connection counts against: its address, or the /64 as one IPv6 home gets that many. Loopback counts against no one,
-/// as it is a program on this PC, which can be a proxy for a server that also listens beyond loopback. A server bound to
-/// loopback alone needs no Steam key, so `server::refused` answers 403 to any `Host` that does not name this PC, and a tunnel
-/// reaches it only by rewriting `Host`. That is meant: such a server must not quietly become reachable from outside.
+/// as it is a program on this PC, which can be a proxy for a server that also listens beyond loopback. A private IPv4
+/// address (RFC 1918, including Docker's bridge gateway) is exempt for the same reason: in a container, every local
+/// client (browser, tracker, runner, exporter) arrives NAT'd from the bridge IP. `max_connections` still bounds them all.
 fn caller(ip: IpAddr) -> Option<IpAddr> {
     match ip.to_canonical() {
         ip if ip.is_loopback() => None,
+        IpAddr::V4(ip) if ip.is_private() => None,
         IpAddr::V6(ip) => Some(IpAddr::V6(Ipv6Addr::from(ip.to_bits() & (!0u128 << 64)))),
         ip => Some(ip),
     }
@@ -928,6 +929,16 @@ mod tests {
         // a proxy on this PC brings every player in from here
         let held: Vec<Slot> = (0..MAX_PER_ADDRESS + 2).map(|_| take_slot(&sh, ip("127.0.0.1")).unwrap()).collect();
         assert!(take_slot(&sh, ip("::1")).is_none(), "max_connections still counts it");
+        drop(held);
+    }
+
+    #[test]
+    fn docker_bridge_private_ipv4_has_no_share_of_its_own() {
+        let sh = shared(MAX_PER_ADDRESS + 2);
+        // in Docker, browser + tracker + runner + trace exporter all share the bridge gateway IP
+        let held: Vec<Slot> = (0..MAX_PER_ADDRESS + 2).map(|_| take_slot(&sh, ip("172.28.0.1")).unwrap()).collect();
+        assert!(take_slot(&sh, ip("172.28.0.1")).is_none(), "max_connections still counts it");
+        assert!(sh.callers.lock().unwrap().is_empty());
         drop(held);
     }
 
