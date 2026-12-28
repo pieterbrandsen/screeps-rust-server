@@ -331,6 +331,17 @@ impl O {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Returns the sole `(key, value)` entry when this object holds exactly one property (zero allocation).
+    pub fn single(&self) -> Option<(Atom, V)> {
+        self.thaw_written();
+        match &*self.0.props.borrow() {
+            Props::Live(m) if m.len() == 1 => m.iter().next().map(|(k, v)| (*k, v.clone())),
+            Props::Live(_) => None,
+            stored if stored.stored().len() == 1 => stored.stored().iter().next().map(|(k, v)| (k, from_val(v))),
+            _ => None,
+        }
+    }
 }
 
 impl A {

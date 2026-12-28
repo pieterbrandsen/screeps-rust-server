@@ -67,27 +67,101 @@ fn actions() -> &'static [Action] {
     })
 }
 
-/// intents.js:21 checkPriorities.
-fn check_priorities(intents: &V, action: &Action) -> Result<bool, Crash> {
-    if !truthy(&prop(intents, action.name)?) {
-        return Ok(false);
+/// intents.js:21 checkPriorities; returns the truthy intent value once instead of looking it up twice.
+fn matching_intent(intents: &V, action: &Action) -> Result<Option<V>, Crash> {
+    let val = prop(intents, action.name)?;
+    if !truthy(&val) {
+        return Ok(None);
     }
     for &b in &action.blockers {
         if truthy(&prop(intents, b)?) {
-            return Ok(false);
+            return Ok(None);
         }
     }
+    Ok(Some(val))
+}
+
+fn dispatch_single(name: Atom, object: &O, val: &V, scope: &mut RoomScope) -> Result<bool, Crash> {
+    if !truthy(val) {
+        return Ok(true);
+    }
+    let f: IntentFn = if name == crate::atom!("move") {
+        r#move::run
+    } else if name == crate::atom!("harvest") {
+        harvest::run
+    } else if name == crate::atom!("transfer") {
+        transfer::run
+    } else if name == crate::atom!("withdraw") {
+        withdraw::run
+    } else if name == crate::atom!("pickup") {
+        pickup::run
+    } else if name == crate::atom!("upgradeController") {
+        upgrade_controller::run
+    } else if name == crate::atom!("repair") {
+        repair::run
+    } else if name == crate::atom!("build") {
+        build::run
+    } else if name == crate::atom!("drop") {
+        drop::run
+    } else if name == crate::atom!("reserveController") {
+        reserve_controller::run
+    } else if name == crate::atom!("say") {
+        say::run
+    } else if name == crate::atom!("pull") {
+        pull::run
+    } else if name == crate::atom!("heal") {
+        heal::run
+    } else if name == crate::atom!("rangedHeal") {
+        ranged_heal::run
+    } else if name == crate::atom!("attack") {
+        attack::run
+    } else if name == crate::atom!("rangedAttack") {
+        ranged_attack::run
+    } else if name == crate::atom!("rangedMassAttack") {
+        ranged_mass_attack::run
+    } else if name == crate::atom!("dismantle") {
+        dismantle::run
+    } else if name == crate::atom!("claimController") {
+        claim_controller::run
+    } else if name == crate::atom!("attackController") {
+        attack_controller::run
+    } else if name == crate::atom!("generateSafeMode") {
+        generate_safe_mode::run
+    } else if name == crate::atom!("signController") {
+        sign_controller::run
+    } else if name == crate::atom!("suicide") {
+        suicide::run
+    } else {
+        return Ok(false);
+    };
+    f(object, val, scope)?;
     Ok(true)
 }
 
 pub fn run(object: &O, object_intents: &V, scope: &mut RoomScope) -> Result<(), Crash> {
+    if let V::Obj(o) = object_intents {
+        if o.is_empty() {
+            return Ok(());
+        }
+        // Fast path: a creep with 1 intent cannot be blocked by another intent, and is guaranteed alive on entry.
+        if let Some((name, val)) = o.single() {
+            let _ = dispatch_single(name, object, &val, scope)?;
+            return Ok(());
+        }
+    }
+    let mut ran_any = false;
+    let mut id_str: Option<std::sync::Arc<str>> = None;
     for action in actions() {
-        if check_priorities(object_intents, action)? {
-            // intents.js:40: the creep is already dead (e.g. suicide), its remaining actions are not processed
-            if scope.room_objects.get(&crate::live::to_js_string(&object.get(crate::atom!("_id")))).is_none() {
-                return Ok(());
+        if let Some(val) = matching_intent(object_intents, action)? {
+            // intents.js:40: after an action ran, check the creep wasn't removed (e.g. suicide).
+            if ran_any {
+                let id = id_str.get_or_insert_with(|| crate::live::to_js_string(&object.get(crate::atom!("_id"))));
+                if scope.room_objects.get(id).is_none() {
+                    return Ok(());
+                }
             }
-            (action.run)(object, &prop(object_intents, action.name)?, scope)?;
+            (action.run)(object, &val, scope)?;
+            ran_any = true;
         }
     }
     Ok(())

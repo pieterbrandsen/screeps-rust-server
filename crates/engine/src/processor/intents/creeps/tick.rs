@@ -108,9 +108,9 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
         super::_add_fatigue::add_fatigue(object, -2.0 * moves, scope)?;
     }
 
-    // _.isNaN: only the number NaN.
-    let hits = object.get(atom!("hits"));
-    if matches!(hits, V::Num(n) if n.is_nan()) || crate::processor::le(&hits, &V::Num(0.0)) {
+    // _.isNaN: only the number NaN. Read hits once across all post-fatigue checks.
+    let mut cur_hits = object.get(atom!("hits"));
+    if matches!(cur_hits, V::Num(n) if n.is_nan()) || crate::processor::le(&cur_hits, &V::Num(0.0)) {
         super::_die::die(object, None, true, scope, None)?;
         return Ok(());
     }
@@ -132,30 +132,37 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
         }
     }
 
-    let old_hits = object.get(atom!("hits"));
+    let old_hits = cur_hits.clone();
     let damage = object.get(atom!("_damageToApply"));
-    if truthy(&damage) {
+    let heal = object.get(atom!("_healToApply"));
+    let has_damage = truthy(&damage);
+    let has_heal = truthy(&heal);
+    if has_damage {
         apply_damage(object, to_number(&damage))?;
         object.delete(atom!("_damageToApply"));
+        cur_hits = object.get(atom!("hits"));
     }
-    let heal = object.get(atom!("_healToApply"));
-    if truthy(&heal) {
-        object.set(atom!("hits"), js_add(&object.get(atom!("hits")), &heal));
+    if has_heal {
+        cur_hits = js_add(&cur_hits, &heal);
+        object.set(atom!("hits"), cur_hits.clone());
         object.delete(atom!("_healToApply"));
     }
-    if gt(&object.get(atom!("hits")), &object.get(atom!("hitsMax"))) {
-        object.set(atom!("hits"), object.get(atom!("hitsMax")));
+    if has_damage || has_heal {
+        if gt(&cur_hits, &object.get(atom!("hitsMax"))) {
+            cur_hits = object.get(atom!("hitsMax"));
+            object.set(atom!("hits"), cur_hits.clone());
+        }
     }
 
-    if crate::processor::le(&object.get(atom!("hits")), &V::Num(0.0)) {
+    if crate::processor::le(&cur_hits, &V::Num(0.0)) {
         super::_die::die(object, None, true, scope, None)?;
-    } else if !loose_eq(&object.get(atom!("hits")), &old_hits) {
+    } else if !loose_eq(&cur_hits, &old_hits) {
         super::_recalc_body::recalc_body(object)?;
-        if lt(&object.get(atom!("hits")), &old_hits) {
+        if lt(&cur_hits, &old_hits) {
             super::_drop_resources_without_space::drop_resources_without_space(object, scope)?;
         }
         let data = obj! {
-            "hits" => object.get(atom!("hits")),
+            "hits" => cur_hits,
             "body" => object.get(atom!("body")),
             "storeCapacity" => object.get(atom!("storeCapacity")),
         };

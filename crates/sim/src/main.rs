@@ -56,7 +56,7 @@ fn load_world(path_str: &str) -> World {
     }
 }
 
-fn run_ab(label: &str, target: &str, room_names: &[&str], ticks: u64, with_moves: bool, headless: bool) -> f64 {
+fn run_one(target: &str, room_names: &[&str], ticks: u64, with_moves: bool, headless: bool) -> (f64, f64, f64) {
     let mut w = load_world(target);
     let rooms: Vec<RoomIdx> = if room_names.is_empty() {
         (0..w.rooms.len() as RoomIdx).collect()
@@ -134,16 +134,22 @@ fn run_ab(label: &str, target: &str, room_names: &[&str], ticks: u64, with_moves
         inst_dur += ti.elapsed();
     }
     let dt = t0.elapsed();
-    let us = dt.as_secs_f64() * 1e6 / ticks as f64;
-    let us_p = proc_dur.as_secs_f64() * 1e6 / ticks as f64;
-    let us_i = inst_dur.as_secs_f64() * 1e6 / ticks as f64;
+    (
+        dt.as_secs_f64() * 1e6 / ticks as f64,
+        proc_dur.as_secs_f64() * 1e6 / ticks as f64,
+        inst_dur.as_secs_f64() * 1e6 / ticks as f64,
+    )
+}
+
+fn run_ab(label: &str, target: &str, room_names: &[&str], ticks: u64, with_moves: bool, headless: bool) -> f64 {
+    let (us, us_p, us_i) = run_one(target, room_names, ticks, with_moves, headless);
     let tag = if headless { "headless" } else { "baseline" };
     println!(
         "  [{tag}] {label:<28} | {:>6.1} us/t (proc {:>6.1} + inst {:>5.1}) | {:>7.0} t/s | {:>5.2}s/11.5k",
         us,
         us_p,
         us_i,
-        ticks as f64 / dt.as_secs_f64(),
+        1e6 / us,
         11_500.0 * us / 1e6
     );
     us
@@ -153,21 +159,38 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let target = args.get(1).map(String::as_str).unwrap_or("/real");
     let ticks: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(500);
+    let active: &[&str] = &["W7N3", "W7N4", "W6N3", "W8N4", "W8N3"];
 
-    let cases: Vec<(&str, &[&str], bool, u64)> = vec![
-        ("W7N3 home (119c, idle)", &["W7N3"], false, ticks),
-        ("W7N3 home (119c, +move)", &["W7N3"], true, ticks),
-        ("5 active rooms (149c, idle)", &["W7N3", "W7N4", "W6N3", "W8N4", "W8N3"], false, ticks),
-        ("5 active rooms (149c, +move)", &["W7N3", "W7N4", "W6N3", "W8N4", "W8N3"], true, ticks),
-        ("ALL 121 rooms", &[], false, (ticks / 2).max(100)),
-    ];
-
-    println!("=== EXACT A/B: process_room (baseline) vs process_room_headless (fresh world.bin per arm) ===");
-    for (label, rooms, mv, n) in cases {
+    println!("=== STEP 2+3 SINGLE-THREAD A/B (real 149-creep W7N3 world.bin) ===");
+    for (label, rooms, mv, n) in [
+        ("W7N3 home (119c, idle)", &["W7N3"][..], false, ticks),
+        ("W7N3 home (119c, +move)", &["W7N3"][..], true, ticks),
+        ("5 active rooms (149c, idle)", active, false, ticks),
+        ("5 active rooms (149c, +move)", active, true, ticks),
+    ] {
         let base = run_ab(label, target, rooms, n, mv, false);
         let head = run_ab(label, target, rooms, n, mv, true);
-        let speedup = base / head;
-        let saved_pct = (1.0 - head / base) * 100.0;
-        println!("    -> speedup: {speedup:.2}x ({saved_pct:.1}% faster)\n");
+        println!("    -> headless vs base: {:.2}x ({:.1}% faster)\n", base / head, (1.0 - head / base) * 100.0);
     }
+
+    // Step 1: Parallel multi-world runner across all CPU threads
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
+    println!("=== STEP 1 PARALLEL MULTI-WORLD THROUGHPUT ({threads} independent real W7N3 worlds) ===");
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| s.spawn(|| run_one(target, active, ticks, true, true)))
+            .collect();
+        for h in handles {
+            let _ = h.join().expect("worker panicked");
+        }
+    });
+    let wall = t0.elapsed().as_secs_f64();
+    let total_ticks = (threads as u64) * ticks;
+    let agg_tps = total_ticks as f64 / wall;
+    println!(
+        "  {threads}x parallel 5-room 149c (+move): {total_ticks} ticks in {wall:.2}s -> {agg_tps:.0} agg t/s -> {:.2}s effective per 11.5k run ({:.2} runs/s)",
+        11_500.0 / agg_tps,
+        agg_tps / 11_500.0
+    );
 }
