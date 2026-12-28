@@ -14,6 +14,20 @@ function hasStore() {
     return typeof Store !== 'undefined' && !!Store;
 }
 
+// O(1) resource lookup instead of C.RESOURCES_ALL.indexOf(name) on every Store Proxy read.
+var RESOURCE_SET = Object.create(null);
+for (var _ri = 0; _ri < C.RESOURCES_ALL.length; _ri++) {
+    RESOURCE_SET[C.RESOURCES_ALL[_ri]] = true;
+}
+
+function _sumStore(store) {
+    var sum = 0;
+    for (var k in store) {
+        sum += store[k];
+    }
+    return sum;
+}
+
 // vanilla: the handler literal of `new Proxy` in store.js
 function makeStoreHandler() {
     return {
@@ -21,7 +35,7 @@ function makeStoreHandler() {
             if(target[name] !== undefined) {
                 return target[name];
             }
-            if(C.RESOURCES_ALL.indexOf(name) !== -1) {
+            if(RESOURCE_SET[name] === true) {
                 return 0;
             }
         }
@@ -54,11 +68,13 @@ exports.make = function(_runtimeData, _intents, _register, _globals) {
     // answers 0 for any unset RESOURCES_ALL key and undefined otherwise.
     var Store = register.wrapFn(function(object) {
 
-        Object.entries(object.store).forEach(([resourceType, resourceAmount]) => {
-            if(resourceAmount) {
+        var _st = object.store;
+        for (var resourceType in _st) {
+            var resourceAmount = _st[resourceType];
+            if (resourceAmount) {
                 this[resourceType] = resourceAmount;
             }
-        });
+        }
 
         Object.defineProperties(this, {
             getCapacity: {
@@ -77,7 +93,7 @@ exports.make = function(_runtimeData, _intents, _register, _globals) {
                         }
                         if(this._sum === undefined) {
                             Object.defineProperty(this, '_sum', {
-                                value: _.sum(object.store)
+                                value: _sumStore(object.store)
                             });
                         }
                         return this._sum;
@@ -106,7 +122,7 @@ exports.make = function(_runtimeData, _intents, _register, _globals) {
 
                     if(this._sum === undefined) {
                         Object.defineProperty(this, '_sum', {
-                            value: _.sum(object.store)
+                            value: _sumStore(object.store)
                         });
                     }
 
@@ -130,7 +146,7 @@ exports.make = function(_runtimeData, _intents, _register, _globals) {
                 if(target[name] !== undefined) {
                     return target[name];
                 }
-                if(C.RESOURCES_ALL.indexOf(name) !== -1) {
+                if(RESOURCE_SET[name] === true) {
                     return 0;
                 }
             }

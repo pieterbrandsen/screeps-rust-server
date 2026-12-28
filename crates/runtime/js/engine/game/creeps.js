@@ -38,9 +38,15 @@ function _hasActiveBodypart(body, type) {
     return false;
 }
 
-// vanilla: creeps.js:33
+// Cached per roomObject within the tick (runtimeData.roomObjects[id] is fresh each tick).
 function _storeGetter(o) {
-    return new Store(o);
+    var cached = o._cachedStore;
+    if (cached !== undefined) {
+        return cached;
+    }
+    cached = new Store(o);
+    Object.defineProperty(o, '_cachedStore', { value: cached });
+    return cached;
 }
 
 // J9 (ARCHITECTURE.md §7.2): vanilla's `if(globals.Creep)` in make(), where `Creep` is make()'s own local;
@@ -111,19 +117,27 @@ exports.make = function(_runtimeData, _intents, _register, _globals) {
         }
     });
 
-    // vanilla: creeps.js:95
+    // vanilla: creeps.js:95 (single data() lookup + inline type checks instead of lodash)
     Object.defineProperty(Creep.prototype, 'memory', {
         get: function() {
-            if(this.id && !this.my) {
+            var _d = this.id ? data(this.id) : null;
+            if(_d && _d.user != runtimeData.user._id) {
                 return undefined;
             }
-            if(_.isUndefined(globals.Memory.creeps) || globals.Memory.creeps === 'undefined') {
-                globals.Memory.creeps = {};
+            var mem = globals.Memory;
+            var mc = mem.creeps;
+            if(mc === undefined || mc === 'undefined') {
+                mc = mem.creeps = {};
             }
-            if(!_.isObject(globals.Memory.creeps)) {
+            if(mc === null || (typeof mc !== 'object' && typeof mc !== 'function')) {
                 return undefined;
             }
-            return globals.Memory.creeps[this.name] = globals.Memory.creeps[this.name] || {};
+            var name = _d ? _d.name : this.name;
+            var entry = mc[name];
+            if(entry === undefined) {
+                entry = mc[name] = {};
+            }
+            return entry;
         },
         set: function(value) {
             if(this.id && !this.my) {

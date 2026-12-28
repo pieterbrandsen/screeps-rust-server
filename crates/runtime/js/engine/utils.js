@@ -388,8 +388,14 @@ exports.getRoomNameFromXY = function(x,y) {
     return ""+x+y;
 };
 
-// vanilla: utils.js:374
+var _roomNameXYCache = Object.create(null);
+
+// vanilla: utils.js:374 (cached to avoid repeated substr/parseInt in hot loops)
 exports.roomNameToXY = function(name) {
+    let cached = _roomNameXYCache[name];
+    if (cached !== undefined) {
+        return [cached[0], cached[1]];
+    }
     let xx = parseInt(name.substr(1), 10);
     let verticalPos = 2;
     if (xx >= 100) {
@@ -406,6 +412,7 @@ exports.roomNameToXY = function(name) {
     if (verticalDir === 'N' || verticalDir === 'n') {
         yy = -yy - 1;
     }
+    _roomNameXYCache[name] = [xx, yy];
     return [xx, yy];
 };
 

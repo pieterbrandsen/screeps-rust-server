@@ -1088,15 +1088,16 @@ exports.makePos = function(_register) {
         roomName: {
             enumerable: true,
             get() {
-                let roomName = roomNames[this.__packedPos >>> 16];
+                let key = this.__packedPos >>> 16;
+                let roomName = roomNames[key];
                 if (roomName === undefined) {
-                    return utils.getRoomNameFromXY(
+                    roomName = utils.getRoomNameFromXY(
                         (this.__packedPos >>> 24) - kMaxWorldSize2,
-                        (this.__packedPos >>> 16 & 0xff) - kMaxWorldSize2
+                        (key & 0xff) - kMaxWorldSize2
                     );
-                } else {
-                    return roomName;
+                    roomNames[key] = roomName;
                 }
+                return roomName;
             },
             set(val) {
                 let xy = val === 'sim' ? [-kMaxWorldSize2, -kMaxWorldSize2] : utils.roomNameToXY(val);

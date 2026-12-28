@@ -10,8 +10,14 @@ let globals;
 // Convert a room name to/from usable coordinates
 // "E1N1" -> { xx: 129, yy: 126 }
 let kWorldSize = 255; // vanilla: path-finder.js:9 - W127N127 :: E127S127
-// vanilla: path-finder.js:10
+let _parseRoomCache = Object.create(null);
+let _genRoomCache = Object.create(null);
+// vanilla: path-finder.js:10 (cached to avoid regex exec on every PathFinder.search)
 function parseRoomName(roomName) {
+    let cached = _parseRoomCache[roomName];
+    if (cached !== undefined) {
+        return cached;
+    }
     let room = /^([WE])([0-9]+)([NS])([0-9]+)$/.exec(roomName);
     if (!room) {
         throw new Error('Invalid room name');
@@ -21,7 +27,9 @@ function parseRoomName(roomName) {
     if (!(rx >=0 && rx <= kWorldSize && ry >= 0 && ry <= kWorldSize)) {
         throw new Error('Invalid room name');
     }
-    return { xx: rx, yy: ry };
+    let res = { xx: rx, yy: ry };
+    _parseRoomCache[roomName] = res;
+    return res;
 }
 
 // vanilla: path-finder.js:23 - host-side terrain upload (chitin's nativeMod.loadTerrain is a no-op)
@@ -55,10 +63,17 @@ module.exports.create = function create(mod) {
 //
 // Converts return value of `parseRoomName` back into a normal room name
     function generateRoomName(xx, yy) {
-        return (
+        let key = (xx << 8) | yy;
+        let cached = _genRoomCache[key];
+        if (cached !== undefined) {
+            return cached;
+        }
+        let name = (
             (xx <= kWorldSize >> 1 ? 'W'+ ((kWorldSize >> 1) - xx) : 'E'+ (xx - (kWorldSize >> 1) - 1))+
             (yy <= kWorldSize >> 1 ? 'N'+ ((kWorldSize >> 1) - yy) : 'S'+ (yy - (kWorldSize >> 1) - 1))
         );
+        _genRoomCache[key] = name;
+        return name;
     }
 //
 // Helper function to convert RoomPosition objects into global coordinate objects
@@ -103,21 +118,17 @@ module.exports.create = function create(mod) {
         let maxRooms = Math.min(64, Math.max(1, (options.maxRooms | 0) || 16));
         let flee = !!options.flee;
 
-        // Convert one-or-many goal into standard format for native extension
-        let goals = _.map(Array.isArray(goal) ? goal : [ goal ], function(goal) {
-            if (goal.x !== undefined && goal.y !== undefined && goal.roomName !== undefined) {
-                return {
-                    range: 0,
-                    pos: toWorldPosition(goal),
-                };
+        // Convert one-or-many goal into standard format for native extension (no lodash closure)
+        let rawGoals = Array.isArray(goal) ? goal : [ goal ];
+        let goals = new Array(rawGoals.length);
+        for (let gi = 0; gi < rawGoals.length; gi++) {
+            let g = rawGoals[gi];
+            if (g.x !== undefined && g.y !== undefined && g.roomName !== undefined) {
+                goals[gi] = { range: 0, pos: toWorldPosition(g) };
             } else {
-                let range = Math.max(0, goal.range | 0);
-                return {
-                    range: range,
-                    pos: toWorldPosition(goal.pos),
-                };
+                goals[gi] = { range: Math.max(0, g.range | 0), pos: toWorldPosition(g.pos) };
             }
-        });
+        }
 
         // Setup room callback
         let cb = options.roomCallback;
@@ -145,7 +156,13 @@ module.exports.create = function create(mod) {
         } else if (ret === -1) {
             return { path: [], ops: 0, cost: 0, incomplete: true };
         }
-        ret.path = ret.path.map(fromWorldPosition).reverse();
+        let rawPath = ret.path;
+        let plen = rawPath.length;
+        let outPath = new Array(plen);
+        for (let pi = 0; pi < plen; pi++) {
+            outPath[pi] = fromWorldPosition(rawPath[plen - 1 - pi]);
+        }
+        ret.path = outPath;
         return ret;
     };
 
