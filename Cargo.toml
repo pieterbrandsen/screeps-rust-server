@@ -2,7 +2,7 @@
 resolver = "2"
 # mods/* is not listed: a glob member with no Cargo.toml is an error, and that is what an empty submodule folder is. A mod
 # joins through the path dependency crates/modlist/build.rs writes, which makes it a workspace member by itself.
-members = ["crates/util", "crates/pathfinder", "crates/engine", "crates/runtime", "crates/backend", "crates/modlist", "crates/server"]
+members = ["crates/util", "crates/pathfinder", "crates/engine", "crates/runtime", "crates/backend", "crates/modlist", "crates/server", "crates/sim"]
 # Plain `cargo build/test` skips the V8 crates (runtime, server): ~10 parallel worktrees cannot all build
 # V8. Use `--workspace` or `-p runtime -p server -j 4`.
 default-members = ["crates/util", "crates/pathfinder", "crates/engine", "crates/backend"]
