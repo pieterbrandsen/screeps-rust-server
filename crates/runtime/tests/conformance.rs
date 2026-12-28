@@ -150,7 +150,7 @@ fn config(heap_mb: usize, hard_timeout_ms: u64, meter: Meter) -> RuntimeConfig {
 
 fn new_runtime(cfg: RuntimeConfig) -> Runtime {
     runtime::init_v8();
-    Runtime::new(cfg, Bundle { files: FILES, mod_game_js: Vec::new() })
+    Runtime::new(cfg, Bundle { files: FILES, mod_game_js: Vec::new(), custom_intent_types: Vec::new() })
 }
 
 /// The shared runtime; every test uses its own user indexes.
@@ -165,6 +165,13 @@ fn rt() -> &'static Runtime {
 fn exclusive() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether KREBS_TEST_SHARED_MACHINE is set, which says this machine shares its cores with other work, as a build
+/// machine in the cloud does. The same two cases then get looser time bounds, as no lock keeps the neighbours away.
+/// Unset, which is a developer's PC, the bounds are the gates as written.
+fn shared_machine() -> bool {
+    std::env::var_os("KREBS_TEST_SHARED_MACHINE").is_some_and(|v| !v.is_empty())
 }
 
 struct Run {
@@ -346,7 +353,11 @@ fn infinite_loop_dies_at_the_deadline() {
     assert!(is(&out, RunStatus::PartialError), "{}", status(&out));
     let elapsed: f64 = run.on(rt()).console_log[0].parse().unwrap();
     eprintln!("loop deadline 55 ms, terminated after {elapsed:.3} ms of thread CPU");
-    assert!((54.9..=57.0).contains(&elapsed), "terminated after {elapsed} ms, want 55 +- 2");
+    // The watchdog needs a core to stop the bot. Its thread has a raised priority on Windows only (watchdog.rs), so
+    // elsewhere it waits its turn when every core is busy: a Mac of GitHub's with three cores stopped the bot at 65.8 ms.
+    // A shared machine is allowed that. None may stop it early.
+    let late = if shared_machine() { 45.0 } else { 2.0 };
+    assert!((54.9..=55.0 + late).contains(&elapsed), "terminated after {elapsed} ms, want 55 to {}", 55.0 + late);
 }
 
 #[test]
@@ -509,18 +520,18 @@ fn natives_core_and_world() {
 
 #[test]
 fn room_blobs_are_shared_external_strings() {
-    let blob = engine::world::RoomBlob { json: Arc::from(&br#"{"room":{},"seq":[],"objects":[]}"#[..]), offsets: Arc::from(&[0u32][..]), info_end: 0, docs: Arc::from([]) };
-    let before = Arc::strong_count(&blob.json);
+    let blob = engine::world::RoomBlob::from_text(Arc::from(&br#"{"room":{},"seq":[],"objects":[]}"#[..]));
+    let before = Arc::strong_count(blob.text());
     for user in [16, 17] {
         let mut run = Run::new(user, "module.exports.loop = function () { global.keep = H.blobs[0]; H.log(JSON.parse(H.blobs[0]).seq.length); };");
         run.blobs = vec![Some(blob.clone()), None];
         assert_eq!(run.on(rt()).console_log, ["0"]);
     }
     // Each VM holds one count on the same allocation: the bytes were not copied.
-    assert_eq!(Arc::strong_count(&blob.json), before + 2);
+    assert_eq!(Arc::strong_count(blob.text()), before + 2);
     rt().reset_user(16, "test");
     rt().reset_user(17, "test");
-    assert_eq!(Arc::strong_count(&blob.json), before, "disposal releases the external strings");
+    assert_eq!(Arc::strong_count(blob.text()), before, "disposal releases the external strings");
 }
 
 #[test]
@@ -626,7 +637,7 @@ fn heap_stats_match_isolated_vm() {
         H.log(H.natives.heapStats().externally_allocated_size - h.externally_allocated_size);
     };"#);
     let big = vec![b' '; 8 << 20];
-    run.blobs = vec![Some(engine::world::RoomBlob { json: Arc::from(&big[..]), offsets: Arc::from(&[0u32][..]), info_end: 0, docs: Arc::from([]) })];
+    run.blobs = vec![Some(engine::world::RoomBlob::from_text(Arc::from(&big[..])))];
     let out = run.on(rt());
     assert!(is(&out, RunStatus::Done), "{}", status(&out));
     // The whole terrain (5000 bytes) is charged at creation, as vanilla's terrain copy; the room copy is
@@ -727,7 +738,11 @@ fn thousand_isolates() {
     let per_vm_mb = (private_bytes() - mem0) as f64 / n as f64 / 1048576.0;
     let heap_mb = rt.stats().heap_used_mb / n as f64;
     eprintln!("{n} isolates (created + one tick) in {elapsed:?} on {threads} threads; {per_vm_mb:.2} MB committed and {heap_mb:.2} MB used heap per VM");
-    assert!(elapsed.as_secs_f64() < 5.0, "{elapsed:?}");
+    // On a machine that shares its cores the time says more about the neighbours than about Krebs: a busy Linux machine
+    // took 10.7 s, and a build machine has two or three cores for it. Such a machine gets a bound that a VM ten times as
+    // slow still fails. The memory bound is the same everywhere.
+    let limit = if shared_machine() { 60.0 } else { 5.0 };
+    assert!(elapsed.as_secs_f64() < limit, "{elapsed:?}, the limit is {limit} s");
     assert!(per_vm_mb <= 5.0, "{per_vm_mb} MB per VM");
 }
 
@@ -982,7 +997,12 @@ fn private_bytes() -> usize {
         unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
         c.private
     }
-    #[cfg(not(windows))]
+    // resident, as statm's second field on Linux
+    #[cfg(target_os = "macos")]
+    {
+        util::sys::process_memory() as usize
+    }
+    #[cfg(target_os = "linux")]
     {
         let s = std::fs::read_to_string("/proc/self/statm").unwrap();
         s.split(' ').nth(1).unwrap().parse::<usize>().unwrap() * 4096

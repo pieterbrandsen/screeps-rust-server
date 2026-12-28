@@ -1,10 +1,33 @@
 # Security
 
-What you take on when you run a Krebs server, and what a player takes on by joining one. It is written for hosts. The last
-section is for whoever maintains the V8 library.
+What you take on when you run a Krebs server, and what a player takes on by joining one. It is written for hosts.
+[Reporting a vulnerability](#reporting-a-vulnerability) says where to send a security report. The last section is for
+whoever maintains the V8 library.
 
 The short version: uploaded bots are code from other people, running on your PC, and only V8 stands between them and your
 files. Run a server for people you trust, and do not run a public one.
+
+## Reporting a vulnerability
+
+Report a vulnerability in Krebs, or in a mod published with it, privately by email to gitea@defaul.to, not in a public
+issue or pull request. That covers anything that lets a bot, a player or anyone who can reach a server do more than this
+page says they can, for example:
+
+- getting out of a bot's VM, or past its limits on CPU, memory or output;
+- reading or changing another player's code, Memory, segments or account;
+- signing in as someone else;
+- crashing or freezing a server from outside it.
+
+The known limits below are not new findings, but a way to use one that goes further than this page says is.
+
+Say which version of Krebs and which mods were on, and how to reproduce it. A bot or a request that shows it is best.
+
+You get a first reply within 7 days. Fixes go into the next release, and only the latest release gets them. The release
+notes name you if you want them to: say so in the report.
+
+A bug in V8 itself goes to Chromium's
+[security bug tracker](https://www.chromium.org/Home/chromium-security/reporting-security-bugs/), as V8 is theirs. Send it
+here as well, so Krebs can move to a fixed V8 sooner.
 
 ## What a bot can reach
 
@@ -92,31 +115,44 @@ these or says when they fall behind, so a person has to look.
 4. If a bug a bot can reach is public and the pinned version does not have the fix, rebuild as below. Until the new library
    is out, tell hosts to run only bots they trust.
 
+Last looked on 2026-11-13. The newest `v8` crate was still 152.2.0, so there was nothing to move to. From the first update
+after Chrome 152 went stable (152.0.7977.75, 2026-09-01) to 157.0.8103.78 (2026-11-11), Chrome's Stable Channel Update
+posts for desktop list 92 fixes in V8, 73 of them rated High, and none marked as used in attacks. Which of them the pinned
+V8 needs was not worked out: some are for code newer than it. Take it that some apply, and keep to bots you trust.
+
 ### Rebuilding and republishing the library
 
 These steps come from `tools/v8-ptrcomp.ps1`, `tools/v8-download.bat` and `vendor/v8`.
 
 1. **Pick the version.** Change `v8 = "=152.2.0"` in `crates/runtime/Cargo.toml`.
 2. **Update `vendor/v8`.** It is that crate without its V8 tree. Carry over Krebs's changes, which are marked `chitin:` in
-   `vendor/v8/build.rs` and `vendor/v8/src/binding.cc`: a cage per isolate, and a version string of its own. Compare it with
-   the published crate of the old version first, in case anything else has changed.
+   `vendor/v8/build.rs` and `vendor/v8/src/binding.cc`: a cage per isolate, and a version string of its own. A third, in
+   `vendor/v8/src/isolate.rs`, only renames a call that newer Rust warns about, and can go once the crate has done the
+   same. Compare it with the published crate of the old version first, in case anything else has changed.
 3. **Update the pins in `tools/v8-ptrcomp.ps1`.** The crate's address and sha256; the `icudtl.dat` commit and sha256, and the
    `chromium_crates_io` commit and digest, both at the commits the new `v8/DEPS` pins. Check that `tools/v8-ptrcomp.patch`
    still applies. A changed patch makes the script extract the sources again.
 4. **Record a new builtins profile.** `tools/v8-ptrcomp.profile` is tied to one V8 and its GN args, and a changed builtin
    aborts the build. `docs/ARCHITECTURE.md` section 2.9 has the recipe. Set `v8_enable_builtins_profiling` in `GN_ARGS` while
    recording, and the script then leaves the old profile out.
-5. **Build.** Run `tools\v8-ptrcomp.ps1`, as its first lines describe. It takes about 40 minutes at `-j 4` the first time,
-   plus about 3 GB of toolchains that the build downloads. The library comes out at
+5. **Record a new C++ profile.** `tools\v8-ptrcomp.profdata` holds the counts V8's C++ is compiled with, and is worth about
+   a tenth of a tick. Old counts do not stop a build: the compiler drops those that no longer fit and says nothing, so the
+   gain goes quietly. `docs/ARCHITECTURE.md` section 2.9 has the recipe: a build with `GN_ARGS=chrome_pgo_phase=1` in a
+   target folder of its own, a recording, and a merge into `tools\v8-ptrcomp.profdata`. This is a second 40 minute build.
+   When there is no time for it, as with a security fix, build with the old file and record later.
+6. **Build.** Run `tools\v8-ptrcomp.ps1`, as its first lines describe. It takes about 40 minutes at `-j 4` the first time,
+   plus about 3 GB of toolchains that the build downloads. It uses the `tools\v8-ptrcomp.profdata` that is there, and
+   warns that it is not the published one, which is right after a new recording. The library comes out at
    `target\ptrcomp\release\gn_out\obj\rusty_v8.lib` and its bindings at `target\ptrcomp\release\gn_out\src_binding.rs`.
-6. **Keep the bindings.** Copy `src_binding.rs` over `vendor/v8/gen/src_binding_ptrcomp_release_x86_64-pc-windows-msvc.rs`,
+7. **Keep the bindings.** Copy `src_binding.rs` over `vendor/v8/gen/src_binding_ptrcomp_release_x86_64-pc-windows-msvc.rs`,
    which is what a build uses when it downloads the library.
-7. **Test.** Set `RUSTY_V8_ARCHIVE` and `RUSTY_V8_SRC_BINDING_PATH` to those two files and run
+8. **Test.** Set `RUSTY_V8_ARCHIVE` and `RUSTY_V8_SRC_BINDING_PATH` to those two files and run
    `cargo test --workspace --release --features runtime/ptrcomp -j 4 --no-fail-fast`. A new V8 can also add a new way to make
    memory outside the allocator, as resizable buffers did, and these tests only know the old ways. Read the release notes
    for anything new on `ArrayBuffer` or `WebAssembly.Memory`, and add it to `LOCK_BUFFERS` in `crates/runtime/src/host.rs`.
-8. **Publish.** Gzip the library as `rusty_v8.lib.gz` and take its sha256: the pin is the hash of the `.gz`. Put that same
-   file in a release with a new tag on both GitHub and Gitea, at `DefaultO/krebs/releases/download/<tag>/rusty_v8.lib.gz`.
-9. **Point the build at it.** Change `V8_TAG` and `V8_SHA256` in `tools/v8-download.bat`, and the tag in the test commands in
-   `README.md`.
-10. **Release Krebs,** and tell hosts to update.
+9. **Publish.** Gzip the library as `rusty_v8.lib.gz` and take its sha256: the pin is the hash of the `.gz`. Gzip the
+   profile as `v8-ptrcomp.profdata.gz`, whose pin is the sha256 of the file before it was gzipped. Put those same two files
+   in a release with a new tag on both GitHub and Gitea, at `DefaultO/krebs/releases/download/<tag>/`.
+10. **Point the build at it.** Change `V8_TAG` and `V8_SHA256` in `tools/v8-download.bat`, `$countsTag` and `$countsSha` in
+    `tools/v8-ptrcomp.ps1`, and the tag in the test commands and under "The fast V8" in `README.md`.
+11. **Release Krebs,** and tell hosts to update.

@@ -141,7 +141,7 @@ unsafe extern "C" fn ab_allocate_uninitialized(f: &VmFlags, len: usize) -> *mut 
 
 unsafe extern "C" fn ab_free(f: &VmFlags, data: *mut c_void, len: usize) {
     f.extra.fetch_sub(len, Relaxed);
-    let _ = f.next_check.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(len)));
+    let _ = f.next_check.update(Relaxed, Relaxed, |n| n.saturating_sub(len));
     // SAFETY: allocated by allocate_buffer with this length.
     unsafe { std::alloc::dealloc(data.cast(), buffer_layout(len)) };
 }
@@ -214,6 +214,10 @@ pub(crate) struct RunCtx {
     pub flags: *const VmFlags,
     /// Promises rejected without a handler (ENV-MICROTASKS), with their reasons.
     pub rejections: Vec<(v8::Global<v8::Promise>, v8::Global<v8::Value>)>,
+    /// The run's room blobs, as `__tick`'s `blobs` numbers them (the `blob` native).
+    pub blobs: Vec<Option<engine::world::RoomBlob>>,
+    /// A mod's say over this run's eval and Function sources (ext.rs).
+    pub codegen: Option<crate::ext::CodegenHook<'static>>,
 }
 
 impl RunCtx {
@@ -235,6 +239,8 @@ impl RunCtx {
             codegen_limit: usize::MAX,
             flags: std::ptr::null(),
             rejections: Vec::new(),
+            blobs: Vec::new(),
+            codegen: None,
         }
     }
 
@@ -315,6 +321,7 @@ pub(crate) fn player_natives<'s>(scope: &mut v8::PinScope<'s, '_>, shard: &str, 
     set_fn(scope, o, "base64ToBuffer", base64_to_buffer);
     set_fn(scope, o, "mark", mark);
     set_fn(scope, o, "docsOff", docs_off);
+    set_fn(scope, o, "blob", blob);
     crate::natives_world::install(scope, o);
     crate::natives_market::install(scope, o);
     for (k, v) in [("shardName", shard), ("profile", profile)] {
@@ -337,6 +344,18 @@ pub(crate) fn system_natives<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<
 fn cpu_time(scope: &mut v8::PinScope, _args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
     if let Some(ms) = with_run(|c| c.meter.now_ms()) {
         rv.set(v8::Number::new(scope, ms).into());
+    }
+}
+
+/// `blob(i)`: the whole text of the run's room blob `i` (§6.6), for a room the VM parses whole: one it did not hold in
+/// its last run, or any room once it stopped taking docs over. Put together on the first call for that room and shared
+/// by every VM after it; undefined when `i` names no room.
+fn blob(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+    let i = args.get(0).uint32_value(scope).unwrap_or(u32::MAX) as usize;
+    let text = with_run(|c| c.blobs.get(i).and_then(Option::as_ref).map(|b| b.text().clone())).flatten();
+    if let Some(text) = text {
+        debug_assert!(text.is_ascii(), "room blobs are ASCII (§3.4)");
+        rv.set(crate::marshal::external_latin1(scope, &text).into());
     }
 }
 
@@ -562,10 +581,25 @@ pub(crate) fn js_str(scope: &mut v8::PinScope, s: v8::Local<v8::String>) -> util
 
 /// ENV-CODEGEN (isolated-vm `CodeGenCallback`): with string codegen disabled on the context, `eval` and
 /// `Function` ask here; sources longer than memory limit / 8 are refused (V8's EvalError), the rest pass.
-pub(crate) fn on_codegen<'s>(_scope: &mut v8::PinScope<'s, '_>, source: v8::Local<'s, v8::Value>, _code_like: bool) -> v8::ModifyCodeGenerationFromStringsResult<'s> {
+/// A mod's `CodegenHook` for the run (ext.rs) then decides the sources that passed.
+pub(crate) fn on_codegen<'s>(scope: &mut v8::PinScope<'s, '_>, source: v8::Local<'s, v8::Value>, _code_like: bool) -> v8::ModifyCodeGenerationFromStringsResult<'s> {
+    use crate::ext::CodegenVerdict;
+    let allow = v8::ModifyCodeGenerationFromStringsResult { codegen_allowed: true, modified_source: None };
+    let deny = v8::ModifyCodeGenerationFromStringsResult { codegen_allowed: false, modified_source: None };
     let limit = with_run(|c| c.codegen_limit).unwrap_or(usize::MAX);
-    let too_long = v8::Local::<v8::String>::try_from(source).is_ok_and(|s| s.length() > limit);
-    v8::ModifyCodeGenerationFromStringsResult { codegen_allowed: !too_long, modified_source: None }
+    let Ok(text) = v8::Local::<v8::String>::try_from(source) else { return allow };
+    if text.length() > limit {
+        return deny;
+    }
+    // Taken out for the call, so the hook never runs with the run context borrowed.
+    let Some(mut hook) = with_run(|c| c.codegen.take()).flatten() else { return allow };
+    let verdict = hook(&text.to_rust_string_lossy(scope));
+    with_run(|c| c.codegen = Some(hook));
+    match verdict {
+        CodegenVerdict::Allow => allow,
+        CodegenVerdict::Deny => deny,
+        CodegenVerdict::Replace(src) => v8::ModifyCodeGenerationFromStringsResult { codegen_allowed: true, modified_source: v8::String::new(scope, src) },
+    }
 }
 
 /// Near-heap-limit callback (ivm NearHeapLimitCallback, environment.cc:221-235). V8 also calls it in

@@ -91,7 +91,7 @@ fn execute_transfer(s: &mut Scope, from: &O, to: &O, rt: &V, amount: V, fee_t: &
         return false;
     }
 
-    let range = calc_rooms_distance(&to_js_string(&g(&fv, atom!("room"))), &to_js_string(&g(&tv, atom!("room"))), true, s.world_size);
+    let range = calc_rooms_distance(&to_js_string(&g(&fv, atom!("room"))), &to_js_string(&g(&tv, atom!("room"))), false, s.world_size);
     let mut transfer_cost = calc_terminal_energy_cost(n(&amount), range);
     if let Some(m) = operate_terminal(&feev, s.game_time) {
         transfer_cost = (transfer_cost * m).ceil();
@@ -334,7 +334,7 @@ pub(crate) fn run(s: &mut Scope) {
     let world_size = s.world_size;
     let dist = |d: &V| {
         let room = order_of(&g(d, atom!("orderId"))).map_or(V::Undef, |o| o.get(atom!("roomName")));
-        calc_rooms_distance(&to_js_string(&g(d, atom!("targetRoomName"))), &to_js_string(&room), true, world_size)
+        calc_rooms_distance(&to_js_string(&g(d, atom!("targetRoomName"))), &to_js_string(&room), false, world_size)
     };
     let mut keyed_deals: Vec<(f64, V)> = terminal_deals.into_iter().map(|d| (dist(&d), d)).collect();
     keyed_deals.sort_by(|a, b| (a.0 - b.0).partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -451,7 +451,7 @@ pub(crate) fn run(s: &mut Scope) {
         }
         let price = n(&order.get(atom!("price")));
         let deal_cost = amount * price;
-        if truthy(&buyer.get(atom!("user"))) && (!truthy(&buyer.get(atom!("money"))) || lt(&buyer.get(atom!("money")), &V::Num(deal_cost))) {
+        if !truthy(&buyer.get(atom!("money"))) || lt(&buyer.get(atom!("money")), &V::Num(deal_cost)) {
             continue;
         }
         let (sid, bid, oid) = (to_js_string(&seller.get(atom!("_id"))), to_js_string(&buyer.get(atom!("_id"))), to_js_string(&order.get(atom!("_id"))));
@@ -480,8 +480,6 @@ pub(crate) fn run(s: &mut Scope) {
         if let Some(k) = rk {
             s.bulk_users.inc(Target::Id(&bid), &[atom!("resources"), k], amount);
         }
-        // `buyer.money -= dealCost` after the live `$inc`: vanilla's in-memory balance drops twice
-        buyer.set(atom!("money"), V::Num(n(&buyer.get(atom!("money"))) - deal_cost));
         let entry = money_entry(s, &V::Str(bid.clone()), "market.buy", n(&buyer.get(atom!("money"))) / 1000.0, -deal_cost / 1000.0, market);
         s.bulk_users_money.insert(&entry, None);
         let bulk = orders_bulk(s, &order);

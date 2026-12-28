@@ -12,6 +12,9 @@ Each mod is a repository of its own, added here as a git submodule, and the core
 | `mods/matchrun` | krebs-matchrun, on [GitHub](https://github.com/DefaultO/krebs-matchrun) and [Gitea](https://gitea.defaul.to/DefaultO/krebs-matchrun) | Runs inside a match's own server. `mods/bare` needs it. |
 | `mods/matchrules` | krebs-matchrules, on [GitHub](https://github.com/DefaultO/krebs-matchrules) and [Gitea](https://gitea.defaul.to/DefaultO/krebs-matchrules) | Match rules and stats. Nothing enables it yet. |
 | `mods/example` | krebs-example, on [GitHub](https://github.com/DefaultO/krebs-example) and [Gitea](https://gitea.defaul.to/DefaultO/krebs-example) | Shows every kind of registration. Copy it to start a mod. |
+| `mods/season12` | krebs-season12, on [GitHub](https://github.com/DefaultO/krebs-season12) and [Gitea](https://gitea.defaul.to/DefaultO/krebs-season12) | Screeps Season 12: terminal nodes and their network as engine 4.4.0 has them, the season's market rules, and placeholders for NPC traders, commodity points and Raider Nests. Nothing enables it. |
+| `mods/powerclasses` | krebs-powerclasses, on [GitHub](https://github.com/DefaultO/krebs-powerclasses) and [Gitea](https://gitea.defaul.to/DefaultO/krebs-powerclasses) | The Commander and the Executor, the power creep classes Screeps planned besides the Operator. Nothing enables it. |
+| `mods/anti-eval` | krebs-anti-eval, on [GitHub](https://github.com/DefaultO/krebs-anti-eval) and [Gitea](https://gitea.defaul.to/DefaultO/krebs-anti-eval) | Proof of concept: stops code in a bot that another player's data decided (`eval`, `Function`, WebAssembly). Nothing enables it. |
 
 A clone without submodules leaves empty folders here, which is fine: the workspace does not list `mods/*`, and the
 block in `crates/modlist/Cargo.toml` is empty in the repository. A mod becomes a workspace member through the line
@@ -39,8 +42,12 @@ cannot load a manifest whose dependency folder is gone, so build.rs never gets t
 
 `backend::mods::Registry` (ARCHITECTURE.md §10.1):
 
-* `engine`: engine hooks. Processor hooks (custom intents, object ticks, room and global stages), crons,
-  world-generation hooks, main-loop stage events. Hooks are plain `fn`s; state kept between calls lives in statics.
+* `engine`: engine hooks. Processor hooks (custom intents, object ticks, room and global stages, a room's last step
+  before its tick loop, power classes and powers), crons, world-generation hooks, main-loop stage events. Hooks are
+  plain `fn`s; state kept between calls lives in statics. `intent_types` are vanilla's `customIntentTypes`: the
+  runner's storeIntents keeps a player's intent of such a name, its fields sanitized as declared, and an
+  `object_intents` handler for it then gets it (`mods/powerclasses` sends its powers as `classPower`). A built-in name
+  keeps its own fields. No mod hook reads a custom global or room intent yet.
 * `routes`: HTTP routes, `fn(&Request, &ApiCtx) -> Response`. `ctx.published.get()` is the last published world;
   `backend::call(&ctx.commands, |w| …)` runs a change on the tick thread before the next tick.
 * `server_data`: `config.backend` assignments as vanilla mods make them, `(path, value)` meaning
@@ -53,6 +60,11 @@ cannot load a manifest whose dependency folder is gone, so build.rs never gets t
 * `js_game`: game-slot JS, evaluated in every player VM after the game API as module `mods/<mod>.js`. Its exports
   may carry `customObjectPrototypes` (`[[objectType, name, opts], …]`, vanilla's `registerCustomObjectPrototype`
   arguments) and `customIntentTypes`.
+* `client_js`: scripts that run in the game client's page, with its globals (`GameRenderer`, `angular`, …), for what
+  `server_data` cannot reach. `/api/version` carries them in one `serverData.features` menu item that runs them and
+  hides itself, each script in a function of its own, every time the client connects, so a script must leave alone what
+  an earlier run already changed. `mods/powerclasses` uses one to show its powers' icons as the client shows an
+  Operator's. A mod that replaces the client's menu, as `mods/bare` does, removes them.
 * `data_dir`: the server's data directory, for files the mod keeps.
 
 `mods/example` uses each of these. `krebs bench --mods <names>` runs a benchmark with mods enabled.

@@ -105,6 +105,7 @@ pub mod intents {
             pub mod defence;
             #[allow(clippy::module_inception)]
             pub mod stronghold;
+            pub mod targeting;
         }
         pub mod tick;
         pub mod transfer;
@@ -449,6 +450,13 @@ pub fn process_room(ctx: &TickCtx, room: RoomIdx, prev: &Arc<RoomSnapshot>, inte
         let mut ops = Vec::new();
         index_ops(room, &prev.objects, &next.objects, ctx.user_ids, &mut ops);
         out.index = Some((prev.clone(), ops));
+        // §6.6: a room some player sees goes to its VMs as each changed doc's JSON. Written here, on the thread that
+        // just made the docs, and not by the first runner to ask: on a late world that was 2 ms of every run.
+        if prev.viewed() {
+            for d in &next.objects {
+                d.json();
+            }
+        }
     }
     out
 }
@@ -870,6 +878,10 @@ fn run_steps(scope: &mut RoomScope, intents: RoomIntents, ticks: &[(&str, TickFn
         scope.room_objects.iter().filter(|o| o.eq_str(atom!("type"), "spawn") || o.eq_str(atom!("type"), "extension")).for_each(&mut add_energy);
     }
     scope.energy_available = lodash_sum(&energies);
+
+    for f in &ctx.hooks.pre_tick {
+        f(scope);
+    }
 
     // PROC-TICK-LOOP (processor.js:342-483).
     let kinds: Vec<K> = ticks.iter().map(|(t, _)| K::named(t)).collect();
@@ -1950,7 +1962,7 @@ fn from_words(hi: i32, lo: u32) -> f64 {
 /// `Math.pow`: V8's fdlibm `__ieee754_pow` (e_pow.c), with ECMAScript's NaN for `(±1) ** ±∞` and NaN `y`.
 /// Rust's `powf` (the platform libm) differs in the last ulp for some inputs.
 #[allow(clippy::excessive_precision, clippy::approx_constant, clippy::eq_op)] // fdlibm verbatim: constants, NaN as (z-z)/(z-z)
-pub(crate) fn js_pow(x: f64, y: f64) -> f64 {
+pub fn js_pow(x: f64, y: f64) -> f64 {
     if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) {
         return f64::NAN;
     }
@@ -2947,17 +2959,16 @@ pub(crate) mod tests {
         assert!(r.next.as_ref().unwrap().map_view.contains(r#""u1":[[10,10]]"#));
     }
 
-    /// BUG-DIE-DOUBLE (R): hits ≤ 0 calls _die at tick.js:110 and again at tick.js:134.
+    /// Since engine 4.4.3 (c6142e43) a creep with hits ≤ 0 dies once: one tombstone, one lost creep.
     #[test]
-    fn violent_death_twice() {
+    fn violent_death_once() {
         let f = Fixture::new();
         let prev = snapshot(&[creep("c1", 10, 10, &["move"], r#"{"energy":5}"#, 50, "").replace(r#""hits":100,"hitsMax""#, r#""hits":0,"hitsMax""#)]);
         let r = f.run(&prev, RoomIntents { users: Vec::new() });
         let ins = inserts(&r);
-        assert_eq!(ins.len(), 2, "{ins:?}");
-        assert_eq!(ins[0], ins[1]);
+        assert_eq!(ins.len(), 1, "{ins:?}");
         assert!(ins[0].ends_with(r#""store":{"energy":15}}"#), "10 body energy (0.2 × 1500/1500 × 50) + 5 carried: {}", ins[0]);
-        assert_eq!(r.stats, vec![(U1, atom!("creepsLost"), 1.0), (U1, atom!("creepsLost"), 1.0)]);
+        assert_eq!(r.stats, vec![(U1, atom!("creepsLost"), 1.0)]);
     }
 
     /// movement.js:204-251 and _add-fatigue.js: cost 2 per non-MOVE part on plain (10 on swamp, 1 on a
@@ -2998,19 +3009,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// BUG-CRASH-WITHDRAW (C): private replicates the room crash, mmo skips the intent.
+    /// Since engine 4.4.3 (c6142e43) a withdraw from a target without a store is skipped (it crashed the room before).
     #[test]
-    fn withdraw_crash_by_profile() {
+    fn withdraw_without_store() {
         let mut f = Fixture::new();
         let road = r#"{"_id":"r1","type":"road","x":11,"y":10,"room":"W1N1","hits":5000,"hitsMax":5000}"#;
         let prev = snapshot(&[creep("c1", 10, 10, &["carry", "move"], "{}", 50, ""), road.into()]);
         let i = || intents(&[(U1, &[("c1", r#"{"withdraw":{"id":"r1","amount":10,"resourceType":"energy"}}"#)])]);
-        let r = f.run(&prev, i());
-        assert_eq!(r.crashed, Some(Crash("Cannot read properties of undefined (reading 'energy')".into())));
-        assert!(r.next.is_none() && !r.activate_next && r.inserts.is_empty());
-        f.compat = policy::Compat::new(policy::Profile::Mmo);
-        let r = f.run(&prev, i());
-        assert!(r.crashed.is_none() && r.activate_next);
+        for profile in [policy::Profile::Private, policy::Profile::Mmo] {
+            f.compat = policy::Compat::new(profile);
+            let r = f.run(&prev, i());
+            assert!(r.crashed.is_none() && r.activate_next);
+        }
     }
 
     /// An unchanged room keeps its snapshot (§5.2 step 11).

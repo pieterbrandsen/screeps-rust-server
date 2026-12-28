@@ -115,6 +115,12 @@ exports.make = function(_runtimeData, _intents, _register, _globals) {
             return C.ERR_BUSY;
         }
 
+        const structure = data(this.id);
+        if(!C.CONSTRUCTION_COST[structure.type] ||
+            (structure.type == C.STRUCTURE_WALL && structure.decayTime && !structure.user)) {
+            return C.ERR_INVALID_TARGET;
+        }
+
         intents.pushByName('room', 'destroyStructure', {roomName: this.room.name, id: this.id});
         return C.OK;
     });
@@ -805,7 +811,7 @@ exports.make = function(_runtimeData, _intents, _register, _globals) {
         if(data(this.id).cooldownTime > runtimeData.time) {
             return C.ERR_TIRED;
         }
-        var range = utils.calcRoomsDistance(data(this.id).room, targetRoomName, true);
+        var range = utils.calcRoomsDistance(data(this.id).room, targetRoomName);
         var cost = utils.calcTerminalEnergyCost(amount,range);
         if(resourceType != C.RESOURCE_ENERGY && data(this.id).store.energy < cost ||
         resourceType == C.RESOURCE_ENERGY && data(this.id).store.energy < amount + cost) {
@@ -888,7 +894,8 @@ exports.make = function(_runtimeData, _intents, _register, _globals) {
             return C.ERR_NOT_OWNER;
         }
         if(!target || !target.id || !register.structures[target.id] ||
-        !(target instanceof Structure) && !(target instanceof StructureSpawn)) {
+            !(target instanceof Structure) && !(target instanceof StructureSpawn) ||
+            !C.CONSTRUCTION_COST[target.structureType]) {
             register.assertTargetObject(target);
             return C.ERR_INVALID_TARGET;
         }

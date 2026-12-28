@@ -117,8 +117,18 @@ One more that does not come from Krebs:
 
 ## Develop
 
-You need Windows, [Rust](https://rustup.rs) and the
-[C++ build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/). Rust's setup offers to install them.
+Krebs builds on Windows (x64), macOS (Apple silicon and Intel) and Linux (x64 and arm64). You need
+[Rust](https://rustup.rs) 1.95 or newer (`rustup update` gets it) and a C++ toolchain: on Windows the
+[C++ build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/), which Rust's setup offers to install; on macOS
+the command line tools (`xcode-select --install`); on Linux a C compiler and linker (`build-essential` or the like).
+Each Windows script below has a `.sh` twin for macOS and Linux.
+
+The downloads are built and tested on Windows. The macOS and Linux builds come from people who run Krebs there, and no
+release is tested on them. `tools\check-platforms.bat` checks from Windows that every crate and test still compiles for
+Linux and macOS, on x64 and arm64, without linking or running anything. Run it before a release, and after any change
+that touches the system: it needs the four targets from `rustup target add` once, and says which. On GitHub,
+[.github/workflows/test.yml](.github/workflows/test.yml) builds Krebs and runs the tests below on Linux and macOS, on x64
+and arm64, for every push to `main` and every pull request.
 
 ```
 git clone --recursive https://github.com/DefaultO/krebs.git
@@ -144,7 +154,7 @@ git config submodule.mods/bare.url https://github.com/DefaultO/krebs-bare.git
 git submodule update --init mods/bare
 ```
 
-`run.bat` builds the server if the code changed, makes a world on the first run and starts it. Extra arguments go to the
+`run.bat` (Windows) or `./run.sh` (macOS, Linux) builds the server if the code changed, makes a world on the first run and starts it. Extra arguments go to the
 server. Page files in `mods/bare` reload on a reconnect.
 
 With the mods here, a build lists them in `crates/modlist/Cargo.toml` and `Cargo.lock`, and neither list belongs in a commit.
@@ -159,7 +169,11 @@ git pull
 
 ```
 tools\package.bat    the zip for players, in dist\, built in a clean copy, with everything in a Krebs folder
+tools/package.sh     the same on macOS (a .zip) and Linux (a .tar.gz), for the machine it runs on
 ```
+
+The archive from `tools/package.sh` holds the Windows `README.txt` and, beside it, `README-macos-linux.txt`, which says what
+is different there and that it is not a tested release.
 
 A release is built from a fresh clone at its tag, so that it holds what that commit says and nothing else.
 `tools\package.bat` stops at anything a clone would not have: uncommitted changes, files `git status` has been told to skip
@@ -169,23 +183,36 @@ is not in the repository. Set `KREBS_ALLOW_DIRTY=1` for a trial build, which is 
 ### The fast V8
 
 Bots run on V8. Krebs uses its own build with pointer compression and profile-guided builtins, which makes ticks about 25%
-faster. `run.bat` downloads that library once, as a prebuilt, and the matching bindings are in `vendor/v8/gen`. You do not
-have to build it. `tools/v8-ptrcomp.ps1` is how it was made, which takes about 40 minutes. `tools/v8-download.bat` fetches it
-from GitHub, or from Gitea if that fails, and a pinned sha256 has to match either way.
+faster. Since the library `v8-152.2.0-fast-2`, V8's C++ is compiled with a recorded profile too, which takes about another
+tenth off a tick. `run.bat` downloads that library once, as a prebuilt, and the matching bindings are in `vendor/v8/gen`.
+You do not have to build it. `tools/v8-ptrcomp.ps1` is how it was made, which takes about 40 minutes.
+`tools/v8-download.bat` fetches it from GitHub, or from Gitea if that fails, and a pinned sha256 has to match either way.
+
+That library is built for Windows only. On macOS and Linux, `run.sh` and `tools/dist.sh` use the plain prebuilt that the
+v8 crate downloads once from [denoland/rusty_v8](https://github.com/denoland/rusty_v8/releases), without pointer
+compression: its pointer-compressed prebuilt shares one 4 GB cage among all bots, which a server with many of them runs
+out of. A library with a cage per isolate built on that machine at `target/ptrcomp/release/gn_out` is used instead when it
+is there. `tools/v8-env.sh` says which, and pins the sha256 of the plain prebuilt for the four targets, as
+`tools/v8-download.bat` does for the Windows library: a build stops if the archive it fetched is another one.
 
 ### Tests
 
 ```
 cargo test
-set RUSTY_V8_ARCHIVE=https://github.com/DefaultO/krebs/releases/download/v8-152.2.0-fast/rusty_v8.lib.gz
+set RUSTY_V8_ARCHIVE=https://github.com/DefaultO/krebs/releases/download/v8-152.2.0-fast-2/rusty_v8.lib.gz
 cargo test --workspace --release --features runtime/ptrcomp -j 4 --no-fail-fast
 ```
 
-Those are for cmd: in PowerShell the middle line is `$env:RUSTY_V8_ARCHIVE="..."`. The address also works with
+On macOS and Linux leave out the middle line and `--features runtime/ptrcomp`: the v8 crate fetches its own prebuilt, and `tools/v8-env.sh` says why it has to be the one without pointer compression. Those are for cmd: in PowerShell the middle line is `$env:RUSTY_V8_ARCHIVE="..."`. The address also works with
 `gitea.defaul.to` in place of `github.com`. The first command runs the crates that need
 no V8. The last runs everything, and has to be `--release`: debug V8 tests crash
 in `Isolate::new`. `-j 4` is there because V8 crates take a lot of memory to link. A mod that is checked out is tested with
 the rest.
+
+Two tests hold Krebs to a time that only a machine with its cores to itself keeps: `thousand_isolates` gives 1000 VMs
+5 seconds, and `infinite_loop_dies_at_the_deadline` wants a bot stopped within 2 ms of its limit. A machine that shares
+its cores with other work, like the ones GitHub runs the tests on, says little by missing those: set
+`KREBS_TEST_SHARED_MACHINE=1` there, and they allow 60 seconds and 45 ms.
 
 `node tools/parity-report.js` regenerates `docs/parity-status.md`. The scripts in `tools/oracle` re-record the test fixtures
 from the official server, which they find through `SCREEPS_ROOT`. Building and testing do not need them.

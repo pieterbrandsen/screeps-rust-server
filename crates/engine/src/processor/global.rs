@@ -113,8 +113,13 @@ pub(crate) struct Scope<'w> {
     pub user_power_creeps: Vec<O>,
     /// market.orders, collection order.
     pub orders: Vec<O>,
+    /// Power classes and `POWER_INFO` entries the mods add (`ProcessorHooks::power_classes`, `powers`).
+    pub power_classes: Vec<&'static str>,
+    pub powers: Vec<&'static crate::constants::PowerInfo>,
     /// roomObjects (terminal/powerSpawn/powerCreep docs), converted on first touch, by seq.
     room_objects: HashMap<u64, O>,
+    /// What `_diePowerCreep` pulled out of `roomObjectsByType.powerCreep`.
+    pub pulled_power_creeps: Vec<O>,
     rng: Option<Rng>,
     seed: u64,
     time: u64,
@@ -189,7 +194,10 @@ impl<'w> Scope<'w> {
             user_intents,
             user_power_creeps,
             orders,
+            power_classes: ctx.hooks.power_classes.clone(),
+            powers: ctx.hooks.powers.clone(),
             room_objects: HashMap::new(),
+            pulled_power_creeps: Vec::new(),
             rng: None,
             seed: w.seed,
             time: ctx.time,
@@ -254,7 +262,9 @@ impl<'w> Scope<'w> {
         let w = self.w;
         let mut docs: Vec<&DocRef> = w.index.power_creep_rooms.iter().flat_map(|&r| w.rooms[r as usize].objects.iter()).filter(|d| d.kind() == "powerCreep").collect();
         docs.sort_by_key(|d| d.seq);
-        docs.into_iter().map(|d| self.room_object(d)).collect()
+        let mut creeps: Vec<O> = docs.into_iter().map(|d| self.room_object(d)).collect();
+        creeps.retain(|o| !self.pulled_power_creeps.iter().any(|p| p.same(o)));
+        creeps
     }
 
     /// `Math.random` of the global stage: the global stream of T (RNG-SEED), created on first draw.

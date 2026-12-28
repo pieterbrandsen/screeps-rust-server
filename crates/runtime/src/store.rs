@@ -9,24 +9,26 @@
 //! reach Object.prototype (vanilla's prototype pollution); and every throw (the JS error text and stack).
 //! In the subset both paths give the same Json (tests::matches_the_system_isolate).
 
-use engine::system::{sanitize_intent, sanitize_user_intents, INTENT_TYPES};
+use engine::system::{sanitize_intent, sanitize_user_intents, CustomIntentTypes, INTENT_TYPES};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use util::json::Json;
 
-/// A deserialized value of the subset.
+/// A deserialized value of the subset. ASCII strings, which nearly all are (names, ids, a tick's visuals), stay in the
+/// bytes they were read from.
 #[derive(Debug)]
-enum Js {
+enum Js<'a> {
     Undef,
     Null,
     Bool(bool),
     Num(f64),
-    Str(String),
-    Arr(Vec<Js>),
-    Obj(Vec<(String, Js)>),
+    Str(Cow<'a, str>),
+    Arr(Vec<Js<'a>>),
+    Obj(Vec<(Cow<'a, str>, Js<'a>)>),
 }
 
-impl Js {
-    fn get(&self, key: &str) -> &Js {
+impl Js<'_> {
+    fn get(&self, key: &str) -> &Self {
         match self {
             Js::Obj(props) => props.iter().find(|(k, _)| k == key).map_or(&Js::Undef, |(_, v)| v),
             _ => &Js::Undef,
@@ -56,14 +58,14 @@ const OBJECT_PROTOTYPE: &[&str] = &[
 const SCAN: usize = 16;
 
 /// `__store(out, userId)` for a subset outMessage: the Json host/system.js returns (after JSON.parse), or `None`
-/// for the system isolate. `object_room` is the objectRoom native.
-pub(crate) fn store(bytes: &[u8], object_room: impl Fn(&str) -> Option<String>) -> Option<Json> {
+/// for the system isolate. `object_room` is the objectRoom native, `custom` the mods' `customIntentTypes`.
+pub(crate) fn store(bytes: &[u8], object_room: impl Fn(&str) -> Option<String>, custom: CustomIntentTypes) -> Option<Json> {
     let out = Wire::new(bytes)?.value(0)?;
     if !matches!(out, Js::Obj(_)) {
         return None;
     }
     let list = out.get("intentsList");
-    let intents = store_intents(list, &object_room)?;
+    let intents = store_intents(list, &object_room, custom)?;
     let count = intents_count(list);
     // JSON.stringify of host/system.js's literal: undefined members are left out
     let mut o = Vec::new();
@@ -152,7 +154,7 @@ fn node_json(n: Node) -> Option<Json> {
 }
 
 // vanilla: utils.js:405 storeIntents (host/system.js)
-fn store_intents(user_intents: &Js, object_room: &impl Fn(&str) -> Option<String>) -> Option<Json> {
+fn store_intents(user_intents: &Js, object_room: &impl Fn(&str) -> Option<String>, custom: CustomIntentTypes) -> Option<Json> {
     let mut intents = Map::default();
 
     let entries = match user_intents {
@@ -167,6 +169,7 @@ fn store_intents(user_intents: &Js, object_room: &impl Fn(&str) -> Option<String
             return None;
         }
 
+        let i: &str = i;
         if i == "notify" {
             let input = Json::Obj(vec![("notify".into(), input_json(value)?)]);
             let notify = sanitize_user_intents(&input, &[]).ok()?.get(engine::doc::Atom::intern("notify")).map(|v| v.to_json());
@@ -175,12 +178,12 @@ fn store_intents(user_intents: &Js, object_room: &impl Fn(&str) -> Option<String
         }
 
         if i == "room" {
-            sanitize_user_room_intents(value, &mut intents)?;
+            sanitize_user_room_intents(value, &mut intents, custom)?;
             continue;
         }
 
         if i == "global" {
-            let global = sanitize_user_intents(&input_json(value)?, &[]).ok()?;
+            let global = sanitize_user_intents(&input_json(value)?, custom).ok()?;
             assign(&mut intents, "global", Node::Json(engine::doc::Val::Obj(global).to_json()));
             continue;
         }
@@ -188,19 +191,20 @@ fn store_intents(user_intents: &Js, object_room: &impl Fn(&str) -> Option<String
         let room = match object_room(i) {
             Some(room) => room,
             // `({})[i]`: inherited members are truthy objects without a room
-            None if OBJECT_PROTOTYPE.contains(&i.as_str()) => return None,
+            None if OBJECT_PROTOTYPE.contains(&i) => return None,
             None => continue,
         };
 
-        let sanitized = sanitize_user_intents(&input_json(value)?, &[]).ok()?;
+        let sanitized = sanitize_user_intents(&input_json(value)?, custom).ok()?;
         assign(map_at(&mut intents, &room)?, i, Node::Json(engine::doc::Val::Obj(sanitized).to_json()));
     }
 
     node_json(Node::Map(intents))
 }
 
-// vanilla: system.js:116 sanitizeUserRoomIntents (built-in names; customIntentTypes is always `{}` here)
-fn sanitize_user_room_intents(input: &Js, result: &mut Map) -> Option<()> {
+// vanilla: system.js:116 sanitizeUserRoomIntents: the built-in names, then the mods' (`intentTypes[name]` comes first
+// in sanitizeIntent, so passing `custom` for a built-in name changes nothing)
+fn sanitize_user_room_intents(input: &Js, result: &mut Map, custom: CustomIntentTypes) -> Option<()> {
     match input {
         // `input[name]` throws
         Js::Undef | Js::Null => return None,
@@ -208,7 +212,7 @@ fn sanitize_user_room_intents(input: &Js, result: &mut Map) -> Option<()> {
         // primitives and arrays have no own intent names; inherited ones are not intent names either
         _ => return Some(()),
     }
-    for &(name, _) in INTENT_TYPES {
+    for &(name, _) in INTENT_TYPES.iter().chain(custom) {
         let list = input.get(name);
         if !list.truthy() {
             continue;
@@ -216,7 +220,7 @@ fn sanitize_user_room_intents(input: &Js, result: &mut Map) -> Option<()> {
         // `for(let intent of input[name])`: only arrays here (strings iterate, other values throw)
         let Js::Arr(items) = list else { return None };
         for intent in items {
-            let sanitized = sanitize_intent(name, &input_json(intent)?, &[]).ok()?;
+            let sanitized = sanitize_intent(name, &input_json(intent)?, custom).ok()?;
             // `"" + roomName` for types with a roomName field, `undefined` (the key "undefined") without one
             let grouping_value = match sanitized.get(engine::doc::Atom::intern("roomName")) {
                 Some(engine::doc::Val::Str(s)) => s.to_string(),
@@ -274,10 +278,10 @@ fn input_json(v: &Js) -> Option<Json> {
         Js::Null => Json::Null,
         Js::Bool(b) => Json::Bool(*b),
         Js::Num(n) => Json::Num(*n),
-        Js::Str(s) => Json::Str(s.clone()),
+        Js::Str(s) => Json::Str(s.to_string()),
         Js::Arr(items) => Json::Arr(items.iter().map(input_json).collect::<Option<_>>()?),
         Js::Obj(props) => Json::Obj(
-            props.iter().filter(|(_, v)| !matches!(v, Js::Undef)).map(|(k, v)| Some((k.clone(), input_json(v)?))).collect::<Option<_>>()?,
+            props.iter().filter(|(_, v)| !matches!(v, Js::Undef)).map(|(k, v)| Some((k.to_string(), input_json(v)?))).collect::<Option<_>>()?,
         ),
     })
 }
@@ -291,18 +295,18 @@ fn json(v: &Js) -> Option<Json> {
         Js::Bool(b) => Json::Bool(*b),
         Js::Num(n) if n.is_finite() => Json::Num(if *n == 0.0 { 0.0 } else { *n }),
         Js::Num(_) => Json::Null,
-        Js::Str(s) => Json::Str(s.clone()),
+        Js::Str(s) => Json::Str(s.to_string()),
         Js::Arr(items) => Json::Arr(items.iter().map(|x| json(x).unwrap_or(Json::Null)).collect()),
-        Js::Obj(props) => Json::Obj(props.iter().filter_map(|(k, v)| Some((k.clone(), json(v)?))).collect()),
+        Js::Obj(props) => Json::Obj(props.iter().filter_map(|(k, v)| Some((k.to_string(), json(v)?))).collect()),
     })
 }
 
-fn has_repeats(props: &[(String, Js)]) -> bool {
+fn has_repeats(props: &[(Cow<str>, Js)]) -> bool {
     if props.len() <= SCAN {
         return props.iter().enumerate().any(|(i, (k, _))| props[..i].iter().any(|(earlier, _)| earlier == k));
     }
     let mut seen = HashSet::with_capacity(props.len());
-    !props.iter().all(|(k, _)| seen.insert(k.as_str()))
+    !props.iter().all(|(k, _)| seen.insert(&**k))
 }
 
 /// ValueSerializer bytes (v8/src/objects/value-serializer.cc, format 13-16), the subset only.
@@ -365,7 +369,7 @@ impl<'a> Wire<'a> {
     }
 
     // ReadObjectInternal for the subset tags
-    fn value(&mut self, depth: usize) -> Option<Js> {
+    fn value(&mut self, depth: usize) -> Option<Js<'a>> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -386,7 +390,7 @@ impl<'a> Wire<'a> {
             b'N' => Js::Num(f64::from_le_bytes(self.bytes(8)?.try_into().ok()?)),
             b'"' | b'c' => Js::Str(self.string_body()?),
             b'o' => {
-                let mut props: Vec<(String, Js)> = Vec::new();
+                let mut props: Vec<(Cow<'a, str>, Js<'a>)> = Vec::new();
                 while self.peek_tag()? != b'{' {
                     // string keys only: number keys and array-index strings keep JS key order out of this path
                     let Js::Str(key) = self.value(depth + 1)? else { return None };
@@ -441,18 +445,18 @@ impl<'a> Wire<'a> {
     }
 
     // ReadOneByteString / ReadTwoByteString (the tag already read); a lone surrogate is not handled
-    fn string_body(&mut self) -> Option<String> {
+    fn string_body(&mut self) -> Option<Cow<'a, str>> {
         let tag = self.b[self.pos - 1];
         let n = self.varint()? as usize;
         let raw = self.bytes(n)?;
         if tag == b'"' {
             // Latin-1; visuals are long and ASCII, and ASCII is its own UTF-8
-            return Some(if raw.is_ascii() { std::str::from_utf8(raw).ok()?.to_string() } else { raw.iter().map(|&c| c as char).collect() });
+            return Some(if raw.is_ascii() { Cow::Borrowed(std::str::from_utf8(raw).ok()?) } else { Cow::Owned(raw.iter().map(|&c| c as char).collect()) });
         }
         if n % 2 != 0 {
             return None;
         }
-        String::from_utf16(&raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).ok()
+        String::from_utf16(&raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).ok().map(Cow::Owned)
     }
 }
 
@@ -483,7 +487,7 @@ mod tests {
     }
 
     fn native(src: &str) -> Option<String> {
-        store(&serialize(src), room_of).map(|j| j.stringify())
+        store(&serialize(src), room_of, &[]).map(|j| j.stringify())
     }
 
     /// The world the system isolate's objectRoom native sees, as room_of.
@@ -541,6 +545,10 @@ mod tests {
     }
 
     fn runtime() -> crate::Runtime {
+        runtime_with(Vec::new())
+    }
+
+    fn runtime_with(custom_intent_types: Vec<(&'static str, engine::system::IntentType)>) -> crate::Runtime {
         crate::init_v8();
         let cfg = crate::RuntimeConfig {
             runner_threads: 1,
@@ -555,7 +563,49 @@ mod tests {
             profile: engine::policy::Profile::Private,
             shard_name: "shard0".into(),
         };
-        crate::Runtime::new(cfg, crate::Bundle { files: crate::bundle::FILES, mod_game_js: Vec::new() })
+        crate::Runtime::new(cfg, crate::Bundle { files: crate::bundle::FILES, mod_game_js: Vec::new(), custom_intent_types })
+    }
+
+    /// A mod's intent types: `glow` twice (the second wins, at the first one's place), `plant` grouped by room.
+    const CUSTOM: &[(&str, engine::system::IntentType)] = {
+        use engine::system::FieldType::*;
+        &[
+            ("glow", &[("id", String)]),
+            ("plant", &[("roomName", String), ("x", Number), ("y", Number), ("label", UserString)]),
+            ("glow", &[("id", String), ("power", Number), ("colors", StringArr)]),
+        ]
+    };
+
+    /// Intents of the mods' types reach `intents` on both paths, the same; without them both drop the same intents.
+    #[test]
+    fn custom_intent_types_reach_both_paths() {
+        let src = "({type: 'done', usedTime: 1, intentsList: {
+            obj1: {glow: {id: 7, power: '3', colors: ['red', 2], extra: 1}, move: {direction: 2}, unknown: {a: 1}},
+            obj2: {glow: [{id: 'a'}, {power: 1.5}]},
+            global: {glow: {id: 'g'}, createPowerCreep: {name: 'p', className: 'commander'}},
+            room: {plant: [{roomName: 'W3N3', x: '4', y: 5, label: 'x'.repeat(120)}], createFlag: [{roomName: 'W3N3', x: 1, y: 1, name: 'f', color: 1, secondaryColor: 1}]}},
+            console: {log: [], results: []}})";
+        let bytes = serialize(src);
+        let merged = engine::system::merge_custom_intent_types(CUSTOM);
+        assert_eq!(merged.iter().map(|m| (m.0, m.1.len())).collect::<Vec<_>>(), [("glow", 3), ("plant", 4)]);
+
+        let with = store(&bytes, room_of, &merged).expect("the native path").stringify();
+        assert_eq!(Ok(with.clone()), system_store(&runtime_with(CUSTOM.to_vec()), &bytes));
+        let intents = Json::parse(&with).unwrap();
+        let intents = intents.get("intents").unwrap();
+        assert_eq!(
+            intents.get("W1N1").unwrap().get("obj1").unwrap().stringify(),
+            r#"{"move":{"id":"undefined","direction":2},"glow":{"id":"7","power":3,"colors":["red","2"]}}"#
+        );
+        // a missing number field is NaN, which the transport writes as null; a missing array is left out
+        assert_eq!(intents.get("W2N1").unwrap().get("obj2").unwrap().stringify(), r#"{"glow":[{"id":"a","power":null},{"id":"undefined","power":1}]}"#);
+        assert_eq!(intents.get("global").unwrap().get("glow").unwrap().stringify(), r#"{"id":"g","power":null}"#);
+        let plant = intents.get("W3N3").unwrap().get("room").unwrap().get("plant").unwrap().stringify();
+        assert_eq!(plant, format!(r#"[{{"roomName":"W3N3","x":4,"y":5,"label":"{}"}}]"#, "x".repeat(100)));
+
+        let without = store(&bytes, room_of, &[]).expect("the native path").stringify();
+        assert_eq!(Ok(without.clone()), system_store(&runtime(), &bytes));
+        assert!(!without.contains("glow") && !without.contains("plant"), "{without}");
     }
 
     #[test]
@@ -598,7 +648,7 @@ mod tests {
     }
 
     /// Everything a bot picks the size of goes through here after its CPU has stopped. Each of these took minutes at this
-    /// size when the decoder or the room groups scanned.
+    /// size when the decoder or the room groups scanned, so a minute each tells the two apart on any machine.
     #[test]
     fn large_outputs_take_linear_time() {
         let n = 200_000;
@@ -608,8 +658,8 @@ mod tests {
         for src in [object, visuals, groups] {
             let bytes = serialize(&src);
             let t = std::time::Instant::now();
-            assert!(store(&bytes, room_of).is_some());
-            assert!(t.elapsed().as_secs_f64() < 5.0, "{:?}", t.elapsed());
+            assert!(store(&bytes, room_of, &[]).is_some());
+            assert!(t.elapsed().as_secs_f64() < 60.0, "{:?}", t.elapsed());
         }
     }
 
@@ -635,7 +685,7 @@ mod tests {
 
     #[test]
     fn repeated_keys_are_found_at_any_size() {
-        let keys = |n: usize| (0..n).map(|i| (format!("k{i}"), Js::Null)).collect::<Vec<_>>();
+        let keys = |n: usize| (0..n).map(|i| (Cow::Owned(format!("k{i}")), Js::Null)).collect::<Vec<_>>();
         for n in [2, SCAN, SCAN + 1, 1000] {
             assert!(!has_repeats(&keys(n)), "{n}");
             let mut repeated = keys(n);
@@ -670,7 +720,7 @@ mod tests {
         let mut native_taken = 0;
         for src in &cases {
             let bytes = serialize(src);
-            let Some(n) = store(&bytes, room_of) else { continue };
+            let Some(n) = store(&bytes, room_of, &[]) else { continue };
             native_taken += 1;
             assert_eq!(Ok(n.stringify()), system_store(&rt, &bytes), "{src}");
         }

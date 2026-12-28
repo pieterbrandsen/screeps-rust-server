@@ -671,7 +671,7 @@ mod tests {
     fn mods_hear_subscribe_unsubscribe_and_close() {
         let p = crate::Published::new(crate::fake::view(&crate::fake::world()));
         let (tx, _rx) = std::sync::mpsc::channel();
-        let _ = p.mods.set(crate::server::ModBackend::new(&[], Vec::new()).with_socket_events(vec![record], tx));
+        let _ = p.mods.set(crate::server::ModBackend::new(&[], Vec::new(), &[]).with_socket_events(vec![record], tx));
         let c = signed_in(&p);
         on_message(&p, &c, "subscribe room:W7N3");
         on_message(&p, &c, "unsubscribe room:W7N3");

@@ -425,26 +425,6 @@ pub(crate) mod support {
         scope.room_objects.get(&to_js_string(id))
     }
 
-    /// `roomObjects` is a plain `{}` (driver mapById): a key it does not own can still name an
-    /// Object.prototype member, a truthy value whose game fields (`type`, `store`, …) are all undefined.
-    pub fn inherited(id: &V) -> bool {
-        matches!(
-            &*to_js_string(id),
-            "constructor"
-                | "__defineGetter__"
-                | "__defineSetter__"
-                | "hasOwnProperty"
-                | "__lookupGetter__"
-                | "__lookupSetter__"
-                | "isPrototypeOf"
-                | "propertyIsEnumerable"
-                | "toString"
-                | "valueOf"
-                | "__proto__"
-                | "toLocaleString"
-        )
-    }
-
     /// `bulk.remove(object._id); delete roomObjects[object._id];`
     pub fn remove_object(scope: &mut RoomScope, object: &O) {
         let id = object.get(atom!("_id"));
@@ -681,12 +661,12 @@ pub(crate) mod support {
         js_max(dx, dy)
     }
 
-    /// utils.js:657 calcTerminalEnergyCost. ponytail: `f64::exp` is the platform libm, V8's Math.exp is
-    /// fdlibm; they differ in the last ulp for ~10 % of integer ranges, but a check of every range 0..=300
-    /// with every amount 1..=300000 against node 22 found no different cost. Port fdlibm `exp` if a
-    /// non-integer range or a larger amount ever reaches here.
+    /// utils.js:657 calcTerminalEnergyCost, through `crate::utils` and so through `js_exp`, the port of V8's Math.exp.
+    /// This used the system's `exp`, which differs from V8's in the last bits for one range in ten. On Windows no cost
+    /// of a send came out different for that (every range 0..=600 with every amount 1..=300000), but Linux and macOS
+    /// bring their own `exp`, and nothing had checked those.
     pub fn calc_terminal_energy_cost(amount: f64, range: f64) -> f64 {
-        (amount * (1.0 - (-range / 30.0).exp())).ceil()
+        crate::utils::calc_terminal_energy_cost(amount, range)
     }
 
     /// utils.js:615 calcResources(object).
@@ -1502,8 +1482,9 @@ pub(crate) mod oracle {
         let objects = r#"[{"_id":"s1","type":"spawn","x":1,"y":1,"user":"u1","spawning":{"name":"Bob","spawnTime":1001}}]"#;
         with_scope(Profile::Mmo, objects, "[]", |scope| {
             let spawn = scope.room_objects.get("s1").unwrap();
+            // engine 4.4.3: without the creep nothing happens
             i::spawns::cancel_spawning::run(&spawn, &json_v("{}"), scope).unwrap();
-            assert_eq!(ops(&mut scope.bulk), r#"[{"op":"update","id":"s1","update":{"$set":{"spawning":null}}}]"#);
+            assert_eq!(ops(&mut scope.bulk), "[]");
         });
     }
 
