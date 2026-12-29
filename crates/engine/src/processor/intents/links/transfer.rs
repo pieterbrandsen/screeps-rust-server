@@ -47,9 +47,9 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
 
     put(&store, atom!("energy"), n(to_number(&peek(&store, atom!("energy"))) - to_number(&amount)))?;
 
-    let loss = (to_number(&amount) * C::LINK_LOSS_RATIO).ceil();
+    let loss = (to_number(&amount) * C::LINK_LOSS_RATIO.get()).ceil();
     put(&target_store, atom!("energy"), n(to_number(&peek(&target_store, atom!("energy"))) - loss))?;
-    let cooldown = C::LINK_COOLDOWN as f64 * cheb(&target, object);
+    let cooldown = C::LINK_COOLDOWN.get() as f64 * cheb(&target, object);
     object.set(atom!("cooldown"), add(&object.get(atom!("cooldown")), &n(cooldown)));
     let to = obj(vec![(atom!("x"), target.get(atom!("x"))), (atom!("y"), target.get(atom!("y")))]);
     put(&object.get(atom!("actionLog")), atom!("transferEnergy"), to)?;

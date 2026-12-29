@@ -37,7 +37,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         }
     }
     let repair_power = {
-        let p = work * REPAIR_POWER as f64;
+        let p = work * REPAIR_POWER.get() as f64;
         if truthy(&V::Num(p)) {
             p
         } else {
@@ -53,7 +53,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     for i in &parts {
         let boost = get_or_undef(i, atom!("boost"));
         let bonus = if eq_str(&prop(i, atom!("type"))?, WORK) && truthy(&boost) && gt(&boost_effect(WORK, &boost, "repair")?, &V::Num(0.0)) {
-            (to_number(&boost_effect(WORK, &boost, "repair")?) - 1.0) * REPAIR_POWER as f64
+            (to_number(&boost_effect(WORK, &boost, "repair")?) - 1.0) * REPAIR_POWER.get() as f64
         } else {
             0.0
         };

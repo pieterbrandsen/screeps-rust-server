@@ -14,7 +14,7 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
         && loose_eq(&ctrl.get(atom!("user")), &object.get(atom!("user")))
         && gt(&controller_structures("storage", &level)?, &n(0.0))
     {
-        n(C::STORAGE_CAPACITY as f64)
+        n(C::STORAGE_CAPACITY.get() as f64)
     } else {
         n(0.0)
     };

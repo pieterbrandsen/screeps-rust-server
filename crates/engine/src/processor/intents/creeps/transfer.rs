@@ -58,7 +58,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     update(scope, object, &obj1(atom!("store"), obj1(rt, get_or_undef(&object.get(atom!("store")), rt))))?;
 
     if type_is(&target, "lab") && !eq_str(&rt_v, "energy") && !truthy(&prop(&target.get(atom!("storeCapacityResource")), rt)?) {
-        update(scope, &target, &obj! { "storeCapacityResource" => obj1(rt, V::Num(LAB_MINERAL_CAPACITY as f64)), "storeCapacity" => V::Null })?;
+        update(scope, &target, &obj! { "storeCapacityResource" => obj1(rt, V::Num(LAB_MINERAL_CAPACITY.get() as f64)), "storeCapacity" => V::Null })?;
     }
 
     push_event(scope, EVENT_TRANSFER, object.get(atom!("_id")), obj! { "targetId" => target.get(atom!("_id")), "resourceType" => rt_v.clone(), "amount" => amount.clone() });

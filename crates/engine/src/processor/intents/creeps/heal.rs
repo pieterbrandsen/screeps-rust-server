@@ -28,9 +28,9 @@ pub(crate) fn heal(object: &O, intent: &V, scope: &mut RoomScope, ranged: bool) 
         return Ok(());
     }
     let (method, base, log_key, heal_type) = if ranged {
-        ("rangedHeal", RANGED_HEAL_POWER, atom!("rangedHeal"), EVENT_HEAL_TYPE_RANGED)
+        ("rangedHeal", RANGED_HEAL_POWER.get(), atom!("rangedHeal"), EVENT_HEAL_TYPE_RANGED)
     } else {
-        ("heal", HEAL_POWER, atom!("heal"), EVENT_HEAL_TYPE_MELEE)
+        ("heal", HEAL_POWER.get(), atom!("heal"), EVENT_HEAL_TYPE_MELEE)
     };
     let heal_power = utils::calc_body_effectiveness(&object.get(atom!("body")), HEAL, method, base as f64, false)?;
     target.set(atom!("_healToApply"), js_add(&or0(target.get(atom!("_healToApply"))), &V::Num(heal_power)));

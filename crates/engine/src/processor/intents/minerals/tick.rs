@@ -12,7 +12,7 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
 
     if !truthy(&object.get(atom!("mineralAmount"))) {
         if !truthy(&object.get(atom!("nextRegenerationTime"))) {
-            object.set(atom!("nextRegenerationTime"), n(game_time + C::MINERAL_REGEN_TIME as f64));
+            object.set(atom!("nextRegenerationTime"), n(game_time + C::MINERAL_REGEN_TIME.get() as f64));
             update(&mut scope.bulk, object, vec![(atom!("nextRegenerationTime"), object.get(atom!("nextRegenerationTime")))])?;
         }
         if game_time >= object.num(atom!("nextRegenerationTime")) - 1.0 {

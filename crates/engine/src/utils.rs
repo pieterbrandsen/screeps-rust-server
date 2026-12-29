@@ -397,7 +397,7 @@ pub fn calc_terminal_energy_cost(amount: f64, range: f64) -> f64 {
 
 /// utils.js:661 calcNeededGcl.
 pub fn calc_needed_gcl(gcl_level: f64) -> f64 {
-    constants::GCL_MULTIPLY as f64 * crate::processor::js_pow(gcl_level - 1.0, constants::GCL_POW)
+    constants::GCL_MULTIPLY.get() as f64 * crate::processor::js_pow(gcl_level - 1.0, constants::GCL_POW.get())
 }
 
 /// utils.js:665 calcTotalReactionsTime.

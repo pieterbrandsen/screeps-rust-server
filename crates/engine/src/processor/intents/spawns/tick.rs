@@ -61,8 +61,8 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
 
     let store = object.get(atom!("store"));
     if !truthy(&object.get(atom!("tutorial")))
-        && scope.energy_available < C::SPAWN_ENERGY_CAPACITY as f64
-        && lt(&get(&store, atom!("energy"))?, &n(C::SPAWN_ENERGY_CAPACITY as f64))
+        && scope.energy_available < C::SPAWN_ENERGY_CAPACITY.get() as f64
+        && lt(&get(&store, atom!("energy"))?, &n(C::SPAWN_ENERGY_CAPACITY.get() as f64))
     {
         put(&store, atom!("energy"), n(to_number(&peek(&store, atom!("energy"))) + 1.0))?;
         update(&mut scope.bulk, object, vec![(atom!("store"), obj(vec![(atom!("energy"), peek(&store, atom!("energy")))]))])?;

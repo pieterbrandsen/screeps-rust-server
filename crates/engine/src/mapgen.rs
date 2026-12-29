@@ -607,9 +607,9 @@ pub fn generate_room(rng: &mut Rng, xy: RoomXY, edges: [&[u8]; 4], opts: &GenRoo
                     (atom!("type"), s("source")),
                     (atom!("x"), n(x)),
                     (atom!("y"), n(y)),
-                    (atom!("energy"), n(SOURCE_ENERGY_NEUTRAL_CAPACITY)),
-                    (atom!("energyCapacity"), n(SOURCE_ENERGY_NEUTRAL_CAPACITY)),
-                    (atom!("ticksToRegeneration"), n(ENERGY_REGEN_TIME)),
+                    (atom!("energy"), n(SOURCE_ENERGY_NEUTRAL_CAPACITY.get())),
+                    (atom!("energyCapacity"), n(SOURCE_ENERGY_NEUTRAL_CAPACITY.get())),
+                    (atom!("ticksToRegeneration"), n(ENERGY_REGEN_TIME.get())),
                 ]));
             }
             if cell.controller {
@@ -756,8 +756,8 @@ fn layout_post(kind: RoomKind, open: bool, room: &mut GeneratedRoom, rng: &mut R
         }
         RoomKind::Keeper | RoomKind::Center => {
             for o in room.objects.iter_mut().filter(|o| kind_of(o) == Some("source")) {
-                o.set(atom!("energy"), n(SOURCE_ENERGY_KEEPER_CAPACITY));
-                o.set(atom!("energyCapacity"), n(SOURCE_ENERGY_KEEPER_CAPACITY));
+                o.set(atom!("energy"), n(SOURCE_ENERGY_KEEPER_CAPACITY.get()));
+                o.set(atom!("energyCapacity"), n(SOURCE_ENERGY_KEEPER_CAPACITY.get()));
             }
             let mineral = room.objects.iter().find(|o| kind_of(o) == Some("mineral")).map(|o| (num(o, atom!("x")), num(o, atom!("y"))));
             if let Some((mx, my)) = mineral {

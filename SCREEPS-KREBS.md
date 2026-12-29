@@ -63,6 +63,13 @@ opponent bots may; the opponent profiles' calibration decides whether it matters
 }
 ```
 
+`krebs.json` may also change game constants, for the simulation and for what every bot reads. A table takes only the
+entries to change; an unknown name, a wrong shape or an impossible value stops the start with the reason.
+
+```json
+{"constants": {"CREEP_LIFE_TIME": 3000, "CONTROLLER_LEVELS": {"1": 100}, "CONTROLLER_STRUCTURES": {"tower": {"3": 6}}}}
+```
+
 `<data>/ucs.json` (every key is optional):
 
 ```json

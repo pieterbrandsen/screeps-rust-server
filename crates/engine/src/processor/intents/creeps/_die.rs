@@ -39,13 +39,13 @@ fn place(container: Option<&O>, tombstone_store: &O, rt: Atom, mut amount: V, sc
 
 /// CREEP-DIE: removal, tombstone (unless nuked), corpse resources, destroy event, `creepsLost`.
 pub fn die(object: &O, drop_rate: Option<f64>, violent_death: bool, scope: &mut RoomScope, attack_type: Option<u32>) -> Result<(), Crash> {
-    let drop_rate = drop_rate.unwrap_or(CREEP_CORPSE_RATE);
+    let drop_rate = drop_rate.unwrap_or(CREEP_CORPSE_RATE.get());
     let game_time = scope.game_time as f64;
     bulk_remove(&mut scope.bulk, &object.get(atom!("_id")));
     delete_room_object(scope, &object.get(atom!("_id")));
 
     let body = object.get(atom!("body"));
-    let mut decay_time = V::Num(to_number(&prop(&body, atom!("length"))?) * TOMBSTONE_DECAY_PER_PART as f64);
+    let mut decay_time = V::Num(to_number(&prop(&body, atom!("length"))?) * TOMBSTONE_DECAY_PER_PART.get() as f64);
     if truthy(&object.get(atom!("tombstoneDecay"))) {
         decay_time = object.get(atom!("tombstoneDecay"));
     }
@@ -83,7 +83,7 @@ pub fn die(object: &O, drop_rate: Option<f64>, violent_death: bool, scope: &mut 
 
         if drop_rate > 0.0 && !truthy(&object.get(atom!("userSummoned"))) && !truthy(&object.get(atom!("strongholdId"))) {
             let claim = lodash_values(&body).iter().any(|b| lodash_match_str(b, atom!("type"), CLAIM));
-            let life_time = if claim { CREEP_CLAIM_LIFE_TIME } else { CREEP_LIFE_TIME } as f64;
+            let life_time = if claim { CREEP_CLAIM_LIFE_TIME.get() } else { CREEP_LIFE_TIME.get() } as f64;
             let life_rate = drop_rate * to_number(&object.get(atom!("_ticksToLive"))) / life_time;
             let body_resources = O::new();
             body_resources.set(atom!("energy"), V::Num(0.0));

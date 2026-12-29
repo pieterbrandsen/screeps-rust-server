@@ -36,6 +36,6 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     if let Some(rampart) = rampart_at(scope, &target) {
         target = rampart;
     }
-    let attack_power = utils::calc_body_effectiveness(&object.get(atom!("body")), RANGED_ATTACK, "rangedAttack", RANGED_ATTACK_POWER as f64, false)?;
+    let attack_power = utils::calc_body_effectiveness(&object.get(atom!("body")), RANGED_ATTACK, "rangedAttack", RANGED_ATTACK_POWER.get() as f64, false)?;
     super::super::_damage::damage(object, &target, attack_power, EVENT_ATTACK_TYPE_RANGED, scope)
 }

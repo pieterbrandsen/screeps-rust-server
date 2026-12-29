@@ -549,10 +549,10 @@ fn place_spawn_cmd(u: UserIdx, room_name: Option<Json>, name: Option<Json>, x: f
                 set(&mut e, "energy", Val::Num(n as f64));
                 Val::Obj(e)
             };
-            set(&mut spawn, "store", energy(C::SPAWN_ENERGY_START));
-            set(&mut spawn, "storeCapacityResource", energy(C::SPAWN_ENERGY_CAPACITY));
-            set(&mut spawn, "hits", Val::Num(C::SPAWN_HITS as f64));
-            set(&mut spawn, "hitsMax", Val::Num(C::SPAWN_HITS as f64));
+            set(&mut spawn, "store", energy(C::SPAWN_ENERGY_START.get()));
+            set(&mut spawn, "storeCapacityResource", energy(C::SPAWN_ENERGY_CAPACITY.get()));
+            set(&mut spawn, "hits", Val::Num(C::SPAWN_HITS.get() as f64));
+            set(&mut spawn, "hitsMax", Val::Num(C::SPAWN_HITS.get() as f64));
             set(&mut spawn, "spawning", Val::Null);
             set(&mut spawn, "notifyWhenAttacked", Val::Bool(true));
             kept.push(new_doc(w, spawn));
@@ -815,7 +815,7 @@ fn construction_cmd(u: UserIdx, site: Site, terrain: RoomTerrain) -> impl FnOnce
                     progress_total *= C::CONSTRUCTION_COST_ROAD_WALL_RATIO as f64;
                 }
             }
-            if sites >= C::MAX_CONSTRUCTION_SITES as usize {
+            if sites >= C::MAX_CONSTRUCTION_SITES.get() as usize {
                 return Err("too many".into());
             }
             let mut site = Obj::new();

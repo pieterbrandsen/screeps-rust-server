@@ -65,7 +65,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
             create_energy(target.num(atom!("x")), target.num(atom!("y")), &room, mineral_return, r.as_str(), scope)?;
         }
 
-        cooldown += count * calc_total_reactions_time(*r) * C::LAB_UNBOOST_MINERAL as f64 / C::LAB_REACTION_AMOUNT as f64;
+        cooldown += count * calc_total_reactions_time(*r) * C::LAB_UNBOOST_MINERAL as f64 / C::LAB_REACTION_AMOUNT.get() as f64;
     }
 
     if cooldown > 0.0 {

@@ -26,6 +26,8 @@ fn default_config(dir: &Path) -> Result<Option<(String, String)>, String> {
 
 #[derive(Clone)]
 pub struct Config {
+    /// `constants`: the game rules this server changes (`engine::constants::set_rules`).
+    pub constants: Option<Json>,
     pub http_host: String,
     pub http_port: u16,
     pub max_connections: usize,
@@ -159,6 +161,7 @@ impl Config {
 
         let tick_rate = num("engine.tickRateMs", 1000.0);
         let mut c = Config {
+            constants: at("constants").cloned(),
             http_host: str_("http.host", "127.0.0.1"),
             http_port: port("http.port", 21025)?,
             max_connections: num("http.maxConnections", 2048.0) as usize,

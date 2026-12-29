@@ -62,7 +62,7 @@ pub fn run(spawn: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     let parts = values(&body);
     stats_inc(scope, "creepsProduced", &user, parts.len() as f64);
 
-    let mut need_time = (C::CREEP_SPAWN_TIME as usize * parts.len()) as f64;
+    let mut need_time = (C::CREEP_SPAWN_TIME.get() as usize * parts.len()) as f64;
 
     if let Some(effect) = find_power_effect(spawn, C::PWR_OPERATE_SPAWN) {
         if gt(&get(&effect, atom!("endTime"))?, &n(game_time)) {
@@ -94,7 +94,7 @@ pub fn run(spawn: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         }
 
         if loose_eq(i, &s(C::CARRY)) {
-            store_capacity += C::CARRY_CAPACITY as f64;
+            store_capacity += C::CARRY_CAPACITY.get() as f64;
         }
     }
 

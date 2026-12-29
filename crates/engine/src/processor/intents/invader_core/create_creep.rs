@@ -51,7 +51,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     }
     let n = body.len() as f64;
     let body = V::Arr(A::from_vec(body));
-    let store_capacity = calc_body_effectiveness(&body, C::CARRY, "capacity", C::CARRY_CAPACITY as f64, true)?;
+    let store_capacity = calc_body_effectiveness(&body, C::CARRY, "capacity", C::CARRY_CAPACITY.get() as f64, true)?;
     let name = get_or_undef(intent, atom!("name"));
     let creep = obj(vec![
         ("strongholdId", object.get(atom!("strongholdId"))),

@@ -92,7 +92,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         }
     }
     let build_power = {
-        let p = work * BUILD_POWER as f64;
+        let p = work * BUILD_POWER.get() as f64;
         if truthy(&V::Num(p)) {
             p
         } else {
@@ -104,7 +104,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     for i in crate::processor::lodash_values(&body) {
         let boost = get_or_undef(&i, atom!("boost"));
         let bonus = if eq_str(&prop(&i, atom!("type"))?, WORK) && truthy(&boost) && gt(&boost_effect(WORK, &boost, "build")?, &V::Num(0.0)) {
-            (to_number(&boost_effect(WORK, &boost, "build")?) - 1.0) * BUILD_POWER as f64
+            (to_number(&boost_effect(WORK, &boost, "build")?) - 1.0) * BUILD_POWER.get() as f64
         } else {
             0.0
         };
@@ -156,9 +156,9 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
             "name" => target.get(atom!("name")),
             "user" => t_user(),
             "store" => energy0(),
-            "storeCapacityResource" => obj! { "energy" => n(SPAWN_ENERGY_CAPACITY) },
-            "hits" => n(SPAWN_HITS),
-            "hitsMax" => n(SPAWN_HITS),
+            "storeCapacityResource" => obj! { "energy" => n(SPAWN_ENERGY_CAPACITY.get()) },
+            "hits" => n(SPAWN_HITS.get()),
+            "hitsMax" => n(SPAWN_HITS.get()),
         });
     }
     if st("extension") {
@@ -174,7 +174,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         extend(obj! {
             "user" => t_user(),
             "store" => energy0(),
-            "storeCapacityResource" => obj! { "energy" => n(LINK_CAPACITY) },
+            "storeCapacityResource" => obj! { "energy" => n(LINK_CAPACITY.get()) },
             "cooldown" => V::Num(0.0),
             "hits" => n(LINK_HITS),
             "hitsMax" => n(LINK_HITS_MAX),
@@ -184,14 +184,14 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         extend(obj! {
             "user" => t_user(),
             "store" => energy0(),
-            "storeCapacity" => n(STORAGE_CAPACITY),
+            "storeCapacity" => n(STORAGE_CAPACITY.get()),
             "hits" => n(STORAGE_HITS),
             "hitsMax" => n(STORAGE_HITS),
         });
     }
     let hits_max = match &scope.room_controller {
         Some(c) if loose_eq(&c.get(atom!("user")), &user) => {
-            let h = by_level(&RAMPART_HITS_MAX, &c.get(atom!("level")));
+            let h = by_level(&RAMPART_HITS_MAX.get(), &c.get(atom!("level")));
             if truthy(&V::Num(h)) {
                 h
             } else {
@@ -205,7 +205,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
             "user" => t_user(),
             "hits" => n(RAMPART_HITS),
             "hitsMax" => V::Num(hits_max),
-            "nextDecayTime" => V::Num(scope.game_time as f64 + RAMPART_DECAY_TIME as f64),
+            "nextDecayTime" => V::Num(scope.game_time as f64 + RAMPART_DECAY_TIME.get() as f64),
         });
     }
     if st("road") {
@@ -226,7 +226,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         extend(obj! {
             "hits" => V::Num(hits),
             "hitsMax" => V::Num(hits),
-            "nextDecayTime" => V::Num(scope.game_time as f64 + ROAD_DECAY_TIME as f64),
+            "nextDecayTime" => V::Num(scope.game_time as f64 + ROAD_DECAY_TIME.get() as f64),
         });
     }
     if st("constructedWall") {
@@ -236,9 +236,9 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         extend(obj! {
             "user" => t_user(),
             "store" => energy0(),
-            "storeCapacityResource" => obj! { "energy" => n(TOWER_CAPACITY) },
-            "hits" => n(TOWER_HITS),
-            "hitsMax" => n(TOWER_HITS),
+            "storeCapacityResource" => obj! { "energy" => n(TOWER_CAPACITY.get()) },
+            "hits" => n(TOWER_HITS.get()),
+            "hitsMax" => n(TOWER_HITS.get()),
         });
     }
     if st("observer") {
@@ -255,8 +255,8 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
             "mineralAmount" => V::Num(0.0),
             "cooldown" => V::Num(0.0),
             "store" => energy0(),
-            "storeCapacity" => n(LAB_ENERGY_CAPACITY + LAB_MINERAL_CAPACITY),
-            "storeCapacityResource" => obj! { "energy" => n(LAB_ENERGY_CAPACITY) },
+            "storeCapacity" => n(LAB_ENERGY_CAPACITY.get() + LAB_MINERAL_CAPACITY.get()),
+            "storeCapacityResource" => obj! { "energy" => n(LAB_ENERGY_CAPACITY.get()) },
         });
     }
     if st("powerSpawn") {
@@ -272,7 +272,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         extend(obj! {
             "user" => t_user(),
             "store" => energy0(),
-            "storeCapacity" => n(TERMINAL_CAPACITY),
+            "storeCapacity" => n(TERMINAL_CAPACITY.get()),
             "hits" => n(TERMINAL_HITS),
             "hitsMax" => n(TERMINAL_HITS),
         });
@@ -280,27 +280,27 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     if st("container") {
         extend(obj! {
             "store" => energy0(),
-            "storeCapacity" => n(CONTAINER_CAPACITY),
-            "hits" => n(CONTAINER_HITS),
-            "hitsMax" => n(CONTAINER_HITS),
-            "nextDecayTime" => V::Num(scope.game_time as f64 + CONTAINER_DECAY_TIME as f64),
+            "storeCapacity" => n(CONTAINER_CAPACITY.get()),
+            "hits" => n(CONTAINER_HITS.get()),
+            "hitsMax" => n(CONTAINER_HITS.get()),
+            "nextDecayTime" => V::Num(scope.game_time as f64 + CONTAINER_DECAY_TIME.get() as f64),
         });
     }
     if st("nuker") {
         extend(obj! {
             "user" => t_user(),
             "store" => energy0(),
-            "storeCapacityResource" => obj! { "energy" => n(NUKER_ENERGY_CAPACITY), "G" => n(NUKER_GHODIUM_CAPACITY) },
+            "storeCapacityResource" => obj! { "energy" => n(NUKER_ENERGY_CAPACITY.get()), "G" => n(NUKER_GHODIUM_CAPACITY.get()) },
             "hits" => n(NUKER_HITS),
             "hitsMax" => n(NUKER_HITS),
-            "cooldownTime" => V::Num(scope.game_time as f64 + NUKER_COOLDOWN as f64),
+            "cooldownTime" => V::Num(scope.game_time as f64 + NUKER_COOLDOWN.get() as f64),
         });
     }
     if st("factory") {
         extend(obj! {
             "user" => t_user(),
             "store" => energy0(),
-            "storeCapacity" => n(FACTORY_CAPACITY),
+            "storeCapacity" => n(FACTORY_CAPACITY.get()),
             "hits" => n(FACTORY_HITS),
             "hitsMax" => n(FACTORY_HITS),
             "cooldown" => V::Num(0.0),

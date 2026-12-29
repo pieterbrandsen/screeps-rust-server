@@ -18,11 +18,11 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         return Ok(());
     }
     let store = object.get(atom!("store"));
-    if lt(&get(&store, atom!("energy"))?, &n(C::TOWER_ENERGY_COST as f64)) {
+    if lt(&get(&store, atom!("energy"))?, &n(C::TOWER_ENERGY_COST.get() as f64)) {
         return Ok(());
     }
 
-    let amount = tower_amount(object, &target, C::TOWER_POWER_REPAIR, scope)?;
+    let amount = tower_amount(object, &target, C::TOWER_POWER_REPAIR.get(), scope)?;
 
     if amount == 0.0 || amount.is_nan() {
         return Ok(());
@@ -34,13 +34,13 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     }
     update(&mut scope.bulk, &target, vec![(atom!("hits"), target.get(atom!("hits")))])?;
 
-    put(&store, atom!("energy"), n(to_number(&peek(&store, atom!("energy"))) - C::TOWER_ENERGY_COST as f64))?;
+    put(&store, atom!("energy"), n(to_number(&peek(&store, atom!("energy"))) - C::TOWER_ENERGY_COST.get() as f64))?;
     put(&object.get(atom!("actionLog")), atom!("repair"), pos(&target))?;
     update(&mut scope.bulk, object, vec![(atom!("store"), obj(vec![(atom!("energy"), peek(&store, atom!("energy")))]))])?;
 
-    stats_inc(scope, "energyConstruction", &object.get(atom!("user")), C::TOWER_ENERGY_COST as f64);
+    stats_inc(scope, "energyConstruction", &object.get(atom!("user")), C::TOWER_ENERGY_COST.get() as f64);
 
-    let data = obj(vec![(atom!("targetId"), target.get(atom!("_id"))), (atom!("amount"), n(amount)), (atom!("energySpent"), n(C::TOWER_ENERGY_COST as f64))]);
+    let data = obj(vec![(atom!("targetId"), target.get(atom!("_id"))), (atom!("amount"), n(amount)), (atom!("energySpent"), n(C::TOWER_ENERGY_COST.get() as f64))]);
     event(scope, C::EVENT_REPAIR, object.get(atom!("_id")), Some(data));
     Ok(())
 }

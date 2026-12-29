@@ -163,7 +163,7 @@ fn calc_resources_weight(creep: &O) -> Result<f64, Crash> {
             let capacity = boost_effect(CARRY, &b, "capacity")?;
             boost = if truthy(&capacity) { to_number(&capacity) } else { 1.0 };
         }
-        total_carry -= js_min(total_carry, CARRY_CAPACITY as f64 * boost);
+        total_carry -= js_min(total_carry, CARRY_CAPACITY.get() as f64 * boost);
         weight += 1.0;
     }
     Ok(weight)

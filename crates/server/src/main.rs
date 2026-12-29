@@ -57,6 +57,9 @@ fn main() {
         fail("--friends only works with no command: krebs --friends");
     }
     let cfg = Config::load(&args).unwrap_or_else(|e| fail(&e));
+    if let Some(constants) = &cfg.constants {
+        engine::constants::set_rules(constants).unwrap_or_else(|e| fail(&e));
+    }
     let words: Vec<&str> = args.words.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["serve"] => serve(cfg, &args),

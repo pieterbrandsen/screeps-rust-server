@@ -22,7 +22,7 @@ pub fn run(object: &O, _intent: &V, scope: &mut RoomScope) -> Result<(), Crash> 
     if gt(&object.get(atom!("upgradeBlocked")), &game_time) {
         return Ok(());
     }
-    let threshold = n(to_number(&game_time) + to_number(&by_index(&C::CONTROLLER_DOWNGRADE, &object.get(atom!("level")))) / 2.0
+    let threshold = n(to_number(&game_time) + to_number(&by_index(&C::CONTROLLER_DOWNGRADE.get(), &object.get(atom!("level")))) / 2.0
         - C::CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD as f64);
     if lt(&object.get(atom!("downgradeTime")), &threshold) {
         return Ok(());

@@ -12,7 +12,7 @@ pub(crate) fn safe_mode_cooldown(scope: &RoomScope) -> V {
     if gt(&scope.room_info.get(atom!("novice")), &date_now(scope)) {
         V::Null
     } else {
-        n(scope.game_time as f64 + C::SAFE_MODE_COOLDOWN as f64)
+        n(scope.game_time as f64 + C::SAFE_MODE_COOLDOWN.get() as f64)
     }
 }
 
@@ -48,21 +48,21 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
             object,
             vec![
                 (atom!("safeModeAvailable"), n(to_number(&object.get(atom!("safeModeAvailable"))) - 1.0)),
-                (atom!("safeMode"), n(game_time + C::SAFE_MODE_DURATION as f64)),
+                (atom!("safeMode"), n(game_time + C::SAFE_MODE_DURATION.get() as f64)),
                 (atom!("safeModeCooldown"), cooldown),
             ],
         )?;
     }
 
     if !truthy(&object.get(atom!("downgradeTime"))) || truthy(&object.get(atom!("tutorial"))) {
-        let t = add(&add(&n(game_time), &by_index(&C::CONTROLLER_DOWNGRADE, &object.get(atom!("level")))), &n(1.0));
+        let t = add(&add(&n(game_time), &by_index(&C::CONTROLLER_DOWNGRADE.get(), &object.get(atom!("level")))), &n(1.0));
         update(&mut scope.bulk, object, vec![(atom!("downgradeTime"), t)])?;
         return Ok(());
     }
 
     if truthy(&object.get(atom!("_upgraded"))) && !gt(&object.get(atom!("upgradeBlocked")), &n(game_time)) {
         let restored = add(&add(&object.get(atom!("downgradeTime")), &n(C::CONTROLLER_DOWNGRADE_RESTORE as f64)), &n(1.0));
-        let cap = add(&add(&n(game_time), &by_index(&C::CONTROLLER_DOWNGRADE, &object.get(atom!("level")))), &n(1.0));
+        let cap = add(&add(&n(game_time), &by_index(&C::CONTROLLER_DOWNGRADE.get(), &object.get(atom!("level")))), &n(1.0));
         update(&mut scope.bulk, object, vec![(atom!("downgradeTime"), n(js_min(to_number(&restored), to_number(&cap))))])?;
         return Ok(());
     }
@@ -97,9 +97,9 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
             object.set(atom!("isPowerEnabled"), V::Bool(false));
         } else {
             let level = object.get(atom!("level"));
-            let step = n(to_number(&by_index(&C::CONTROLLER_DOWNGRADE, &level)) / 2.0 + 1.0);
+            let step = n(to_number(&by_index(&C::CONTROLLER_DOWNGRADE.get(), &level)) / 2.0 + 1.0);
             object.set(atom!("downgradeTime"), add(&object.get(atom!("downgradeTime")), &step));
-            let progress = n(js_round(to_number(&by_index(&C::CONTROLLER_LEVELS, &level)) * 0.9));
+            let progress = n(js_round(to_number(&by_index(&C::CONTROLLER_LEVELS.get(), &level)) * 0.9));
             object.set(atom!("progress"), add(&object.get(atom!("progress")), &progress));
             object.set(atom!("safeModeAvailable"), n(0.0));
             object.set(atom!("safeModeCooldown"), safe_mode_cooldown(scope));

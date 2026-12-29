@@ -202,7 +202,7 @@ fn truthy(doc: &engine::doc::Obj, key: &str) -> bool {
 
 /// `Game.gcl.level`: `floor((gcl / GCL_MULTIPLY) ^ (1 / GCL_POW)) + 1`.
 pub fn gcl_level(points: f64) -> f64 {
-    ((points.max(0.0) / f64::from(GCL_MULTIPLY)).powf(1.0 / GCL_POW)).floor() + 1.0
+    ((points.max(0.0) / f64::from(GCL_MULTIPLY.get())).powf(1.0 / GCL_POW.get())).floor() + 1.0
 }
 
 /// gclToCPU/cronjobs.js: `user.fixedCPU || min(level * stepCPU + baseCPU, maxCPU)`.
@@ -296,7 +296,7 @@ mod tests {
         let rule = (100.0, 20.0, 10.0);
         // level 1 is 1*10+20 = 30: admin-utils adds a step at level 1 already
         assert_eq!(cpu_for(None, 0.0, rule), 30.0);
-        assert_eq!(cpu_for(None, f64::from(GCL_MULTIPLY), rule), 40.0);
+        assert_eq!(cpu_for(None, f64::from(GCL_MULTIPLY.get()), rule), 40.0);
         assert_eq!(cpu_for(None, 1e12, rule), 100.0);
         assert_eq!(cpu_for(Some(100.0), 0.0, rule), 100.0, "fixedCPU wins (utils.setCPULimit)");
         assert_eq!(cpu_for(Some(0.0), 0.0, rule), 30.0, "a falsy fixedCPU is no fixed limit");

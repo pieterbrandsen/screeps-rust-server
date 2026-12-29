@@ -18,7 +18,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     if truthy(&object.get(atom!("spawning"))) {
         return Ok(());
     }
-    let attack_power = utils::calc_body_effectiveness(&object.get(atom!("body")), RANGED_ATTACK, "rangedMassAttack", RANGED_ATTACK_POWER as f64, false)?;
+    let attack_power = utils::calc_body_effectiveness(&object.get(atom!("body")), RANGED_ATTACK, "rangedMassAttack", RANGED_ATTACK_POWER.get() as f64, false)?;
     if attack_power == 0.0 {
         return Ok(());
     }

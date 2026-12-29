@@ -16,7 +16,7 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
     let k = key(&if truthy(&resource_type) { resource_type } else { s(C::RESOURCE_ENERGY) });
 
     let amount = object.num(k);
-    object.set(k, n(amount - (amount / C::ENERGY_DECAY as f64).ceil()));
+    object.set(k, n(amount - (amount / C::ENERGY_DECAY.get() as f64).ceil()));
 
     let left = object.get(k);
     if le(&left, &n(0.0)) || !truthy(&left) {

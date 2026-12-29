@@ -88,7 +88,7 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
         if !truthy(&object.get(atom!("tutorial"))) {
             if !truthy(&object.get(atom!("ageTime"))) {
                 let claim = lodash_values(&object.get(atom!("body"))).iter().any(|b| lodash_match_str(b, atom!("type"), CLAIM));
-                let life = if claim { CREEP_CLAIM_LIFE_TIME } else { CREEP_LIFE_TIME } as f64;
+                let life = if claim { CREEP_CLAIM_LIFE_TIME.get() } else { CREEP_LIFE_TIME.get() } as f64;
                 object.set(atom!("ageTime"), V::Num(game_time + life));
                 update(scope, object, &obj! { "ageTime" => object.get(atom!("ageTime")) })?;
             }

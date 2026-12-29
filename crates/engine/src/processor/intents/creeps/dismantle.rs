@@ -32,7 +32,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         target = rampart;
     }
 
-    let power = utils::calc_body_effectiveness(&object.get(atom!("body")), WORK, "dismantle", DISMANTLE_POWER as f64, false)?;
+    let power = utils::calc_body_effectiveness(&object.get(atom!("body")), WORK, "dismantle", DISMANTLE_POWER.get() as f64, false)?;
     let amount = js_min(power, to_number(&target.get(atom!("hits"))));
     let mut energy_gain = (amount * DISMANTLE_COST).floor();
 

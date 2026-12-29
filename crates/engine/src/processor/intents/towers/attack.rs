@@ -13,12 +13,12 @@ use crate::processor::RoomScope;
 pub(crate) fn tower_amount(object: &O, target: &O, base: u32, scope: &RoomScope) -> Result<f64, Crash> {
     let mut range = cheb(target, object);
     let mut amount = base as f64;
-    let (optimal, falloff_range) = (C::TOWER_OPTIMAL_RANGE as f64, C::TOWER_FALLOFF_RANGE as f64);
+    let (optimal, falloff_range) = (C::TOWER_OPTIMAL_RANGE.get() as f64, C::TOWER_FALLOFF_RANGE.get() as f64);
     if range > optimal {
         if range > falloff_range {
             range = falloff_range;
         }
-        amount -= amount * C::TOWER_FALLOFF * (range - optimal) / (falloff_range - optimal);
+        amount -= amount * C::TOWER_FALLOFF.get() * (range - optimal) / (falloff_range - optimal);
     }
     for power in [C::PWR_OPERATE_TOWER, C::PWR_DISRUPT_TOWER] {
         if let Some(effect) = find_power_effect(object, power) {
@@ -33,7 +33,7 @@ pub(crate) fn tower_amount(object: &O, target: &O, base: u32, scope: &RoomScope)
 /// `object.store.energy -= C.TOWER_ENERGY_COST; bulk.update(object, {store:{energy: object.store.energy}});`
 pub(crate) fn spend_energy(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
     let store = object.get(atom!("store"));
-    put(&store, atom!("energy"), n(to_number(&get(&store, atom!("energy"))?) - C::TOWER_ENERGY_COST as f64))?;
+    put(&store, atom!("energy"), n(to_number(&get(&store, atom!("energy"))?) - C::TOWER_ENERGY_COST.get() as f64))?;
     update(&mut scope.bulk, object, vec![(atom!("store"), obj(vec![(atom!("energy"), peek(&store, atom!("energy")))]))])
 }
 
@@ -57,7 +57,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     if !truthy(&target.get(atom!("hits"))) {
         return Ok(());
     }
-    if lt(&get(&object.get(atom!("store")), atom!("energy"))?, &n(C::TOWER_ENERGY_COST as f64)) {
+    if lt(&get(&object.get(atom!("store")), atom!("energy"))?, &n(C::TOWER_ENERGY_COST.get() as f64)) {
         return Ok(());
     }
     let src = [(atom!("type"), s("rampart")), (atom!("x"), target.get(atom!("x"))), (atom!("y"), target.get(atom!("y")))];
@@ -65,7 +65,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         target = rampart;
     }
 
-    let amount = tower_amount(object, &target, C::TOWER_POWER_ATTACK, scope)?;
+    let amount = tower_amount(object, &target, C::TOWER_POWER_ATTACK.get(), scope)?;
 
     if amount == 0.0 || amount.is_nan() {
         return Ok(());

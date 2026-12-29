@@ -24,7 +24,7 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
     if let Some(ctrl) = &scope.room_controller {
         if !object.eq_str(atom!("user"), "2") {
             let hits_max = if loose_eq(&object.get(atom!("user")), &ctrl.get(atom!("user"))) {
-                let max = by_index(&C::RAMPART_HITS_MAX, &ctrl.get(atom!("level")));
+                let max = by_index(&C::RAMPART_HITS_MAX.get(), &ctrl.get(atom!("level")));
                 if truthy(&max) {
                     max
                 } else {
@@ -43,11 +43,11 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
     if !truthy(&next) || game_time >= to_number(&next) - 1.0 {
         let hits = object.get(atom!("hits"));
         object.set(atom!("hits"), if truthy(&hits) { hits } else { n(0.0) });
-        object.set(atom!("hits"), n(object.num(atom!("hits")) - C::RAMPART_DECAY_AMOUNT as f64));
+        object.set(atom!("hits"), n(object.num(atom!("hits")) - C::RAMPART_DECAY_AMOUNT.get() as f64));
         if le(&object.get(atom!("hits")), &n(0.0)) {
             remove_object(scope, object);
         } else {
-            object.set(atom!("nextDecayTime"), n(game_time + C::RAMPART_DECAY_TIME as f64));
+            object.set(atom!("nextDecayTime"), n(game_time + C::RAMPART_DECAY_TIME.get() as f64));
             update(&mut scope.bulk, object, vec![(atom!("hits"), object.get(atom!("hits"))), (atom!("nextDecayTime"), object.get(atom!("nextDecayTime")))])?;
         }
     }

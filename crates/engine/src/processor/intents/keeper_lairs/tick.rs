@@ -22,7 +22,7 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
     if !truthy(&object.get(atom!("nextSpawnTime"))) {
         let keeper = keeper_of(scope);
         if keeper.as_ref().is_none_or(|k| lt(&k.get(atom!("hits")), &n(5000.0))) {
-            update(&mut scope.bulk, object, vec![(atom!("nextSpawnTime"), n(game_time + C::ENERGY_REGEN_TIME as f64))])?;
+            update(&mut scope.bulk, object, vec![(atom!("nextSpawnTime"), n(game_time + C::ENERGY_REGEN_TIME.get() as f64))])?;
         }
     }
 

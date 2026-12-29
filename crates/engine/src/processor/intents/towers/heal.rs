@@ -20,11 +20,11 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     if truthy(&target.get(atom!("spawning"))) {
         return Ok(());
     }
-    if lt(&get(&object.get(atom!("store")), atom!("energy"))?, &n(C::TOWER_ENERGY_COST as f64)) {
+    if lt(&get(&object.get(atom!("store")), atom!("energy"))?, &n(C::TOWER_ENERGY_COST.get() as f64)) {
         return Ok(());
     }
 
-    let amount = tower_amount(object, &target, C::TOWER_POWER_HEAL, scope)?;
+    let amount = tower_amount(object, &target, C::TOWER_POWER_HEAL.get(), scope)?;
 
     if amount == 0.0 || amount.is_nan() {
         return Ok(());

@@ -53,7 +53,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         }
     }
     let build_power = {
-        let p = work * UPGRADE_CONTROLLER_POWER as f64;
+        let p = work * UPGRADE_CONTROLLER_POWER.get() as f64;
         if truthy(&V::Num(p)) {
             p
         } else {
@@ -73,7 +73,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     }
 
     if loose_eq(&target.get(atom!("level")), &V::Num(8.0)) {
-        let mut limit = CONTROLLER_MAX_UPGRADE_PER_TICK as f64;
+        let mut limit = CONTROLLER_MAX_UPGRADE_PER_TICK.get() as f64;
         let effect = lodash_find(&target.get(atom!("effects")), |e| lodash_match(e, atom!("power"), &V::Num(PWR_OPERATE_CONTROLLER as f64)));
         if let Some(effect) = effect {
             if ge(&prop(&effect, atom!("endTime"))?, &V::Num(game_time)) {
@@ -91,17 +91,17 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     let boosted_effect = (build_effect + top_boosts_sum(boosted_parts, build_effect)).floor();
 
     if lt(&target.get(atom!("level")), &V::Num(8.0)) {
-        let mut next_level_progress = by_level(&CONTROLLER_LEVELS, &target.get(atom!("level")));
+        let mut next_level_progress = by_level(&CONTROLLER_LEVELS.get(), &target.get(atom!("level")));
         if truthy(&target.get(atom!("tutorial"))) && loose_eq(&target.get(atom!("level")), &V::Num(1.0)) {
             next_level_progress = 4.0;
         }
         let progress_after = js_add(&target.get(atom!("progress")), &V::Num(boosted_effect));
         let restore = js_add(&target.get(atom!("downgradeTime")), &V::Num(CONTROLLER_DOWNGRADE_RESTORE as f64));
-        let downgrade_now = game_time + by_level(&CONTROLLER_DOWNGRADE, &target.get(atom!("level")));
+        let downgrade_now = game_time + by_level(&CONTROLLER_DOWNGRADE.get(), &target.get(atom!("level")));
         if ge(&progress_after, &V::Num(next_level_progress)) && ge(&restore, &V::Num(downgrade_now)) {
             target.set(atom!("progress"), V::Num(to_number(&progress_after) - next_level_progress));
             target.set(atom!("level"), V::Num(to_number(&target.get(atom!("level"))) + 1.0));
-            target.set(atom!("downgradeTime"), V::Num(game_time + by_level(&CONTROLLER_DOWNGRADE, &target.get(atom!("level"))) / 2.0));
+            target.set(atom!("downgradeTime"), V::Num(game_time + by_level(&CONTROLLER_DOWNGRADE.get(), &target.get(atom!("level"))) / 2.0));
             let message = format!(
                 "Your Controller in room {} has been upgraded to level {}.",
                 to_js_string(&target.get(atom!("room"))),

@@ -10,7 +10,7 @@ use std::str::FromStr;
 
 /// `reactionAmount`: LAB_REACTION_AMOUNT plus an active PWR_OPERATE_LAB effect.
 pub(crate) fn reaction_amount(object: &O, scope: &RoomScope) -> Result<V, Crash> {
-    let mut amount = n(C::LAB_REACTION_AMOUNT as f64);
+    let mut amount = n(C::LAB_REACTION_AMOUNT.get() as f64);
     if let Some(effect) = find_power_effect(object, C::PWR_OPERATE_LAB) {
         if gt(&get(&effect, atom!("endTime"))?, &n(scope.game_time as f64)) {
             amount = add(&amount, &power_effect(C::PWR_OPERATE_LAB, &get(&effect, atom!("level"))?));
@@ -45,7 +45,7 @@ pub(crate) fn update_drained(lab: &O, m: &V, extra: Vec<(crate::doc::Atom, V)>, 
         data.extend(extra);
     } else {
         data.push((atom!("storeCapacityResource"), obj(vec![(key(m), V::Null)])));
-        data.push((atom!("storeCapacity"), n((C::LAB_ENERGY_CAPACITY + C::LAB_MINERAL_CAPACITY) as f64)));
+        data.push((atom!("storeCapacity"), n((C::LAB_ENERGY_CAPACITY.get() + C::LAB_MINERAL_CAPACITY.get()) as f64)));
         data.extend(extra);
     }
     update(&mut scope.bulk, lab, data)
@@ -58,7 +58,7 @@ pub(crate) fn update_filled(lab: &O, m: &V, amount: &V, extra: Vec<(crate::doc::
     let mut data = vec![(atom!("store"), obj(vec![(key(m), filled)]))];
     data.extend(extra);
     if !has_capacity {
-        data.push((atom!("storeCapacityResource"), obj(vec![(key(m), n(C::LAB_MINERAL_CAPACITY as f64))])));
+        data.push((atom!("storeCapacityResource"), obj(vec![(key(m), n(C::LAB_MINERAL_CAPACITY.get() as f64))])));
         data.push((atom!("storeCapacity"), V::Null));
     }
     update(&mut scope.bulk, lab, data)
@@ -101,7 +101,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
 
     let store = object.get(atom!("store"));
     let mineral = mineral_type(&store);
-    if gt(&plus(&store, &mineral, &reaction_amount)?, &n(C::LAB_MINERAL_CAPACITY as f64)) {
+    if gt(&plus(&store, &mineral, &reaction_amount)?, &n(C::LAB_MINERAL_CAPACITY.get() as f64)) {
         return Ok(());
     }
 

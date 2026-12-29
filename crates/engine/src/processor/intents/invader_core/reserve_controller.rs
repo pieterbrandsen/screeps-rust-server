@@ -23,10 +23,10 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     if !truthy(&reservation) {
         target.set(atom!("reservation"), obj(vec![("user", object.get(atom!("user"))), ("endTime", V::Num(game_time + 1.0))]));
     }
-    let effect = (C::INVADER_CORE_CONTROLLER_POWER * C::CONTROLLER_RESERVE) as f64;
+    let effect = (C::INVADER_CORE_CONTROLLER_POWER * C::CONTROLLER_RESERVE.get()) as f64;
     let reservation = target.get(atom!("reservation"));
     let end = prop(&reservation, atom!("endTime"))?;
-    if gt(&js_add(&end, &V::Num(effect)), &V::Num(game_time + C::CONTROLLER_RESERVE_MAX as f64)) {
+    if gt(&js_add(&end, &V::Num(effect)), &V::Num(game_time + C::CONTROLLER_RESERVE_MAX.get() as f64)) {
         return Ok(());
     }
     let action_log = prop(&V::Obj(object.clone()), atom!("actionLog"))?;

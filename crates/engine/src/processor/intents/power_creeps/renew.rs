@@ -22,6 +22,6 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     if loose_eq(&ty, &s("powerSpawn")) && !check_structure_against_controller(&target, scope)? {
         return Ok(());
     }
-    update(&mut scope.bulk, object, vec![(atom!("ageTime"), n(scope.game_time as f64 + POWER_CREEP_LIFE_TIME as f64))])?;
+    update(&mut scope.bulk, object, vec![(atom!("ageTime"), n(scope.game_time as f64 + POWER_CREEP_LIFE_TIME.get() as f64))])?;
     put(&object.get(atom!("actionLog")), atom!("healed"), obj(vec![(atom!("x"), object.get(atom!("x"))), (atom!("y"), object.get(atom!("y")))]))
 }

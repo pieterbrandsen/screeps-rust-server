@@ -33,7 +33,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         return Ok(());
     }
 
-    let effect = live_claim_parts(object)? * CONTROLLER_RESERVE as f64;
+    let effect = live_claim_parts(object)? * CONTROLLER_RESERVE.get() as f64;
     if !truthy(&V::Num(effect)) {
         return Ok(());
     }
@@ -42,7 +42,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         target.set(atom!("reservation"), obj! { "user" => user.clone(), "endTime" => V::Num(game_time + 1.0) });
     }
     let reservation = target.get(atom!("reservation"));
-    if gt(&js_add(&get_or_undef(&reservation, atom!("endTime")), &V::Num(effect)), &V::Num(game_time + CONTROLLER_RESERVE_MAX as f64)) {
+    if gt(&js_add(&get_or_undef(&reservation, atom!("endTime")), &V::Num(effect)), &V::Num(game_time + CONTROLLER_RESERVE_MAX.get() as f64)) {
         return Ok(());
     }
 

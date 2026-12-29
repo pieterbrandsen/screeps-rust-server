@@ -40,7 +40,7 @@ pub(crate) fn run(intent: &V, user: &O, s: &mut Scope) {
         ("x", x),
         ("y", y),
         ("hits", pc.get(atom!("hitsMax"))),
-        ("ageTime", V::Num(s.game_time + POWER_CREEP_LIFE_TIME as f64)),
+        ("ageTime", V::Num(s.game_time + POWER_CREEP_LIFE_TIME.get() as f64)),
         ("actionLog", obj(vec![("spawned", V::Bool(true))])),
         ("notifyWhenAttacked", V::Bool(true)),
     ]);

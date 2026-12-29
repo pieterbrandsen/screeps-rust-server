@@ -43,7 +43,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
                 return Ok(());
             }
         }
-        let harvest_amount = utils::calc_body_effectiveness(&object.get(atom!("body")), WORK, "harvest", HARVEST_POWER as f64, false)?;
+        let harvest_amount = utils::calc_body_effectiveness(&object.get(atom!("body")), WORK, "harvest", HARVEST_POWER.get() as f64, false)?;
         if truthy(&V::Num(harvest_amount)) {
             let amount = js_min(to_number(&target.get(atom!("energy"))), harvest_amount);
             target.set(atom!("energy"), V::Num(to_number(&target.get(atom!("energy"))) - amount));
@@ -85,7 +85,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         if truthy(&extractor.get(atom!("cooldown"))) {
             return Ok(());
         }
-        let harvest_amount = utils::calc_body_effectiveness(&object.get(atom!("body")), WORK, "harvest", HARVEST_MINERAL_POWER as f64, false)?;
+        let harvest_amount = utils::calc_body_effectiveness(&object.get(atom!("body")), WORK, "harvest", HARVEST_MINERAL_POWER.get() as f64, false)?;
         if truthy(&V::Num(harvest_amount)) {
             let amount = js_min(to_number(&target.get(atom!("mineralAmount"))), harvest_amount);
             if !truthy(&object.get(atom!("store"))) {
@@ -103,7 +103,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
                 drop_overflow(object, js_min(have, sum - to_number(&object.get(atom!("storeCapacity")))), mineral_type, scope)?;
             }
             put(&object.get(atom!("actionLog")), atom!("harvest"), xy_of(&target))?;
-            extractor.set(atom!("_cooldown"), V::Num(EXTRACTOR_COOLDOWN as f64));
+            extractor.set(atom!("_cooldown"), V::Num(EXTRACTOR_COOLDOWN.get() as f64));
             push_event(scope, EVENT_HARVEST, object.get(atom!("_id")), obj! { "targetId" => target.get(atom!("_id")), "amount" => V::Num(harvest_amount) });
         }
     }
@@ -113,7 +113,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         if truthy(&cooldown_time) && gt(&cooldown_time, &V::Num(game_time)) {
             return Ok(());
         }
-        let amount = utils::calc_body_effectiveness(&object.get(atom!("body")), WORK, "harvest", HARVEST_DEPOSIT_POWER as f64, false)?;
+        let amount = utils::calc_body_effectiveness(&object.get(atom!("body")), WORK, "harvest", HARVEST_DEPOSIT_POWER.get() as f64, false)?;
         let deposit_type = target.get(atom!("depositType"));
         let dt = Atom::intern(&to_js_string(&deposit_type));
         let next = js_add(&or0(prop(&object.get(atom!("store")), dt)?), &V::Num(amount));
@@ -130,7 +130,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         if cooldown > 1.0 {
             target.set(atom!("_cooldown"), V::Num(cooldown));
         }
-        update(scope, &target, &obj! { "decayTime" => V::Num(DEPOSIT_DECAY_TIME as f64 + game_time) })?;
+        update(scope, &target, &obj! { "decayTime" => V::Num(DEPOSIT_DECAY_TIME.get() as f64 + game_time) })?;
     }
     Ok(())
 }

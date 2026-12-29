@@ -68,7 +68,7 @@ fn operate_terminal(t: &V, game_time: f64) -> Option<f64> {
 }
 
 fn cooldown_of(t: &V, game_time: f64) -> f64 {
-    let cooldown = C::TERMINAL_COOLDOWN as f64;
+    let cooldown = C::TERMINAL_COOLDOWN.get() as f64;
     operate_terminal(t, game_time).map_or(cooldown, |m| js_round(cooldown * m))
 }
 

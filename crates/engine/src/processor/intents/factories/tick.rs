@@ -14,7 +14,7 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
             && loose_eq(&ctrl.get(atom!("user")), &object.get(atom!("user")))
             && truthy(&controller_structures("factory", &level)?)
         {
-            C::FACTORY_CAPACITY
+            C::FACTORY_CAPACITY.get()
         } else {
             0
         };

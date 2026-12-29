@@ -44,7 +44,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     }
 
     if truthy(&target.get(atom!("reservation"))) {
-        let effect = (live_claim_parts(object)? * CONTROLLER_RESERVE as f64).floor();
+        let effect = (live_claim_parts(object)? * CONTROLLER_RESERVE.get() as f64).floor();
         if !truthy(&V::Num(effect)) {
             return Ok(());
         }

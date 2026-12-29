@@ -197,7 +197,7 @@ fn gen_power_banks(w: &mut World, cx: &mut CronCtx) -> Result<(), String> {
     let candidates: Vec<(RoomIdx, Arc<Obj>)> = rooms(w).into_iter().filter(|(_, room)| matches!(room.get(atom!("bus")), Some(Val::Bool(true))) && is(room, "status", "normal")).collect();
     for (r, room) in candidates {
         cx.unit(&name_of(w, r));
-        let respawn = crate::processor::js_round(cx.random() * C::POWER_BANK_RESPAWN_TIME as f64 / 2.0 + C::POWER_BANK_RESPAWN_TIME as f64 * 0.75);
+        let respawn = crate::processor::js_round(cx.random() * C::POWER_BANK_RESPAWN_TIME.get() as f64 / 2.0 + C::POWER_BANK_RESPAWN_TIME.get() as f64 * 0.75);
         if !truthy(&field(&room, "powerBankTime")) {
             let mut doc = (*room).clone();
             doc.set(Atom::intern("powerBankTime"), Val::Num(g + respawn));
@@ -228,9 +228,9 @@ fn gen_power_banks(w: &mut World, cx: &mut CronCtx) -> Result<(), String> {
             ("y", Val::Num(y as f64)),
             ("room", sv(&name_of(w, r))),
             ("store", Val::Obj(obj(vec![("power", Val::Num(power))]))),
-            ("hits", Val::Num(C::POWER_BANK_HITS as f64)),
-            ("hitsMax", Val::Num(C::POWER_BANK_HITS as f64)),
-            ("decayTime", Val::Num(g + C::POWER_BANK_DECAY as f64)),
+            ("hits", Val::Num(C::POWER_BANK_HITS.get() as f64)),
+            ("hitsMax", Val::Num(C::POWER_BANK_HITS.get() as f64)),
+            ("decayTime", Val::Num(g + C::POWER_BANK_DECAY.get() as f64)),
         ]);
         insert_objects(w, vec![bank]);
         set_room(w, r, obj(vec![("powerBankTime", Val::Num(bank_time))]));
@@ -402,7 +402,7 @@ fn gen_invaders(w: &mut World, cx: &mut CronCtx) -> Result<(), String> {
             if truthy(&g) {
                 to_number(&g)
             } else {
-                C::INVADERS_ENERGY_GOAL as f64
+                C::INVADERS_ENERGY_GOAL.get() as f64
             }
         };
         if goal != 1.0 && harvested < goal {
@@ -468,7 +468,7 @@ fn gen_invaders(w: &mut World, cx: &mut CronCtx) -> Result<(), String> {
         };
         let creeps = create_raid(&level, &name, squares[k].clone(), cx);
         insert_objects(w, creeps);
-        let mut invader_goal = (C::INVADERS_ENERGY_GOAL as f64 * (cx.random() * 0.6 + 0.7)).floor();
+        let mut invader_goal = (C::INVADERS_ENERGY_GOAL.get() as f64 * (cx.random() * 0.6 + 0.7)).floor();
         if cx.random() < 0.1 {
             invader_goal *= if cx.random() > 0.5 { 2.0 } else { 0.0 }; // Math.floor(0.5) is 0
         }
@@ -730,7 +730,7 @@ fn gen_deposits(w: &mut World, cx: &mut CronCtx) -> Result<(), String> {
                 ("y", Val::Num(y as f64)),
                 ("room", sv(&room_name)),
                 ("harvested", Val::Num(0.0)),
-                ("decayTime", Val::Num(C::DEPOSIT_DECAY_TIME as f64 + g)),
+                ("decayTime", Val::Num(C::DEPOSIT_DECAY_TIME.get() as f64 + g)),
             ]);
             insert_objects(w, vec![doc]);
             activate(w, r);

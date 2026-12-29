@@ -25,7 +25,7 @@ pub fn recalc_body(object: &O) -> Result<(), Crash> {
         i -= 1.0;
     }
     if !truthy(&object.get(atom!("noCapacityRecalc"))) {
-        let capacity = utils::calc_body_effectiveness(&object.get(atom!("body")), CARRY, "capacity", CARRY_CAPACITY as f64, true)?;
+        let capacity = utils::calc_body_effectiveness(&object.get(atom!("body")), CARRY, "capacity", CARRY_CAPACITY.get() as f64, true)?;
         object.set(atom!("storeCapacity"), V::Num(capacity));
     }
     Ok(())

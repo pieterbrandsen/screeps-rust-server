@@ -89,7 +89,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
             vec![
                 (atom!("store"), diff),
                 (atom!("storeCapacityResource"), obj(vec![(key(&mineral), V::Null)])),
-                (atom!("storeCapacity"), n((C::LAB_ENERGY_CAPACITY + C::LAB_MINERAL_CAPACITY) as f64)),
+                (atom!("storeCapacity"), n((C::LAB_ENERGY_CAPACITY.get() + C::LAB_MINERAL_CAPACITY.get()) as f64)),
             ],
         )?;
     }

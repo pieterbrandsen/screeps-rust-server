@@ -20,7 +20,7 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
         let legacy = |scope: &RoomScope, kind: &str| {
             room_any(scope, |i| loose_eq(&i.get(atom!("x")), &x) && loose_eq(&i.get(atom!("y")), &y) && loose_eq(&i.get(atom!("type")), &s(kind)))
         };
-        let mut decay_amount = C::ROAD_DECAY_AMOUNT as f64;
+        let mut decay_amount = C::ROAD_DECAY_AMOUNT.get() as f64;
         if legacy(scope, "swamp") || check_terrain(scope.room_terrain, &x, &y, C::TERRAIN_MASK_SWAMP) {
             decay_amount *= C::CONSTRUCTION_COST_ROAD_SWAMP_RATIO as f64;
         }
@@ -31,7 +31,7 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
         if le(&object.get(atom!("hits")), &n(0.0)) {
             remove_object(scope, object);
         } else {
-            object.set(atom!("nextDecayTime"), n(game_time + C::ROAD_DECAY_TIME as f64));
+            object.set(atom!("nextDecayTime"), n(game_time + C::ROAD_DECAY_TIME.get() as f64));
             update(&mut scope.bulk, object, vec![(atom!("hits"), object.get(atom!("hits"))), (atom!("nextDecayTime"), object.get(atom!("nextDecayTime")))])?;
         }
     }

@@ -20,10 +20,10 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         return Ok(());
     }
     let store = object.get(atom!("store"));
-    if !truthy(&store) || !ge(&get_or_undef(&store, atom!("G")), &V::Num(SAFE_MODE_COST as f64)) {
+    if !truthy(&store) || !ge(&get_or_undef(&store, atom!("G")), &V::Num(SAFE_MODE_COST.get() as f64)) {
         return Ok(());
     }
     update(scope, &target, &obj! { "safeModeAvailable" => js_add(&or0(target.get(atom!("safeModeAvailable"))), &V::Num(1.0)) })?;
-    let g = to_number(&get_or_undef(&object.get(atom!("store")), atom!("G"))) - SAFE_MODE_COST as f64;
+    let g = to_number(&get_or_undef(&object.get(atom!("store")), atom!("G"))) - SAFE_MODE_COST.get() as f64;
     update(scope, object, &obj! { "store" => obj! { "G" => V::Num(g) } })
 }

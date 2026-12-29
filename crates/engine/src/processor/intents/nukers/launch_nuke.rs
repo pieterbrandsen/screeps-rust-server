@@ -43,7 +43,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     let (tx, ty) = room_name_to_xy(target);
     let (ox, oy) = room_name_to_xy(&to_js_string(&object.get(atom!("room"))));
 
-    if (tx - ox).abs() > C::NUKE_RANGE as f64 || (ty - oy).abs() > C::NUKE_RANGE as f64 {
+    if (tx - ox).abs() > C::NUKE_RANGE.get() as f64 || (ty - oy).abs() > C::NUKE_RANGE.get() as f64 {
         return Ok(());
     }
 
@@ -52,7 +52,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         object,
         vec![
             (atom!("store"), obj(vec![(atom!("energy"), n(0.0)), (atom!("G"), n(0.0))])),
-            (atom!("cooldownTime"), n(game_time + C::NUKER_COOLDOWN as f64)),
+            (atom!("cooldownTime"), n(game_time + C::NUKER_COOLDOWN.get() as f64)),
         ],
     )?;
 
@@ -61,7 +61,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         (atom!("room"), room_name.clone()),
         (atom!("x"), x),
         (atom!("y"), y),
-        (atom!("landTime"), n(game_time + C::NUKE_LAND_TIME as f64)),
+        (atom!("landTime"), n(game_time + C::NUKE_LAND_TIME.get() as f64)),
         (atom!("launchRoomName"), object.get(atom!("room"))),
     ]);
     let meta = scope.ctx.meta;

@@ -33,12 +33,12 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     }
 
     let parts = to_number(&get(&body, atom!("length"))?);
-    let effect = (C::SPAWN_RENEW_RATIO * C::CREEP_LIFE_TIME as f64 / C::CREEP_SPAWN_TIME as f64 / parts).floor();
-    if gt(&add(&target.get(atom!("ageTime")), &n(effect)), &n(game_time + C::CREEP_LIFE_TIME as f64)) {
+    let effect = (C::SPAWN_RENEW_RATIO.get() * C::CREEP_LIFE_TIME.get() as f64 / C::CREEP_SPAWN_TIME.get() as f64 / parts).floor();
+    if gt(&add(&target.get(atom!("ageTime")), &n(effect)), &n(game_time + C::CREEP_LIFE_TIME.get() as f64)) {
         return Ok(());
     }
 
-    let cost = (C::SPAWN_RENEW_RATIO * calc_creep_cost(&body)? / C::CREEP_SPAWN_TIME as f64 / parts).ceil();
+    let cost = (C::SPAWN_RENEW_RATIO.get() * calc_creep_cost(&body)? / C::CREEP_SPAWN_TIME.get() as f64 / parts).ceil();
     let result = charge_energy(object, cost, &V::Undef, scope)?;
 
     if !result {

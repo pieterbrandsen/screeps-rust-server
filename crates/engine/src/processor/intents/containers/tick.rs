@@ -15,14 +15,14 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
     if !truthy(&next) || game_time >= to_number(&next) - 1.0 {
         let hits = object.get(atom!("hits"));
         object.set(atom!("hits"), if truthy(&hits) { hits } else { n(0.0) });
-        object.set(atom!("hits"), n(object.num(atom!("hits")) - C::CONTAINER_DECAY as f64));
+        object.set(atom!("hits"), n(object.num(atom!("hits")) - C::CONTAINER_DECAY.get() as f64));
         if le(&object.get(atom!("hits")), &n(0.0)) {
             drop_store(object, |amount| gt(amount, &n(0.0)), scope)?;
 
             remove_object(scope, object);
         } else {
             let owned = matches!(&scope.room_controller, Some(c) if gt(&c.get(atom!("level")), &n(0.0)));
-            let time = if owned { C::CONTAINER_DECAY_TIME_OWNED } else { C::CONTAINER_DECAY_TIME };
+            let time = if owned { C::CONTAINER_DECAY_TIME_OWNED.get() } else { C::CONTAINER_DECAY_TIME.get() };
             object.set(atom!("nextDecayTime"), n(game_time + time as f64));
             update(&mut scope.bulk, object, vec![(atom!("hits"), object.get(atom!("hits"))), (atom!("nextDecayTime"), object.get(atom!("nextDecayTime")))])?;
         }

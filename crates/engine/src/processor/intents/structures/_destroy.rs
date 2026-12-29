@@ -33,7 +33,7 @@ pub fn destroy(object: &O, scope: &mut RoomScope, attack_type: Option<u32>) -> R
         let ruin_decay = C::RUIN_DECAY_STRUCTURES
             .iter()
             .find(|(t, _)| loose_eq(&kind, &s(t.as_str())))
-            .map_or(C::RUIN_DECAY, |&(_, d)| d);
+            .map_or(C::RUIN_DECAY.get(), |&(_, d)| d);
         let ruin = obj(vec![
             (atom!("type"), s("ruin")),
             (atom!("room"), object.get(atom!("room"))),

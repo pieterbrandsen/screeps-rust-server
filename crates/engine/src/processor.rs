@@ -955,7 +955,7 @@ fn quiet_tick(object: &O, q: &mut Quiet, map_view: &mut MapView, controller: Opt
                 let level = c.get(atom!("level"));
                 if !live::strict_eq(&level, &q.level) {
                     let Ok(wall) = intents::_calc_spawns::support::controller_structures("constructedWall", &level) else { return false };
-                    let rampart = intents::_calc_spawns::support::by_index(&crate::constants::RAMPART_HITS_MAX, &level);
+                    let rampart = intents::_calc_spawns::support::by_index(&crate::constants::RAMPART_HITS_MAX.get(), &level);
                     q.wall_hits_max = if truthy(&wall) { crate::constants::WALL_HITS_MAX as f64 } else { 0.0 };
                     q.rampart_hits_max = if truthy(&rampart) { to_number(&rampart) } else { 0.0 };
                     q.level = level;
@@ -1054,7 +1054,7 @@ fn prescan(scope: &mut RoomScope, object: &O, game_time: &V, activate: &mut bool
         if truthy(&reservation) {
             let r_user = get_or_undef(&reservation, atom!("user"));
             let left = to_number(&get_or_undef(&reservation, atom!("endTime"))) - to_number(game_time);
-            let limit = crate::constants::CONTROLLER_RESERVE_MAX as f64 - crate::constants::INVADER_CORE_CONTROLLER_POWER as f64 * crate::constants::CONTROLLER_RESERVE as f64;
+            let limit = crate::constants::CONTROLLER_RESERVE_MAX.get() as f64 - crate::constants::INVADER_CORE_CONTROLLER_POWER as f64 * crate::constants::CONTROLLER_RESERVE.get() as f64;
             if eq_str(&r_user, INVADER_ID) && left < limit {
                 *activate = true;
             }

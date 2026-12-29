@@ -13,7 +13,7 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
     }
 
     if let Some(ctrl) = &scope.room_controller {
-        let capacities = C::EXTENSION_ENERGY_CAPACITY.map(Some);
+        let capacities = C::EXTENSION_ENERGY_CAPACITY.get().map(Some);
         let cap = by_index(&capacities, &ctrl.get(atom!("level")));
         let store_capacity = if truthy(&cap) { cap } else { n(0.0) };
         let current = object.get(atom!("storeCapacityResource"));

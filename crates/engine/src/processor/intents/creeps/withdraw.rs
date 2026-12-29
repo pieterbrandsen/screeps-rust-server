@@ -80,7 +80,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
         update(
             scope,
             &target,
-            &obj! { "storeCapacityResource" => obj1(rt, V::Null), "storeCapacity" => V::Num((LAB_ENERGY_CAPACITY + LAB_MINERAL_CAPACITY) as f64) },
+            &obj! { "storeCapacityResource" => obj1(rt, V::Null), "storeCapacity" => V::Num((LAB_ENERGY_CAPACITY.get() + LAB_MINERAL_CAPACITY.get()) as f64) },
         )?;
     }
 

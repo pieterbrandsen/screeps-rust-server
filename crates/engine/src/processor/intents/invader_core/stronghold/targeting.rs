@@ -54,12 +54,12 @@ fn range(a: &O, b: &O) -> f64 {
 
 fn tower_damage(tower: &O, target: &O, game_time: f64) -> f64 {
     let mut r = range(target, tower);
-    let mut amount = C::TOWER_POWER_ATTACK as f64;
-    if r > C::TOWER_OPTIMAL_RANGE as f64 {
-        if r > C::TOWER_FALLOFF_RANGE as f64 {
-            r = C::TOWER_FALLOFF_RANGE as f64;
+    let mut amount = C::TOWER_POWER_ATTACK.get() as f64;
+    if r > C::TOWER_OPTIMAL_RANGE.get() as f64 {
+        if r > C::TOWER_FALLOFF_RANGE.get() as f64 {
+            r = C::TOWER_FALLOFF_RANGE.get() as f64;
         }
-        amount -= amount * C::TOWER_FALLOFF * (r - C::TOWER_OPTIMAL_RANGE as f64) / (C::TOWER_FALLOFF_RANGE - C::TOWER_OPTIMAL_RANGE) as f64;
+        amount -= amount * C::TOWER_FALLOFF.get() * (r - C::TOWER_OPTIMAL_RANGE.get() as f64) / (C::TOWER_FALLOFF_RANGE.get() - C::TOWER_OPTIMAL_RANGE.get()) as f64;
     }
     for power in [C::PWR_OPERATE_TOWER, C::PWR_DISRUPT_TOWER] {
         let p = V::Num(power as f64);
@@ -90,10 +90,10 @@ fn volley_damage(target: &O, towers: &[O], defenders: &[O], game_time: f64) -> R
             let body = defender.get(atom!("body"));
             let mut d = 0.0;
             if r <= 3.0 && is_ranger(defender) {
-                d += calc_body_effectiveness(&body, C::RANGED_ATTACK, "rangedAttack", C::RANGED_ATTACK_POWER as f64, false)?;
+                d += calc_body_effectiveness(&body, C::RANGED_ATTACK, "rangedAttack", C::RANGED_ATTACK_POWER.get() as f64, false)?;
             }
             if r <= 1.0 && is_melee(defender) {
-                d += calc_body_effectiveness(&body, C::ATTACK, "attack", C::ATTACK_POWER as f64, false)?;
+                d += calc_body_effectiveness(&body, C::ATTACK, "attack", C::ATTACK_POWER.get() as f64, false)?;
             }
             Ok(d)
         })?)
@@ -104,7 +104,7 @@ fn max_heal(target: &O, hostiles: &[O]) -> Result<f64, Crash> {
         if !healer.eq_str(atom!("type"), "creep") || range(healer, target) > 1.0 {
             return Ok(0.0);
         }
-        calc_body_effectiveness(&healer.get(atom!("body")), C::HEAL, "heal", C::HEAL_POWER as f64, false)
+        calc_body_effectiveness(&healer.get(atom!("body")), C::HEAL, "heal", C::HEAL_POWER.get() as f64, false)
     })
 }
 
@@ -208,7 +208,7 @@ pub fn focus(cx: &Context, scope: &mut RoomScope) -> Result<bool, Crash> {
 
     let mut active_towers = Vec::new();
     for t in &cx.towers {
-        if ge(&prop(&t.get(atom!("store")), atom!("energy"))?, &V::Num(C::TOWER_ENERGY_COST as f64)) {
+        if ge(&prop(&t.get(atom!("store")), atom!("energy"))?, &V::Num(C::TOWER_ENERGY_COST.get() as f64)) {
             active_towers.push(t.clone());
         }
     }

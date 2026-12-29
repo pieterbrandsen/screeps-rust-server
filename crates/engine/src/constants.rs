@@ -9,6 +9,8 @@
 
 use std::fmt::{self, Display, Write as _};
 use std::str::FromStr;
+use std::sync::OnceLock;
+use util::json::Json as Value;
 
 use BodyPart::*;
 use PerLevel::{Fixed, Levels};
@@ -60,6 +62,126 @@ macro_rules! string_enum {
             }
         }
     };
+}
+
+// ---- rules a server may set ----
+
+/// A constant krebs.json's `constants` may replace when the server starts (`set_rules`). The simulation reads it
+/// with `get`, and player code sees the same value through `constants_json`.
+pub struct Rule<T: 'static> {
+    stock: T,
+    set: OnceLock<T>,
+}
+
+impl<T> Rule<T> {
+    pub const fn new(stock: T) -> Rule<T> {
+        Rule { stock, set: OnceLock::new() }
+    }
+
+    #[inline(always)]
+    pub fn get_ref(&self) -> &T {
+        self.set.get().unwrap_or(&self.stock)
+    }
+}
+
+impl<T: Copy> Rule<T> {
+    #[inline(always)]
+    pub fn get(&self) -> T {
+        *self.get_ref()
+    }
+}
+
+/// A rule's value read from JSON over its stock one: a table names only the entries it changes.
+trait FromRule: Sized {
+    fn over(&self, v: &Value) -> Result<Self, String>;
+}
+
+impl FromRule for u32 {
+    fn over(&self, v: &Value) -> Result<u32, String> {
+        v.as_f64().filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n)).map(|n| n as u32).ok_or_else(|| "expected a whole number from 0 to 4294967295".to_string())
+    }
+}
+
+impl FromRule for f64 {
+    fn over(&self, v: &Value) -> Result<f64, String> {
+        v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).ok_or_else(|| "expected a number of 0 or more".to_string())
+    }
+}
+
+/// Keys the stock table does not have are refused: the simulation would never read them.
+impl<T: FromRule> FromRule for Option<T> {
+    fn over(&self, v: &Value) -> Result<Option<T>, String> {
+        self.as_ref().ok_or("no such entry")?.over(v).map(Some)
+    }
+}
+
+/// Indexed by level.
+impl<T: FromRule + Copy, const N: usize> FromRule for [T; N] {
+    fn over(&self, v: &Value) -> Result<[T; N], String> {
+        let mut out = *self;
+        for (key, v) in v.as_object().ok_or("expected an object")? {
+            let i = key.parse::<usize>().ok().filter(|&i| i < N).ok_or_else(|| format!("no entry {key}"))?;
+            out[i] = self[i].over(v).map_err(|e| format!("{key}: {e}"))?;
+        }
+        Ok(out)
+    }
+}
+
+/// A `by_key!` table over its enum's names.
+fn over_names<K: FromStr, T: FromRule + Copy, const N: usize>(table: &[T; N], index: fn(K) -> usize, v: &Value) -> Result<[T; N], String> {
+    let mut out = *table;
+    for (key, v) in v.as_object().ok_or("expected an object")? {
+        let i = index(key.parse::<K>().map_err(|_| format!("no entry {key}"))?);
+        out[i] = table[i].over(v).map_err(|e| format!("{key}: {e}"))?;
+    }
+    Ok(out)
+}
+
+fn put_rule<T>(rule: &'static Rule<T>, value: Result<T, String>) -> Result<(), String> {
+    rule.set.set(value?).map_err(|_| "already set".to_string())
+}
+
+fn set_rule(name: &str, v: &Value) -> Result<(), String> {
+    macro_rules! rules {
+        ($($rule:ident),* $(,)?) => {
+            match name {
+                $(stringify!($rule) => put_rule(&$rule, $rule.stock.over(v)),)*
+                "BODYPART_COST" => put_rule(&BODYPART_COST_BY_PART, over_names(&BODYPART_COST_BY_PART.stock, BodyPart::index, v)),
+                "CONSTRUCTION_COST" => put_rule(&CONSTRUCTION_COST_BY_TYPE, over_names(&CONSTRUCTION_COST_BY_TYPE.stock, StructureType::index, v)),
+                "CONTROLLER_STRUCTURES" => put_rule(&CONTROLLER_STRUCTURES_BY_TYPE, over_names(&CONTROLLER_STRUCTURES_BY_TYPE.stock, StructureType::index, v)),
+                _ => Err("not a constant a server can set".to_string()),
+            }
+        };
+    }
+    rules!(
+            CREEP_LIFE_TIME, CREEP_CLAIM_LIFE_TIME, CREEP_CORPSE_RATE, CARRY_CAPACITY, HARVEST_POWER,
+            HARVEST_MINERAL_POWER, HARVEST_DEPOSIT_POWER, REPAIR_POWER, DISMANTLE_POWER, BUILD_POWER,
+            ATTACK_POWER, UPGRADE_CONTROLLER_POWER, RANGED_ATTACK_POWER, HEAL_POWER, RANGED_HEAL_POWER,
+            RAMPART_DECAY_AMOUNT, RAMPART_DECAY_TIME, ENERGY_REGEN_TIME, ENERGY_DECAY, SPAWN_HITS,
+            SPAWN_ENERGY_START, SPAWN_ENERGY_CAPACITY, CREEP_SPAWN_TIME, SPAWN_RENEW_RATIO,
+            SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY, SOURCE_ENERGY_KEEPER_CAPACITY,
+            ROAD_DECAY_AMOUNT, ROAD_DECAY_TIME, LINK_CAPACITY, LINK_COOLDOWN, LINK_LOSS_RATIO,
+            STORAGE_CAPACITY, CONTROLLER_RESERVE, CONTROLLER_RESERVE_MAX, CONTROLLER_MAX_UPGRADE_PER_TICK,
+            SAFE_MODE_DURATION, SAFE_MODE_COOLDOWN, SAFE_MODE_COST, TOWER_HITS, TOWER_CAPACITY,
+            TOWER_ENERGY_COST, TOWER_POWER_ATTACK, TOWER_POWER_HEAL, TOWER_POWER_REPAIR, TOWER_OPTIMAL_RANGE,
+            TOWER_FALLOFF_RANGE, TOWER_FALLOFF, OBSERVER_RANGE, POWER_BANK_HITS, POWER_BANK_DECAY,
+            EXTRACTOR_COOLDOWN, LAB_MINERAL_CAPACITY, LAB_ENERGY_CAPACITY, LAB_REACTION_AMOUNT, GCL_POW,
+            GCL_MULTIPLY, MAX_CONSTRUCTION_SITES, MINERAL_REGEN_TIME, DEPOSIT_DECAY_TIME, TERMINAL_CAPACITY,
+            TERMINAL_COOLDOWN, CONTAINER_HITS, CONTAINER_CAPACITY, CONTAINER_DECAY, CONTAINER_DECAY_TIME,
+            CONTAINER_DECAY_TIME_OWNED, NUKER_COOLDOWN, NUKER_ENERGY_CAPACITY, NUKER_GHODIUM_CAPACITY,
+            NUKE_LAND_TIME, NUKE_RANGE, FACTORY_CAPACITY, TOMBSTONE_DECAY_PER_PART, RUIN_DECAY,
+            INVADERS_ENERGY_GOAL, POWER_BANK_RESPAWN_TIME, POWER_CREEP_LIFE_TIME, RAMPART_HITS_MAX,
+            EXTENSION_ENERGY_CAPACITY, CONTROLLER_LEVELS, CONTROLLER_DOWNGRADE,
+    )
+}
+
+/// krebs.json's `constants`, before anything reads one: the runtime puts `constants_json` in its startup snapshot. A
+/// name or value that cannot be used is an error, as a server left on stock rules would only look configured.
+pub fn set_rules(constants: &Value) -> Result<(), String> {
+    for (name, v) in constants.as_object().ok_or("constants: expected an object")? {
+        set_rule(name, v).map_err(|e| format!("constants.{name}: {e}"))?;
+    }
+    Ok(())
 }
 
 string_enum! {
@@ -328,12 +450,12 @@ pub const BODYPART_COST: &[(BodyPart, u32)] = &[
     (Claim, 600),
 ];
 
-static BODYPART_COST_BY_PART: [Option<u32>; BodyPart::COUNT] = by_key!(BodyPart::COUNT, BODYPART_COST);
+static BODYPART_COST_BY_PART: Rule<[Option<u32>; BodyPart::COUNT]> = Rule::new(by_key!(BodyPart::COUNT, BODYPART_COST));
 
 impl BodyPart {
     /// `BODYPART_COST[part]`.
     pub fn cost(self) -> u32 {
-        BODYPART_COST_BY_PART[self as usize].unwrap_or(0)
+        BODYPART_COST_BY_PART.get()[self as usize].unwrap_or(0)
     }
 }
 
@@ -341,65 +463,64 @@ impl BodyPart {
 pub const WORLD_WIDTH: u32 = 202;
 pub const WORLD_HEIGHT: u32 = 202;
 
-pub const CREEP_LIFE_TIME: u32 = 1500;
-pub const CREEP_CLAIM_LIFE_TIME: u32 = 600;
-pub const CREEP_CORPSE_RATE: f64 = 0.2;
+pub static CREEP_LIFE_TIME: Rule<u32> = Rule::new(1500);
+pub static CREEP_CLAIM_LIFE_TIME: Rule<u32> = Rule::new(600);
+pub static CREEP_CORPSE_RATE: Rule<f64> = Rule::new(0.2);
 pub const CREEP_PART_MAX_ENERGY: u32 = 125;
 
-pub const CARRY_CAPACITY: u32 = 50;
-pub const HARVEST_POWER: u32 = 2;
-pub const HARVEST_MINERAL_POWER: u32 = 1;
-pub const HARVEST_DEPOSIT_POWER: u32 = 1;
-pub const REPAIR_POWER: u32 = 100;
-pub const DISMANTLE_POWER: u32 = 50;
-pub const BUILD_POWER: u32 = 5;
-pub const ATTACK_POWER: u32 = 30;
-pub const UPGRADE_CONTROLLER_POWER: u32 = 1;
-pub const RANGED_ATTACK_POWER: u32 = 10;
-pub const HEAL_POWER: u32 = 12;
-pub const RANGED_HEAL_POWER: u32 = 4;
+pub static CARRY_CAPACITY: Rule<u32> = Rule::new(50);
+pub static HARVEST_POWER: Rule<u32> = Rule::new(2);
+pub static HARVEST_MINERAL_POWER: Rule<u32> = Rule::new(1);
+pub static HARVEST_DEPOSIT_POWER: Rule<u32> = Rule::new(1);
+pub static REPAIR_POWER: Rule<u32> = Rule::new(100);
+pub static DISMANTLE_POWER: Rule<u32> = Rule::new(50);
+pub static BUILD_POWER: Rule<u32> = Rule::new(5);
+pub static ATTACK_POWER: Rule<u32> = Rule::new(30);
+pub static UPGRADE_CONTROLLER_POWER: Rule<u32> = Rule::new(1);
+pub static RANGED_ATTACK_POWER: Rule<u32> = Rule::new(10);
+pub static HEAL_POWER: Rule<u32> = Rule::new(12);
+pub static RANGED_HEAL_POWER: Rule<u32> = Rule::new(4);
 pub const REPAIR_COST: f64 = 0.01;
 pub const DISMANTLE_COST: f64 = 0.005;
 
-pub const RAMPART_DECAY_AMOUNT: u32 = 300;
-pub const RAMPART_DECAY_TIME: u32 = 100;
+pub static RAMPART_DECAY_AMOUNT: Rule<u32> = Rule::new(300);
+pub static RAMPART_DECAY_TIME: Rule<u32> = Rule::new(100);
 pub const RAMPART_HITS: u32 = 1;
-pub const RAMPART_HITS_MAX: [Option<u32>; 9] =
-    keys_from(2, [300000, 1000000, 3000000, 10000000, 30000000, 100000000, 300000000]);
+pub static RAMPART_HITS_MAX: Rule<[Option<u32>; 9]> = Rule::new(keys_from(2, [300000, 1000000, 3000000, 10000000, 30000000, 100000000, 300000000]));
 
-pub const ENERGY_REGEN_TIME: u32 = 300;
-pub const ENERGY_DECAY: u32 = 1000;
+pub static ENERGY_REGEN_TIME: Rule<u32> = Rule::new(300);
+pub static ENERGY_DECAY: Rule<u32> = Rule::new(1000);
 
-pub const SPAWN_HITS: u32 = 5000;
-pub const SPAWN_ENERGY_START: u32 = 300;
-pub const SPAWN_ENERGY_CAPACITY: u32 = 300;
-pub const CREEP_SPAWN_TIME: u32 = 3;
-pub const SPAWN_RENEW_RATIO: f64 = 1.2;
+pub static SPAWN_HITS: Rule<u32> = Rule::new(5000);
+pub static SPAWN_ENERGY_START: Rule<u32> = Rule::new(300);
+pub static SPAWN_ENERGY_CAPACITY: Rule<u32> = Rule::new(300);
+pub static CREEP_SPAWN_TIME: Rule<u32> = Rule::new(3);
+pub static SPAWN_RENEW_RATIO: Rule<f64> = Rule::new(1.2);
 
-pub const SOURCE_ENERGY_CAPACITY: u32 = 3000;
-pub const SOURCE_ENERGY_NEUTRAL_CAPACITY: u32 = 1500;
-pub const SOURCE_ENERGY_KEEPER_CAPACITY: u32 = 4000;
+pub static SOURCE_ENERGY_CAPACITY: Rule<u32> = Rule::new(3000);
+pub static SOURCE_ENERGY_NEUTRAL_CAPACITY: Rule<u32> = Rule::new(1500);
+pub static SOURCE_ENERGY_KEEPER_CAPACITY: Rule<u32> = Rule::new(4000);
 
 pub const WALL_HITS: u32 = 1;
 pub const WALL_HITS_MAX: u32 = 300000000;
 
 pub const EXTENSION_HITS: u32 = 1000;
 /// Indexed by RCL 0..=8.
-pub const EXTENSION_ENERGY_CAPACITY: [u32; 9] = [50, 50, 50, 50, 50, 50, 50, 100, 200];
+pub static EXTENSION_ENERGY_CAPACITY: Rule<[u32; 9]> = Rule::new([50, 50, 50, 50, 50, 50, 50, 100, 200]);
 
 pub const ROAD_HITS: u32 = 5000;
 pub const ROAD_WEAROUT: u32 = 1;
 pub const ROAD_WEAROUT_POWER_CREEP: u32 = 100;
-pub const ROAD_DECAY_AMOUNT: u32 = 100;
-pub const ROAD_DECAY_TIME: u32 = 1000;
+pub static ROAD_DECAY_AMOUNT: Rule<u32> = Rule::new(100);
+pub static ROAD_DECAY_TIME: Rule<u32> = Rule::new(1000);
 
 pub const LINK_HITS: u32 = 1000;
 pub const LINK_HITS_MAX: u32 = 1000;
-pub const LINK_CAPACITY: u32 = 800;
-pub const LINK_COOLDOWN: u32 = 1;
-pub const LINK_LOSS_RATIO: f64 = 0.03;
+pub static LINK_CAPACITY: Rule<u32> = Rule::new(800);
+pub static LINK_COOLDOWN: Rule<u32> = Rule::new(1);
+pub static LINK_LOSS_RATIO: Rule<f64> = Rule::new(0.03);
 
-pub const STORAGE_CAPACITY: u32 = 1000000;
+pub static STORAGE_CAPACITY: Rule<u32> = Rule::new(1000000);
 pub const STORAGE_HITS: u32 = 10000;
 
 pub const STRUCTURE_SPAWN: &str = Spawn.as_str();
@@ -445,17 +566,16 @@ pub const CONSTRUCTION_COST: &[(StructureType, u32)] = &[
 pub const CONSTRUCTION_COST_ROAD_SWAMP_RATIO: u32 = 5;
 pub const CONSTRUCTION_COST_ROAD_WALL_RATIO: u32 = 150;
 
-static CONSTRUCTION_COST_BY_TYPE: [Option<u32>; StructureType::COUNT] =
-    by_key!(StructureType::COUNT, CONSTRUCTION_COST);
+static CONSTRUCTION_COST_BY_TYPE: Rule<[Option<u32>; StructureType::COUNT]> =
+    Rule::new(by_key!(StructureType::COUNT, CONSTRUCTION_COST));
 
 /// `CONSTRUCTION_COST[type]`; `None` for types that cannot be built.
 pub fn construction_cost(t: StructureType) -> Option<u32> {
-    CONSTRUCTION_COST_BY_TYPE[t as usize]
+    CONSTRUCTION_COST_BY_TYPE.get()[t as usize]
 }
 
 /// Indexed by RCL; keys 1..=7.
-pub const CONTROLLER_LEVELS: [Option<u32>; 8] =
-    keys_from(1, [200, 45000, 135000, 405000, 1215000, 3645000, 10935000]);
+pub static CONTROLLER_LEVELS: Rule<[Option<u32>; 8]> = Rule::new(keys_from(1, [200, 45000, 135000, 405000, 1215000, 3645000, 10935000]));
 
 /// Per structure type, indexed by RCL. Some rows have no key 0, which JS reads as `undefined`.
 pub const CONTROLLER_STRUCTURES: &[(StructureType, [Option<u32>; 9])] = &[
@@ -477,48 +597,47 @@ pub const CONTROLLER_STRUCTURES: &[(StructureType, [Option<u32>; 9])] = &[
     (Factory, keys_from(1, [0, 0, 0, 0, 0, 0, 1, 1])),
 ];
 
-static CONTROLLER_STRUCTURES_BY_TYPE: [Option<[Option<u32>; 9]>; StructureType::COUNT] =
-    by_key!(StructureType::COUNT, CONTROLLER_STRUCTURES);
+static CONTROLLER_STRUCTURES_BY_TYPE: Rule<[Option<[Option<u32>; 9]>; StructureType::COUNT]> =
+    Rule::new(by_key!(StructureType::COUNT, CONTROLLER_STRUCTURES));
 
 /// `CONTROLLER_STRUCTURES[type][rcl]`; `None` where JS yields `undefined`.
 pub fn controller_structures(t: StructureType, rcl: usize) -> Option<u32> {
-    CONTROLLER_STRUCTURES_BY_TYPE[t as usize]?.get(rcl).copied().flatten()
+    CONTROLLER_STRUCTURES_BY_TYPE.get_ref()[t as usize]?.get(rcl).copied().flatten()
 }
 
 /// Indexed by RCL; keys 1..=8.
-pub const CONTROLLER_DOWNGRADE: [Option<u32>; 9] =
-    keys_from(1, [20000, 10000, 20000, 40000, 80000, 120000, 150000, 200000]);
+pub static CONTROLLER_DOWNGRADE: Rule<[Option<u32>; 9]> = Rule::new(keys_from(1, [20000, 10000, 20000, 40000, 80000, 120000, 150000, 200000]));
 pub const CONTROLLER_DOWNGRADE_RESTORE: u32 = 100;
 pub const CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD: u32 = 5000;
 pub const CONTROLLER_CLAIM_DOWNGRADE: u32 = 300;
-pub const CONTROLLER_RESERVE: u32 = 1;
-pub const CONTROLLER_RESERVE_MAX: u32 = 5000;
-pub const CONTROLLER_MAX_UPGRADE_PER_TICK: u32 = 15;
+pub static CONTROLLER_RESERVE: Rule<u32> = Rule::new(1);
+pub static CONTROLLER_RESERVE_MAX: Rule<u32> = Rule::new(5000);
+pub static CONTROLLER_MAX_UPGRADE_PER_TICK: Rule<u32> = Rule::new(15);
 pub const CONTROLLER_ATTACK_BLOCKED_UPGRADE: u32 = 1000;
 pub const CONTROLLER_NUKE_BLOCKED_UPGRADE: u32 = 200;
 
-pub const SAFE_MODE_DURATION: u32 = 20000;
-pub const SAFE_MODE_COOLDOWN: u32 = 50000;
-pub const SAFE_MODE_COST: u32 = 1000;
+pub static SAFE_MODE_DURATION: Rule<u32> = Rule::new(20000);
+pub static SAFE_MODE_COOLDOWN: Rule<u32> = Rule::new(50000);
+pub static SAFE_MODE_COST: Rule<u32> = Rule::new(1000);
 
-pub const TOWER_HITS: u32 = 3000;
-pub const TOWER_CAPACITY: u32 = 1000;
-pub const TOWER_ENERGY_COST: u32 = 10;
-pub const TOWER_POWER_ATTACK: u32 = 600;
-pub const TOWER_POWER_HEAL: u32 = 400;
-pub const TOWER_POWER_REPAIR: u32 = 800;
-pub const TOWER_OPTIMAL_RANGE: u32 = 5;
-pub const TOWER_FALLOFF_RANGE: u32 = 20;
-pub const TOWER_FALLOFF: f64 = 0.75;
+pub static TOWER_HITS: Rule<u32> = Rule::new(3000);
+pub static TOWER_CAPACITY: Rule<u32> = Rule::new(1000);
+pub static TOWER_ENERGY_COST: Rule<u32> = Rule::new(10);
+pub static TOWER_POWER_ATTACK: Rule<u32> = Rule::new(600);
+pub static TOWER_POWER_HEAL: Rule<u32> = Rule::new(400);
+pub static TOWER_POWER_REPAIR: Rule<u32> = Rule::new(800);
+pub static TOWER_OPTIMAL_RANGE: Rule<u32> = Rule::new(5);
+pub static TOWER_FALLOFF_RANGE: Rule<u32> = Rule::new(20);
+pub static TOWER_FALLOFF: Rule<f64> = Rule::new(0.75);
 
 pub const OBSERVER_HITS: u32 = 500;
-pub const OBSERVER_RANGE: u32 = 10;
+pub static OBSERVER_RANGE: Rule<u32> = Rule::new(10);
 
-pub const POWER_BANK_HITS: u32 = 2000000;
+pub static POWER_BANK_HITS: Rule<u32> = Rule::new(2000000);
 pub const POWER_BANK_CAPACITY_MAX: u32 = 5000;
 pub const POWER_BANK_CAPACITY_MIN: u32 = 500;
 pub const POWER_BANK_CAPACITY_CRIT: f64 = 0.3;
-pub const POWER_BANK_DECAY: u32 = 5000;
+pub static POWER_BANK_DECAY: Rule<u32> = Rule::new(5000);
 pub const POWER_BANK_HIT_BACK: f64 = 0.5;
 
 pub const POWER_SPAWN_HITS: u32 = 5000;
@@ -527,21 +646,21 @@ pub const POWER_SPAWN_POWER_CAPACITY: u32 = 100;
 pub const POWER_SPAWN_ENERGY_RATIO: u32 = 50;
 
 pub const EXTRACTOR_HITS: u32 = 500;
-pub const EXTRACTOR_COOLDOWN: u32 = 5;
+pub static EXTRACTOR_COOLDOWN: Rule<u32> = Rule::new(5);
 
 pub const LAB_HITS: u32 = 500;
-pub const LAB_MINERAL_CAPACITY: u32 = 3000;
-pub const LAB_ENERGY_CAPACITY: u32 = 2000;
+pub static LAB_MINERAL_CAPACITY: Rule<u32> = Rule::new(3000);
+pub static LAB_ENERGY_CAPACITY: Rule<u32> = Rule::new(2000);
 pub const LAB_BOOST_ENERGY: u32 = 20;
 pub const LAB_BOOST_MINERAL: u32 = 30;
 /// Not used upstream either.
 pub const LAB_COOLDOWN: u32 = 10;
-pub const LAB_REACTION_AMOUNT: u32 = 5;
+pub static LAB_REACTION_AMOUNT: Rule<u32> = Rule::new(5);
 pub const LAB_UNBOOST_ENERGY: u32 = 0;
 pub const LAB_UNBOOST_MINERAL: u32 = 15;
 
-pub const GCL_POW: f64 = 2.4;
-pub const GCL_MULTIPLY: u32 = 1000000;
+pub static GCL_POW: Rule<f64> = Rule::new(2.4);
+pub static GCL_MULTIPLY: Rule<u32> = Rule::new(1000000);
 pub const GCL_NOVICE: u32 = 3;
 
 /// `null` upstream.
@@ -553,10 +672,10 @@ pub const TERRAIN_MASK_WALL: u8 = 1;
 pub const TERRAIN_MASK_SWAMP: u8 = 2;
 pub const TERRAIN_MASK_LAVA: u8 = 4;
 
-pub const MAX_CONSTRUCTION_SITES: u32 = 100;
+pub static MAX_CONSTRUCTION_SITES: Rule<u32> = Rule::new(100);
 pub const MAX_CREEP_SIZE: u32 = 50;
 
-pub const MINERAL_REGEN_TIME: u32 = 50000;
+pub static MINERAL_REGEN_TIME: Rule<u32> = Rule::new(50000);
 pub const MINERAL_MIN_AMOUNT: &[(ResourceType, u32)] = &[
     (H, 35000),
     (O, 35000),
@@ -581,36 +700,36 @@ pub const DENSITY_ULTRA: u32 = 4;
 
 pub const DEPOSIT_EXHAUST_MULTIPLY: f64 = 0.001;
 pub const DEPOSIT_EXHAUST_POW: f64 = 1.2;
-pub const DEPOSIT_DECAY_TIME: u32 = 50000;
+pub static DEPOSIT_DECAY_TIME: Rule<u32> = Rule::new(50000);
 
-pub const TERMINAL_CAPACITY: u32 = 300000;
+pub static TERMINAL_CAPACITY: Rule<u32> = Rule::new(300000);
 pub const TERMINAL_HITS: u32 = 3000;
 pub const TERMINAL_SEND_COST: f64 = 0.1;
 pub const TERMINAL_MIN_SEND: u32 = 100;
-pub const TERMINAL_COOLDOWN: u32 = 10;
+pub static TERMINAL_COOLDOWN: Rule<u32> = Rule::new(10);
 
-pub const CONTAINER_HITS: u32 = 250000;
-pub const CONTAINER_CAPACITY: u32 = 2000;
-pub const CONTAINER_DECAY: u32 = 5000;
-pub const CONTAINER_DECAY_TIME: u32 = 100;
-pub const CONTAINER_DECAY_TIME_OWNED: u32 = 500;
+pub static CONTAINER_HITS: Rule<u32> = Rule::new(250000);
+pub static CONTAINER_CAPACITY: Rule<u32> = Rule::new(2000);
+pub static CONTAINER_DECAY: Rule<u32> = Rule::new(5000);
+pub static CONTAINER_DECAY_TIME: Rule<u32> = Rule::new(100);
+pub static CONTAINER_DECAY_TIME_OWNED: Rule<u32> = Rule::new(500);
 
 pub const NUKER_HITS: u32 = 1000;
-pub const NUKER_COOLDOWN: u32 = 100000;
-pub const NUKER_ENERGY_CAPACITY: u32 = 300000;
-pub const NUKER_GHODIUM_CAPACITY: u32 = 5000;
-pub const NUKE_LAND_TIME: u32 = 50000;
-pub const NUKE_RANGE: u32 = 10;
+pub static NUKER_COOLDOWN: Rule<u32> = Rule::new(100000);
+pub static NUKER_ENERGY_CAPACITY: Rule<u32> = Rule::new(300000);
+pub static NUKER_GHODIUM_CAPACITY: Rule<u32> = Rule::new(5000);
+pub static NUKE_LAND_TIME: Rule<u32> = Rule::new(50000);
+pub static NUKE_RANGE: Rule<u32> = Rule::new(10);
 /// Indexed by range from the landing tile; keys 0 and 2.
 pub const NUKE_DAMAGE: [Option<u32>; 3] = [Some(10000000), None, Some(5000000)];
 
 pub const FACTORY_HITS: u32 = 1000;
-pub const FACTORY_CAPACITY: u32 = 50000;
+pub static FACTORY_CAPACITY: Rule<u32> = Rule::new(50000);
 
-pub const TOMBSTONE_DECAY_PER_PART: u32 = 5;
+pub static TOMBSTONE_DECAY_PER_PART: Rule<u32> = Rule::new(5);
 pub const TOMBSTONE_DECAY_POWER_CREEP: u32 = 500;
 
-pub const RUIN_DECAY: u32 = 500;
+pub static RUIN_DECAY: Rule<u32> = Rule::new(500);
 pub const RUIN_DECAY_STRUCTURES: &[(StructureType, u32)] = &[(PowerBank, 10)];
 
 pub const PORTAL_DECAY: u32 = 30000;
@@ -935,9 +1054,9 @@ pub const PORTAL_UNSTABLE: u64 = 10 * 24 * 3600 * 1000;
 pub const PORTAL_MIN_TIMEOUT: u64 = 12 * 24 * 3600 * 1000;
 pub const PORTAL_MAX_TIMEOUT: u64 = 22 * 24 * 3600 * 1000;
 
-pub const POWER_BANK_RESPAWN_TIME: u32 = 50000;
+pub static POWER_BANK_RESPAWN_TIME: Rule<u32> = Rule::new(50000);
 
-pub const INVADERS_ENERGY_GOAL: u32 = 100000;
+pub static INVADERS_ENERGY_GOAL: Rule<u32> = Rule::new(100000);
 
 pub const SYSTEM_USERNAME: &str = "Screeps";
 
@@ -974,7 +1093,7 @@ pub const POWER_LEVEL_POW: u32 = 2;
 pub const POWER_CREEP_SPAWN_COOLDOWN: u64 = 8 * 3600 * 1000;
 pub const POWER_CREEP_DELETE_COOLDOWN: u64 = 24 * 3600 * 1000;
 pub const POWER_CREEP_MAX_LEVEL: u32 = 25;
-pub const POWER_CREEP_LIFE_TIME: u32 = 5000;
+pub static POWER_CREEP_LIFE_TIME: Rule<u32> = Rule::new(5000);
 
 /// `POWER_CLASS.OPERATOR`.
 pub const POWER_CLASS_OPERATOR: &str = "operator";
@@ -1489,6 +1608,12 @@ impl Json for f64 {
     }
 }
 
+impl<T: Json> Json for Rule<T> {
+    fn json(&self) -> String {
+        self.get_ref().json()
+    }
+}
+
 impl Json for &str {
     // ponytail: no escaping; no constant contains a quote, backslash or control character.
     fn json(&self) -> String {
@@ -1614,7 +1739,7 @@ pub fn constants_json() -> String {
         OBSTACLE_OBJECT_TYPES,
         MOVE, WORK, CARRY, ATTACK, RANGED_ATTACK, TOUGH, HEAL, CLAIM,
     );
-    put_as!(BODYPART_COST, table(BODYPART_COST));
+    put_as!(BODYPART_COST, obj(BODYPART_COST.iter().map(|&(p, _)| (p, p.cost().json()))));
     put!(
         WORLD_WIDTH, WORLD_HEIGHT, CREEP_LIFE_TIME, CREEP_CLAIM_LIFE_TIME, CREEP_CORPSE_RATE,
         CREEP_PART_MAX_ENERGY, CARRY_CAPACITY, HARVEST_POWER, HARVEST_MINERAL_POWER,
@@ -1622,13 +1747,13 @@ pub fn constants_json() -> String {
         UPGRADE_CONTROLLER_POWER, RANGED_ATTACK_POWER, HEAL_POWER, RANGED_HEAL_POWER, REPAIR_COST,
         DISMANTLE_COST, RAMPART_DECAY_AMOUNT, RAMPART_DECAY_TIME, RAMPART_HITS,
     );
-    put_as!(RAMPART_HITS_MAX, levels(&RAMPART_HITS_MAX));
+    put_as!(RAMPART_HITS_MAX, levels(RAMPART_HITS_MAX.get_ref()));
     put!(
         ENERGY_REGEN_TIME, ENERGY_DECAY, SPAWN_HITS, SPAWN_ENERGY_START, SPAWN_ENERGY_CAPACITY,
         CREEP_SPAWN_TIME, SPAWN_RENEW_RATIO, SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY,
         SOURCE_ENERGY_KEEPER_CAPACITY, WALL_HITS, WALL_HITS_MAX, EXTENSION_HITS,
     );
-    put_as!(EXTENSION_ENERGY_CAPACITY, levels(&EXTENSION_ENERGY_CAPACITY.map(Some)));
+    put_as!(EXTENSION_ENERGY_CAPACITY, levels(&EXTENSION_ENERGY_CAPACITY.get().map(Some)));
     put!(
         ROAD_HITS, ROAD_WEAROUT, ROAD_WEAROUT_POWER_CREEP, ROAD_DECAY_AMOUNT, ROAD_DECAY_TIME,
         LINK_HITS, LINK_HITS_MAX, LINK_CAPACITY, LINK_COOLDOWN, LINK_LOSS_RATIO, STORAGE_CAPACITY,
@@ -1639,14 +1764,14 @@ pub fn constants_json() -> String {
         STRUCTURE_POWER_SPAWN, STRUCTURE_EXTRACTOR, STRUCTURE_LAB, STRUCTURE_TERMINAL,
         STRUCTURE_CONTAINER, STRUCTURE_NUKER, STRUCTURE_FACTORY, STRUCTURE_INVADER_CORE,
     );
-    put_as!(CONSTRUCTION_COST, table(CONSTRUCTION_COST));
+    put_as!(CONSTRUCTION_COST, obj(CONSTRUCTION_COST.iter().map(|&(t, _)| (t, construction_cost(t).unwrap_or(0).json()))));
     put!(CONSTRUCTION_COST_ROAD_SWAMP_RATIO, CONSTRUCTION_COST_ROAD_WALL_RATIO);
-    put_as!(CONTROLLER_LEVELS, levels(&CONTROLLER_LEVELS));
+    put_as!(CONTROLLER_LEVELS, levels(CONTROLLER_LEVELS.get_ref()));
     put_as!(
         CONTROLLER_STRUCTURES,
-        obj(CONTROLLER_STRUCTURES.iter().map(|(t, rcl)| (t, levels(rcl))))
+        obj(CONTROLLER_STRUCTURES.iter().map(|&(t, _)| (t, levels(&std::array::from_fn::<_, 9, _>(|rcl| controller_structures(t, rcl))))))
     );
-    put_as!(CONTROLLER_DOWNGRADE, levels(&CONTROLLER_DOWNGRADE));
+    put_as!(CONTROLLER_DOWNGRADE, levels(CONTROLLER_DOWNGRADE.get_ref()));
     put!(
         CONTROLLER_DOWNGRADE_RESTORE, CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD,
         CONTROLLER_CLAIM_DOWNGRADE, CONTROLLER_RESERVE, CONTROLLER_RESERVE_MAX,

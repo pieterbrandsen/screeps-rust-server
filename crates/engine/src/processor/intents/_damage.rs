@@ -31,7 +31,7 @@ pub fn damage(object: &O, target: &O, damage: f64, attack_type: u32, scope: &mut
             lodash_match_str(&i, atom!("type"), "rampart") && lodash_match(&i, atom!("x"), &ox) && lodash_match(&i, atom!("y"), &oy)
         });
         if attack_type == EVENT_ATTACK_TYPE_MELEE && !under_rampart {
-            attack_back_power = utils::calc_body_effectiveness(&target.get(atom!("body")), ATTACK, "attack", ATTACK_POWER as f64, false)?;
+            attack_back_power = utils::calc_body_effectiveness(&target.get(atom!("body")), ATTACK, "attack", ATTACK_POWER.get() as f64, false)?;
         }
         target.set(atom!("_damageToApply"), js_add(&or0(target.get(atom!("_damageToApply"))), &V::Num(damage)));
     } else if is_pc {

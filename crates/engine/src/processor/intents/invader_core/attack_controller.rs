@@ -27,7 +27,7 @@ pub fn run(object: &O, intent: &V, scope: &mut RoomScope) -> Result<(), Crash> {
     }
     let reservation = target.get(atom!("reservation"));
     if truthy(&reservation) {
-        let effect = (C::INVADER_CORE_CONTROLLER_POWER as f64 * C::CONTROLLER_RESERVE as f64).floor();
+        let effect = (C::INVADER_CORE_CONTROLLER_POWER as f64 * C::CONTROLLER_RESERVE.get() as f64).floor();
         let end_time = to_number(&prop(&reservation, atom!("endTime"))?) - effect;
         update(scope, &target, &obj(vec![("reservation", obj(vec![("endTime", V::Num(end_time))]))]))?;
     }

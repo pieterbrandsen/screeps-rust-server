@@ -16,7 +16,7 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
 
     if lt(&object.get(atom!("energy")), &object.get(atom!("energyCapacity"))) {
         if !truthy(&object.get(atom!("nextRegenerationTime"))) {
-            object.set(atom!("nextRegenerationTime"), n(game_time + C::ENERGY_REGEN_TIME as f64));
+            object.set(atom!("nextRegenerationTime"), n(game_time + C::ENERGY_REGEN_TIME.get() as f64));
             update(&mut scope.bulk, object, vec![(atom!("nextRegenerationTime"), object.get(atom!("nextRegenerationTime")))])?;
         }
 
@@ -47,18 +47,18 @@ pub fn tick(object: &O, scope: &mut RoomScope) -> Result<(), Crash> {
     match scope.room_controller.clone() {
         Some(ctrl) => {
             let (user, reservation) = (ctrl.get(atom!("user")), ctrl.get(atom!("reservation")));
-            let neutral = C::SOURCE_ENERGY_NEUTRAL_CAPACITY as f64;
+            let neutral = C::SOURCE_ENERGY_NEUTRAL_CAPACITY.get() as f64;
             if !truthy(&user) && !truthy(&reservation) && !loose_eq(&object.get(atom!("energyCapacity")), &n(neutral)) {
                 let energy = js_min(to_number(&object.get(atom!("energy"))), neutral);
                 update(&mut scope.bulk, object, vec![(atom!("energyCapacity"), n(neutral)), (atom!("energy"), n(energy))])?;
             }
-            let full = C::SOURCE_ENERGY_CAPACITY as f64;
+            let full = C::SOURCE_ENERGY_CAPACITY.get() as f64;
             if (truthy(&user) || truthy(&reservation)) && !loose_eq(&object.get(atom!("energyCapacity")), &n(full)) {
                 update(&mut scope.bulk, object, vec![(atom!("energyCapacity"), n(full))])?;
             }
         }
         None => {
-            let keeper = C::SOURCE_ENERGY_KEEPER_CAPACITY as f64;
+            let keeper = C::SOURCE_ENERGY_KEEPER_CAPACITY.get() as f64;
             if !loose_eq(&object.get(atom!("energyCapacity")), &n(keeper)) {
                 update(&mut scope.bulk, object, vec![(atom!("energyCapacity"), n(keeper))])?;
             }

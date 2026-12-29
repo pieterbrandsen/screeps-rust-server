@@ -181,7 +181,7 @@ fn deploy_stronghold(cx: &mut Context, scope: &mut RoomScope) -> Result<(), Cras
         let k = to_js_string(key);
         k.parse::<usize>().ok().filter(|i| i.to_string() == *k).and_then(|i| table.get(i)).map_or(V::Undef, |&v| V::Num(v as f64))
     };
-    let rampart_max = C::RAMPART_HITS_MAX[8].map_or(V::Undef, |v| V::Num(v as f64));
+    let rampart_max = C::RAMPART_HITS_MAX.get()[8].map_or(V::Undef, |v| V::Num(v as f64));
     let options_rampart = obj(vec![
         ("hits", level_of(&C::STRONGHOLD_RAMPART_HITS, &reward_level)),
         ("hitsMax", rampart_max),
@@ -189,16 +189,16 @@ fn deploy_stronghold(cx: &mut Context, scope: &mut RoomScope) -> Result<(), Cras
         ("nextDecayTime", V::Num(decay_time)),
     ]);
     let options_tower = obj(vec![
-        ("hits", V::Num(C::TOWER_HITS as f64)),
-        ("hitsMax", V::Num(C::TOWER_HITS as f64)),
-        ("store", obj(vec![("energy", V::Num(C::TOWER_CAPACITY as f64))])),
-        ("storeCapacityResource", obj(vec![("energy", V::Num(C::TOWER_CAPACITY as f64))])),
+        ("hits", V::Num(C::TOWER_HITS.get() as f64)),
+        ("hitsMax", V::Num(C::TOWER_HITS.get() as f64)),
+        ("store", obj(vec![("energy", V::Num(C::TOWER_CAPACITY.get() as f64))])),
+        ("storeCapacityResource", obj(vec![("energy", V::Num(C::TOWER_CAPACITY.get() as f64))])),
         ("actionLog", obj(vec![("attack", V::Null), ("heal", V::Null), ("repair", V::Null)])),
     ]);
     let options_container = obj(vec![
         ("notifyWhenAttacked", V::Bool(false)),
-        ("hits", V::Num(C::CONTAINER_HITS as f64)),
-        ("hitsMax", V::Num(C::CONTAINER_HITS as f64)),
+        ("hits", V::Num(C::CONTAINER_HITS.get() as f64)),
+        ("hitsMax", V::Num(C::CONTAINER_HITS.get() as f64)),
         ("nextDecayTime", V::Num(decay_time)),
         ("store", obj(vec![])),
         ("storeCapacity", V::Num(0.0)),
@@ -319,7 +319,7 @@ fn refill_towers(cx: &Context, scope: &mut RoomScope) -> Result<bool, Crash> {
     }
     let mut under = Vec::new();
     for t in &cx.towers {
-        if crate::processor::le(&energy_of(t)?, &V::Num(2.0 * C::TOWER_ENERGY_COST as f64)) && at_same_tile(&cx.ramparts, t) {
+        if crate::processor::le(&energy_of(t)?, &V::Num(2.0 * C::TOWER_ENERGY_COST.get() as f64)) && at_same_tile(&cx.ramparts, t) {
             under.push(t.clone());
         }
     }
