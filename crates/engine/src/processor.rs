@@ -1700,6 +1700,7 @@ fn apply_index(w: &mut World, room: RoomIdx, old: &RoomSnapshot, ops: Vec<IndexO
             Arc::make_mut(m).insert(room, p.clone());
         }
     }
+    w.index.update_flags(room, old, &new, &w.user_ids);
     let flag = |set: &mut std::collections::BTreeSet<RoomIdx>, on: bool| {
         if on {
             set.insert(room);
@@ -3447,6 +3448,20 @@ pub(crate) mod tests {
         assert_eq!(n[0].get(atom!("message")).and_then(Val::as_str), Some("hello"));
         assert_eq!(n[0].get(atom!("count")).and_then(Val::as_f64), Some(1.0));
         assert_eq!(w.index.presence[U1 as usize].get(&0).map(|p| p.objects), Some(1), "the drop is ownerless; c1 counts");
+    }
+
+    /// A flag placed by a player's code is in the index that `Game.flags` is read from on the next tick, on the path
+    /// that applies P3's index changes.
+    #[test]
+    fn install_indexes_a_players_flags() {
+        let f = Fixture::new();
+        let mut w = test_world(&f, vec![snapshot(&[creep("c1", 10, 10, &["move"], "{}", 0, "")])]);
+        let prev = w.rooms[0].clone();
+        let r = f.run(&prev, intents(&[(U1, &[("room", r#"{"createFlag":[{"roomName":"W1N1","name":"a","color":1,"secondaryColor":1,"x":5,"y":5}]}"#)])]));
+        install(&mut w, vec![RoomResult { index: Some((prev, Vec::new())), ..r }]);
+        assert_eq!(w.rooms[0].flags.len(), 1);
+        assert_eq!(w.index.flag_rooms(U1).collect::<Vec<_>>(), [0]);
+        assert_eq!(w.index.flag_rooms(U2).count(), 0);
     }
 
     /// P4 applies the index changes `process_room` worked out in P3 exactly as its own merge would: a changed owner,
