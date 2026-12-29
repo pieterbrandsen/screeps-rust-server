@@ -21,10 +21,16 @@ const PACKAGE_VERSION: &str = "0.2.33-single-shard-room-channel.5";
 const BROADCAST: &str = include_str!("broadcast.html");
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+/// ucs.json `clientPolicy`: the Content-Security-Policy the client's page is sent with. The client draws console lines as
+/// HTML, so a server running code nobody has checked limits what a line can reach from the viewer's browser.
+static POLICY: OnceLock<String> = OnceLock::new();
 
 pub fn register(r: &mut Registry, ucs_json: &Json) {
     let dir = ucs_json.get("clientDir").and_then(Json::as_str).map_or_else(|| r.data_dir.join("client"), PathBuf::from);
     let _ = DIR.set(dir);
+    if let Some(policy) = ucs_json.get("clientPolicy").and_then(Json::as_str).filter(|p| !p.contains(['\r', '\n'])) {
+        let _ = POLICY.set(policy.to_string());
+    }
     for path in ["/client", "/client/*"] {
         r.routes.push(Route { method: "GET", path, handler: client });
     }
@@ -99,6 +105,9 @@ fn index(dir: &Path, req: &Request, ctx: &ApiCtx) -> Response {
     let version = Json::parse(&String::from_utf8_lossy(&backend::server::version(req, ctx).body)).ok();
     let mut res = Response::text(200, "text/html; charset=utf-8", &inject(&html, version.as_ref()));
     res.headers.push(("Cache-Control".into(), "no-cache".into()));
+    if let Some(policy) = POLICY.get() {
+        res.headers.push(("Content-Security-Policy".into(), policy.clone()));
+    }
     res
 }
 

@@ -78,6 +78,7 @@ entries to change; an unknown name, a wrong shape or an impossible value stops t
   "gclToCPU": {"maxCPU": 300, "baseCPU": 20, "stepCPU": 10},
   "history": {"chunkSize": 100, "keepTicks": 200000},
   "clientDir": "/path/to/screepsmod-client-new/dist/embedded",
+  "clientPolicy": "default-src 'self'",
   "recordingRooms": false,
   "speedrun": false,
   "whitelist": ["Observer", "Invader", "Source Keeper", "Screeps"]
