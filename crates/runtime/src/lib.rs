@@ -12,6 +12,7 @@ pub mod native_starter;
 pub mod sched;
 pub mod server_isolate;
 pub mod store;
+pub mod typed_view;
 pub mod v8_host;
 
 use engine::intents::UserIntents;
