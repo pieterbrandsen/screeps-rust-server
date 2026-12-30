@@ -7,7 +7,7 @@ use crate::{lane_rules, AppState};
 use backend::auth;
 use backend::http::{HttpRequest, HttpResponse};
 use engine::atom;
-use engine::constants::OBSTACLE_OBJECT_TYPES;
+use engine::constants::{CONTROLLER_DOWNGRADE, OBSTACLE_OBJECT_TYPES, SPAWN_ENERGY_CAPACITY, SPAWN_ENERGY_START, SPAWN_HITS};
 use engine::doc::{Doc, Obj, Val};
 use engine::runner::{read_modules_json, write_modules_json};
 use engine::world::{RoomSnapshot, UserState, World};
@@ -296,7 +296,7 @@ fn place_spawn(body: Option<&Json>, world: &mut World, user_id: &str) -> Answer 
             o.set(atom!("user"), Val::str(user_id));
             o.set(atom!("level"), Val::Num(1.0));
             o.set(atom!("progress"), Val::Num(0.0));
-            o.set(atom!("downgradeTime"), Val::Num(world.game_time() as f64 + 20_000.0));
+            o.set(atom!("downgradeTime"), Val::Num((world.game_time() + CONTROLLER_DOWNGRADE.get()[1]) as f64));
             *d = Doc::new(d.seq, o);
         }
     }
@@ -310,12 +310,15 @@ fn place_spawn(body: Option<&Json>, world: &mut World, user_id: &str) -> Answer 
     spawn.set(atom!("room"), Val::str(room.as_str()));
     spawn.set(atom!("x"), Val::Num(x));
     spawn.set(atom!("y"), Val::Num(y));
-    spawn.set(atom!("hits"), Val::Num(5000.0));
-    spawn.set(atom!("hitsMax"), Val::Num(5000.0));
-    let mut energy = Obj::new();
-    energy.set(atom!("energy"), Val::Num(300.0));
-    spawn.set(atom!("store"), Val::Obj(energy.clone()));
-    spawn.set(atom!("storeCapacityResource"), Val::Obj(energy));
+    spawn.set(atom!("hits"), Val::Num(SPAWN_HITS.get()));
+    spawn.set(atom!("hitsMax"), Val::Num(SPAWN_HITS.get()));
+    let energy = |amount| {
+        let mut energy = Obj::new();
+        energy.set(atom!("energy"), Val::Num(amount));
+        Val::Obj(energy)
+    };
+    spawn.set(atom!("store"), energy(SPAWN_ENERGY_START.get()));
+    spawn.set(atom!("storeCapacityResource"), energy(SPAWN_ENERGY_CAPACITY.get()));
     docs.push(Doc::new(seq, spawn));
     world.index.object_room.insert(id.to_string(), room.clone());
     world.index.presence.entry(user_id.to_string()).or_default().insert(room.clone());

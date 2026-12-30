@@ -5,6 +5,7 @@
 use crate::atom;
 use crate::common::{chebyshev_dist, offsets_by_direction};
 use crate::constants::{
+    CARRY_CAPACITY,
     CONTROLLER_DOWNGRADE, CONTROLLER_DOWNGRADE_RESTORE, CONTROLLER_LEVELS, HARVEST_POWER, SPAWN_ENERGY_CAPACITY,
     UPGRADE_CONTROLLER_POWER,
 };
@@ -307,7 +308,7 @@ impl HotRoomState {
                                 .and_then(|s| s.get("energy"))
                                 .and_then(Val::as_f64)
                         })
-                        .unwrap_or((carry as f64) * 50.0) as f32;
+                        .unwrap_or((carry as f64) * CARRY_CAPACITY.get()) as f32;
                     self.creeps.ids.push(id);
                     self.creeps.user.push(user);
                     self.creeps.x.push(x);
@@ -500,7 +501,7 @@ impl HotRoomState {
         }
         // Gaining a level changes more than the columns hold.
         if self.controller.as_ref().is_some_and(|c| {
-            c.level > 0 && upgrade > 0.0 && c.progress + upgrade * UPGRADE_CONTROLLER_POWER >= CONTROLLER_LEVELS[c.level as usize]
+            c.level > 0 && upgrade > 0.0 && c.progress + upgrade * UPGRADE_CONTROLLER_POWER.get() >= CONTROLLER_LEVELS.get()[c.level as usize]
         }) {
             return HotRoomResult::Fallback;
         }
@@ -535,7 +536,7 @@ impl HotRoomState {
                         continue;
                     }
                     let work = self.creeps.work_parts[ci] as f64;
-                    let amount = (work * HARVEST_POWER).min(self.sources.energy[si] as f64);
+                    let amount = (work * HARVEST_POWER.get()).min(self.sources.energy[si] as f64);
                     if amount > 0.0 {
                         self.sources.energy[si] -= amount as f32;
                         self.sources.harvested[si] += amount;
@@ -565,7 +566,7 @@ impl HotRoomState {
                     {
                         continue;
                     }
-                    let amount = (self.creeps.work_parts[ci] as f64 * UPGRADE_CONTROLLER_POWER).min(energy);
+                    let amount = (self.creeps.work_parts[ci] as f64 * UPGRADE_CONTROLLER_POWER.get()).min(energy);
                     if amount > 0.0 {
                         self.creeps.energy[ci] -= amount as f32;
                         ctrl.progress += amount;
@@ -577,7 +578,7 @@ impl HotRoomState {
             }
         }
         if let Some(ctrl) = self.controller.as_mut().filter(|_| upgraded > 0.0) {
-            let full = game_time + CONTROLLER_DOWNGRADE[ctrl.level as usize] + 1;
+            let full = game_time + CONTROLLER_DOWNGRADE.get()[ctrl.level as usize] + 1;
             ctrl.downgrade_time = (ctrl.downgrade_time + CONTROLLER_DOWNGRADE_RESTORE as u64 + 1).min(full);
         }
 
@@ -646,7 +647,7 @@ impl HotRoomState {
                 }
             }
             for (ci, nux, nuy, factor) in moves {
-                let carried_parts = (self.creeps.energy[ci] / 50.0).ceil() as u16;
+                let carried_parts = (self.creeps.energy[ci] / CARRY_CAPACITY.get() as f32).ceil() as u16;
                 let weight = self.creeps.non_carry_non_move[ci]
                     + carried_parts.min(self.creeps.carry_parts[ci]);
                 self.creeps.x[ci] = nux;
@@ -687,7 +688,7 @@ impl HotRoomState {
 
         // 5. Passive spawn energy regeneration (< 300).
         for i in 0..self.spawns.len() {
-            if self.spawns.energy[i] < SPAWN_ENERGY_CAPACITY as f32 {
+            if self.spawns.energy[i] < SPAWN_ENERGY_CAPACITY.get() as f32 {
                 self.spawns.energy[i] += 1.0;
                 changed = true;
             }
@@ -761,7 +762,7 @@ impl HotRoomState {
         let (Some(ci), Some(si)) = (self.creeps.find_by_id(actor), self.sources.find_by_id(target)) else {
             return false;
         };
-        let work = self.creeps.work_parts[ci] as f32 * HARVEST_POWER as f32;
+        let work = self.creeps.work_parts[ci] as f32 * HARVEST_POWER.get() as f32;
         work.min(self.sources.energy[si]) > self.creeps.energy_cap[ci] - self.creeps.energy[ci]
     }
 

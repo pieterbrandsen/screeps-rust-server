@@ -90,7 +90,12 @@ mod imp {
                 all.push_str(&format!("__chitinDefine('{path}', function(module, exports, require) {{\n{source}\n}});\n"));
             }
             let constants = include_str!("../js/cli/constants.json");
-            all.push_str(&format!("__chitinDefine('common/constants.js', function(module) {{ module.exports = {constants}; }});\n"));
+            let changed = engine::constants::changed_rules().unwrap_or("{}");
+            all.push_str(&format!(
+                "__chitinDefine('common/constants.js', function(module) {{ const change = (table, changes) => {{ \
+                 for (const key of Object.keys(changes)) if (typeof changes[key] === 'object') change(table[key], changes[key]); \
+                 else table[key] = changes[key]; return table; }}; module.exports = change({constants}, {changed}); }});\n"
+            ));
             all
         })
     }

@@ -25,9 +25,9 @@ pub fn tick_object(s: &mut Scope, o: &Thing) {
             }
         }
         "extension" => tick_extension(s, o),
-        "storage" => tick_capacity(s, o, "storage", STORAGE_CAPACITY),
-        "terminal" => tick_capacity(s, o, "terminal", TERMINAL_CAPACITY),
-        "factory" => tick_capacity(s, o, "factory", FACTORY_CAPACITY),
+        "storage" => tick_capacity(s, o, "storage", STORAGE_CAPACITY.get()),
+        "terminal" => tick_capacity(s, o, "terminal", TERMINAL_CAPACITY.get()),
+        "factory" => tick_capacity(s, o, "factory", FACTORY_CAPACITY.get()),
         "link" => cool_down(o),
         "extractor" => {
             cool_down(o);
@@ -74,7 +74,7 @@ fn cool_down(o: &Thing) {
 fn tick_pile(s: &mut Scope, pile: &Thing) {
     let resource = Some(text(pile, "resourceType")).filter(|r| !r.is_empty()).unwrap_or("energy".into());
     let amount = num(pile, &resource);
-    let left = amount - (amount / ENERGY_DECAY).ceil();
+    let left = amount - (amount / ENERGY_DECAY.get()).ceil();
     put(pile, Atom::new(&resource), left);
     if left <= 0.0 {
         s.remove(pile);
@@ -91,7 +91,7 @@ fn tick_source(s: &mut Scope, source: &Thing) {
     let mut state = was;
     let is_short = state.energy < state.capacity;
     if is_short && power_level(source, PWR_DISRUPT_SOURCE, s.time, false).is_some() {
-        state.timer = Some(state.timer.unwrap_or(s.time + ENERGY_REGEN_TIME) + 1);
+        state.timer = Some(state.timer.unwrap_or(s.time + ENERGY_REGEN_TIME.get()) + 1);
     }
     state = state.tick(state.capacity, s.time);
     if let Some(extra) = regenerated(s, source, PWR_REGEN_SOURCE).filter(|_| is_short) {
@@ -117,7 +117,7 @@ fn regenerated(s: &Scope, o: &Thing, power: u32) -> Option<f64> {
 fn tick_mineral(s: &mut Scope, mineral: &Thing) {
     if num(mineral, "mineralAmount") == 0.0 {
         if num(mineral, "nextRegenerationTime") == 0.0 {
-            put(mineral, atom!("nextRegenerationTime"), (s.time + MINERAL_REGEN_TIME) as f64);
+            put(mineral, atom!("nextRegenerationTime"), (s.time + MINERAL_REGEN_TIME.get()) as f64);
         }
         if is_due(s, mineral, "nextRegenerationTime") {
             let density = num(mineral, "density");
@@ -191,7 +191,7 @@ fn tick_rampart(s: &mut Scope, rampart: &Thing) {
             put(rampart, atom!("hitsMax"), max);
         }
     }
-    if is_due(s, rampart, "nextDecayTime") && !decay(s, rampart, RAMPART_DECAY_AMOUNT, RAMPART_DECAY_TIME) {
+    if is_due(s, rampart, "nextDecayTime") && !decay(s, rampart, RAMPART_DECAY_AMOUNT.get(), RAMPART_DECAY_TIME.get()) {
         s.remove(rampart);
     }
 }
@@ -221,7 +221,7 @@ fn tick_wall(s: &mut Scope, wall: &Thing) {
 fn tick_road(s: &mut Scope, road: &Thing) {
     if is_due(s, road, "nextDecayTime") {
         let (x, y) = pos(road);
-        if !decay(s, road, ROAD_DECAY_AMOUNT * road_ground(s, x, y), ROAD_DECAY_TIME) {
+        if !decay(s, road, ROAD_DECAY_AMOUNT.get() * road_ground(s, x, y), ROAD_DECAY_TIME.get()) {
             s.remove(road);
         }
     }
@@ -229,8 +229,8 @@ fn tick_road(s: &mut Scope, road: &Thing) {
 
 fn tick_container(s: &mut Scope, container: &Thing) {
     if is_due(s, container, "nextDecayTime") {
-        let every = if s.level() > 0 { CONTAINER_DECAY_TIME_OWNED } else { CONTAINER_DECAY_TIME };
-        if !decay(s, container, CONTAINER_DECAY, every) {
+        let every = if s.level() > 0 { CONTAINER_DECAY_TIME_OWNED.get() } else { CONTAINER_DECAY_TIME.get() };
+        if !decay(s, container, CONTAINER_DECAY.get(), every) {
             put(container, atom!("hits"), 0.0);
             s.spill(container);
             s.remove(container);
@@ -246,7 +246,7 @@ fn tick_lair(s: &mut Scope, lair: &Thing) {
     let keeper = s.objects.iter().map(|(_, o)| o).find(is_mine).cloned();
     if num(lair, "nextSpawnTime") == 0.0 {
         if keeper.as_ref().is_none_or(|k| num(k, "hits") < KEEPER_HITS) {
-            put(lair, atom!("nextSpawnTime"), (s.time + ENERGY_REGEN_TIME) as f64);
+            put(lair, atom!("nextSpawnTime"), (s.time + ENERGY_REGEN_TIME.get()) as f64);
         }
         return;
     }

@@ -107,22 +107,22 @@ fn link_transfer(s: &mut Scope, link: &Thing, order: &Obj) {
         return;
     }
     add_stored(link, "energy", -amount);
-    add_stored(&target, "energy", amount - (amount * LINK_LOSS_RATIO).ceil());
-    put(link, atom!("cooldown"), num(link, "cooldown") + LINK_COOLDOWN * range(link, &target) as f64);
+    add_stored(&target, "energy", amount - (amount * LINK_LOSS_RATIO.get()).ceil());
+    put(link, atom!("cooldown"), num(link, "cooldown") + LINK_COOLDOWN.get() * range(link, &target) as f64);
     s.log_at(link, "transferEnergy", &target);
     s.moved_goods(link, &target, "energy", amount);
 }
 
 /// What a tower does at this distance; nothing when it lacks the energy for a shot.
 pub(super) fn tower_power(s: &Scope, tower: &Thing, target: &Thing, full: f64) -> f64 {
-    if stored(tower, "energy") < TOWER_ENERGY_COST {
+    if stored(tower, "energy") < TOWER_ENERGY_COST.get() {
         return 0.0;
     }
     let mut amount = full;
-    let distance = range(tower, target).min(TOWER_FALLOFF_RANGE);
-    if distance > TOWER_OPTIMAL_RANGE {
-        let far = (distance - TOWER_OPTIMAL_RANGE) as f64 / (TOWER_FALLOFF_RANGE - TOWER_OPTIMAL_RANGE) as f64;
-        amount -= amount * TOWER_FALLOFF * far;
+    let distance = range(tower, target).min(TOWER_FALLOFF_RANGE.get());
+    if distance > TOWER_OPTIMAL_RANGE.get() {
+        let far = (distance - TOWER_OPTIMAL_RANGE.get()) as f64 / (TOWER_FALLOFF_RANGE.get() - TOWER_OPTIMAL_RANGE.get()) as f64;
+        amount -= amount * TOWER_FALLOFF.get() * far;
     }
     for power in [PWR_OPERATE_TOWER, PWR_DISRUPT_TOWER] {
         if let Some(level) = power_level(tower, power, s.time, false) {
@@ -139,10 +139,10 @@ fn tower_attack(s: &mut Scope, tower: &Thing, order: &Obj) {
         return;
     }
     let target = s.behind_rampart(target);
-    let amount = tower_power(s, tower, &target, TOWER_POWER_ATTACK);
+    let amount = tower_power(s, tower, &target, TOWER_POWER_ATTACK.get());
     if amount > 0.0 {
         s.damage(tower, &target, amount, Attack::Ranged);
-        add_stored(tower, "energy", -TOWER_ENERGY_COST);
+        add_stored(tower, "energy", -TOWER_ENERGY_COST.get());
         s.log_at(tower, "attack", &target);
     }
 }
@@ -150,10 +150,10 @@ fn tower_attack(s: &mut Scope, tower: &Thing, order: &Obj) {
 fn tower_heal(s: &mut Scope, tower: &Thing, order: &Obj) {
     let is_patient = |t: &Thing| is_any(t, &["creep", "powerCreep"]) && !is_busy_spawning(t);
     let Some(target) = s.target(order).filter(is_patient) else { return };
-    let amount = tower_power(s, tower, &target, TOWER_POWER_HEAL);
+    let amount = tower_power(s, tower, &target, TOWER_POWER_HEAL.get());
     if amount > 0.0 {
         put(&target, atom!("_heal"), num(&target, "_heal") + amount);
-        add_stored(tower, "energy", -TOWER_ENERGY_COST);
+        add_stored(tower, "energy", -TOWER_ENERGY_COST.get());
         s.log_at(tower, "heal", &target);
         s.healed(tower, &target, amount, EVENT_HEAL_TYPE_RANGED);
         s.log_at(&target, "healed", tower);
@@ -165,12 +165,12 @@ fn tower_repair(s: &mut Scope, tower: &Thing, order: &Obj) {
         construction_cost(&text(t, "type")).is_some() && num(t, "hits") < num(t, "hitsMax")
     };
     let Some(target) = s.target(order).filter(is_damaged) else { return };
-    let amount = tower_power(s, tower, &target, TOWER_POWER_REPAIR);
+    let amount = tower_power(s, tower, &target, TOWER_POWER_REPAIR.get());
     if amount > 0.0 {
         put(&target, atom!("hits"), (num(&target, "hits") + amount).min(num(&target, "hitsMax")));
-        add_stored(tower, "energy", -TOWER_ENERGY_COST);
+        add_stored(tower, "energy", -TOWER_ENERGY_COST.get());
         s.log_at(tower, "repair", &target);
-        s.repaired(tower, &target, amount, TOWER_ENERGY_COST);
+        s.repaired(tower, &target, amount, TOWER_ENERGY_COST.get());
     }
 }
 
@@ -232,7 +232,7 @@ fn unboost_creep(s: &mut Scope, lab: &Thing, order: &Obj) {
         let count = boosts.iter().filter(|b| *b == resource).count() as f64;
         if count > 0.0 {
             s.drop_on_tile(x, y, count * LAB_UNBOOST_MINERAL, resource);
-            cooldown += count * rules::total_reaction_time(resource) * LAB_UNBOOST_MINERAL / LAB_REACTION_AMOUNT;
+            cooldown += count * rules::total_reaction_time(resource) * LAB_UNBOOST_MINERAL / LAB_REACTION_AMOUNT.get();
         }
     }
     if cooldown > 0.0 {
@@ -242,7 +242,7 @@ fn unboost_creep(s: &mut Scope, lab: &Thing, order: &Obj) {
 
 fn reaction_amount(s: &Scope, lab: &Thing) -> f64 {
     let extra = power_level(lab, PWR_OPERATE_LAB, s.time, false).and_then(|l| rules::power(PWR_OPERATE_LAB, "effect", l));
-    LAB_REACTION_AMOUNT + extra.unwrap_or(0.0)
+    LAB_REACTION_AMOUNT.get() + extra.unwrap_or(0.0)
 }
 
 fn take_from_lab(lab: &Thing, mineral: &str, amount: f64) {
@@ -282,7 +282,7 @@ fn run_reaction(s: &mut Scope, lab: &Thing, order: &Obj) {
     let Some(product) = rules::reaction(&one, &two) else { return };
     let is_near = range(lab, &first) <= 2 && range(lab, &second) <= 2;
     let has_enough = stored(&first, &one) >= amount && stored(&second, &two) >= amount;
-    let fits = holds.as_deref().is_none_or(|h| h == product) && stored(lab, product) + amount <= LAB_MINERAL_CAPACITY;
+    let fits = holds.as_deref().is_none_or(|h| h == product) && stored(lab, product) + amount <= LAB_MINERAL_CAPACITY.get();
     if !is_near || !has_enough || !fits {
         return;
     }
@@ -374,7 +374,7 @@ fn launch_nuke(s: &mut Scope, nuker: &Thing, order: &Obj) {
     let is_loaded = ["G", "energy"].iter().all(|r| stored(nuker, r) >= num(&needs, r));
     let on_map = |v: f64| (0.0..=49.0).contains(&v);
     let (Some((tx, ty)), Some((fx, fy))) = (room_name_to_xy(room), room_name_to_xy(s.room)) else { return };
-    let is_near = (tx - fx).abs() <= NUKE_RANGE && (ty - fy).abs() <= NUKE_RANGE;
+    let is_near = (tx - fx).abs() <= NUKE_RANGE.get() && (ty - fy).abs() <= NUKE_RANGE.get();
     if !s.is_active(nuker) || !is_loaded || is_cooling(s, nuker) || !on_map(x) || !on_map(y) || !is_near
         || s.around.protected
     {
@@ -382,13 +382,13 @@ fn launch_nuke(s: &mut Scope, nuker: &Thing, order: &Obj) {
     }
     set_stored(nuker, "energy", 0.0);
     set_stored(nuker, "G", 0.0);
-    put(nuker, atom!("cooldownTime"), (s.time + NUKER_COOLDOWN) as f64);
+    put(nuker, atom!("cooldownTime"), (s.time + NUKER_COOLDOWN.get()) as f64);
     s.make(object_from(vec![
         ("type", V::str("nuke")),
         ("room", V::str(room)),
         ("x", V::Num(x)),
         ("y", V::Num(y)),
-        ("landTime", V::Num((s.time + NUKE_LAND_TIME) as f64)),
+        ("landTime", V::Num((s.time + NUKE_LAND_TIME.get()) as f64)),
         ("launchRoomName", V::str(s.room)),
     ]));
 }
@@ -443,8 +443,8 @@ pub fn finished_structure(s: &Scope, site: &Thing, builder: &Thing) -> Thing {
     match kind.as_str() {
         "spawn" => {
             built.set(atom!("name"), site.get("name"));
-            hits(SPAWN_HITS, SPAWN_HITS);
-            holds(None, &[("energy", SPAWN_ENERGY_CAPACITY)]);
+            hits(SPAWN_HITS.get(), SPAWN_HITS.get());
+            holds(None, &[("energy", SPAWN_ENERGY_CAPACITY.get())]);
         }
         // Its capacity follows from the controller on its first tick.
         "extension" => {
@@ -453,32 +453,32 @@ pub fn finished_structure(s: &Scope, site: &Thing, builder: &Thing) -> Thing {
         }
         "link" => {
             hits(LINK_HITS, LINK_HITS);
-            holds(None, &[("energy", LINK_CAPACITY)]);
+            holds(None, &[("energy", LINK_CAPACITY.get())]);
             put(&built, atom!("cooldown"), 0.0);
         }
         "storage" => {
             hits(STORAGE_HITS, STORAGE_HITS);
-            holds(Some(STORAGE_CAPACITY), &[]);
+            holds(Some(STORAGE_CAPACITY.get()), &[]);
         }
         "rampart" => {
             hits(RAMPART_HITS, if s.owns_room(builder) { rampart_hits_max(s.level()) } else { 0.0 });
-            decays_in(RAMPART_DECAY_TIME);
+            decays_in(RAMPART_DECAY_TIME.get());
         }
         "road" => {
             let strong = ROAD_HITS * road_ground(s, x, y);
             hits(strong, strong);
-            decays_in(ROAD_DECAY_TIME);
+            decays_in(ROAD_DECAY_TIME.get());
         }
         "constructedWall" => hits(WALL_HITS, WALL_HITS_MAX),
         "tower" => {
-            hits(TOWER_HITS, TOWER_HITS);
-            holds(None, &[("energy", TOWER_CAPACITY)]);
+            hits(TOWER_HITS.get(), TOWER_HITS.get());
+            holds(None, &[("energy", TOWER_CAPACITY.get())]);
         }
         "observer" => hits(OBSERVER_HITS, OBSERVER_HITS),
         "extractor" => hits(EXTRACTOR_HITS, EXTRACTOR_HITS),
         "lab" => {
             hits(LAB_HITS, LAB_HITS);
-            holds(Some(LAB_ENERGY_CAPACITY + LAB_MINERAL_CAPACITY), &[("energy", LAB_ENERGY_CAPACITY)]);
+            holds(Some(LAB_ENERGY_CAPACITY.get() + LAB_MINERAL_CAPACITY.get()), &[("energy", LAB_ENERGY_CAPACITY.get())]);
             put(&built, atom!("mineralAmount"), 0.0);
             put(&built, atom!("cooldown"), 0.0);
         }
@@ -488,21 +488,21 @@ pub fn finished_structure(s: &Scope, site: &Thing, builder: &Thing) -> Thing {
         }
         "terminal" => {
             hits(TERMINAL_HITS, TERMINAL_HITS);
-            holds(Some(TERMINAL_CAPACITY), &[]);
+            holds(Some(TERMINAL_CAPACITY.get()), &[]);
         }
         "container" => {
-            hits(CONTAINER_HITS, CONTAINER_HITS);
-            holds(Some(CONTAINER_CAPACITY), &[]);
-            decays_in(CONTAINER_DECAY_TIME);
+            hits(CONTAINER_HITS.get(), CONTAINER_HITS.get());
+            holds(Some(CONTAINER_CAPACITY.get()), &[]);
+            decays_in(CONTAINER_DECAY_TIME.get());
         }
         "nuker" => {
             hits(NUKER_HITS, NUKER_HITS);
-            holds(None, &[("energy", NUKER_ENERGY_CAPACITY), ("G", NUKER_GHODIUM_CAPACITY)]);
-            put(&built, atom!("cooldownTime"), (s.time + NUKER_COOLDOWN) as f64);
+            holds(None, &[("energy", NUKER_ENERGY_CAPACITY.get()), ("G", NUKER_GHODIUM_CAPACITY.get())]);
+            put(&built, atom!("cooldownTime"), (s.time + NUKER_COOLDOWN.get()) as f64);
         }
         "factory" => {
             hits(FACTORY_HITS, FACTORY_HITS);
-            holds(Some(FACTORY_CAPACITY), &[]);
+            holds(Some(FACTORY_CAPACITY.get()), &[]);
             put(&built, atom!("cooldown"), 0.0);
         }
         _ => {}

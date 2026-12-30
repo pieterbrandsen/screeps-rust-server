@@ -17,9 +17,9 @@ pub struct SourceState {
 /// room without a controller.
 pub fn room_capacity(held: Option<bool>) -> f64 {
     match held {
-        None => SOURCE_ENERGY_KEEPER_CAPACITY,
-        Some(true) => SOURCE_ENERGY_CAPACITY,
-        Some(false) => SOURCE_ENERGY_NEUTRAL_CAPACITY,
+        None => SOURCE_ENERGY_KEEPER_CAPACITY.get(),
+        Some(true) => SOURCE_ENERGY_CAPACITY.get(),
+        Some(false) => SOURCE_ENERGY_NEUTRAL_CAPACITY.get(),
     }
 }
 
@@ -28,7 +28,7 @@ impl SourceState {
     /// comes on the tick before the time it shows.
     pub fn tick(mut self, room_capacity: f64, game_time: u64) -> Self {
         if self.energy < self.capacity {
-            let due = self.timer.unwrap_or(game_time + ENERGY_REGEN_TIME);
+            let due = self.timer.unwrap_or(game_time + ENERGY_REGEN_TIME.get());
             self.timer = Some(due);
             if game_time + 1 >= due {
                 self.timer = None;
@@ -37,7 +37,7 @@ impl SourceState {
         }
         if self.capacity != room_capacity {
             self.capacity = room_capacity;
-            if room_capacity == SOURCE_ENERGY_NEUTRAL_CAPACITY {
+            if room_capacity == SOURCE_ENERGY_NEUTRAL_CAPACITY.get() {
                 self.energy = self.energy.min(room_capacity);
             }
         }

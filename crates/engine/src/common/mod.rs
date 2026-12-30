@@ -2,6 +2,7 @@
 // parity: FAITHFUL
 //! Shared engine helpers (room name math, terrain codecs, get_diff, distance, cost formulas).
 
+use crate::constants::{GCL_MULTIPLY, GCL_POW};
 use crate::doc::{Atom, DocRef, Obj, Val};
 use std::collections::HashMap;
 
@@ -179,7 +180,7 @@ pub fn calc_rooms_distance(room1: &str, room2: &str, world_size: i32, continuous
 
 /// Computes `utils.calcNeededGcl(gclLevel)`.
 pub fn calc_needed_gcl(gcl_level: u32) -> f64 {
-    1_000_000.0 * ((gcl_level.saturating_sub(1)) as f64).powf(2.4)
+    GCL_MULTIPLY.get() * (gcl_level.saturating_sub(1) as f64).powf(GCL_POW.get())
 }
 
 #[cfg(test)]

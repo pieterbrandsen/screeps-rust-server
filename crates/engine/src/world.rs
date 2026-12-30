@@ -2,7 +2,9 @@
 //! `AccessSnapshot`, `RoomSnapshot`, `UserState`, `MarketState`, `ActiveSet`,
 //! `WorldIndex`, `Command`, and lock-free `WorldView`.
 
-use crate::constants::{EFFECT_COLLAPSE_TIMER, EFFECT_INVULNERABILITY, INVADER_CORE_CONTROLLER_DOWNGRADE, TOWER_ENERGY_COST};
+use crate::constants::{
+    CONTROLLER_RESERVE_MAX, EFFECT_COLLAPSE_TIMER, EFFECT_INVULNERABILITY, INVADER_CORE_CONTROLLER_DOWNGRADE, TOWER_ENERGY_COST,
+};
 use crate::doc::{DocRef, Obj, Val};
 use crate::ids::IdGen;
 use crate::policy::Policy;
@@ -556,12 +558,12 @@ fn core_timer(objects: &[DocRef], core: &DocRef) -> u64 {
                 // A room where nothing happens runs once in about a hundred ticks in the official game,
                 // so that is how far the reservation runs down before the core tops it up.
                 let reservation = o.get("reservation").and_then(Val::as_obj);
-                next = next.min(reservation.map_or(0.0, |r| num(r, "endTime") - 4900.0).max(0.0) as u64);
+                next = next.min(reservation.map_or(0.0, |r| num(r, "endTime") - CONTROLLER_RESERVE_MAX.get() + 100.0).max(0.0) as u64);
             }
             // The core throws the dice to fill this tower.
             Some("tower") if owner == Some(user) => {
                 let energy = o.get("store").and_then(Val::as_obj).map_or(0.0, |store| num(store, "energy"));
-                if energy <= 2.0 * TOWER_ENERGY_COST {
+                if energy <= 2.0 * TOWER_ENERGY_COST.get() {
                     return 0;
                 }
             }

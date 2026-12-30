@@ -201,7 +201,7 @@ fn put_code(world: &mut World, doc: &Obj) -> Result<Obj, String> {
     Ok(stored)
 }
 
-fn room_doc(world: &World, i: usize) -> Obj {
+pub(crate) fn room_doc(world: &World, i: usize) -> Obj {
     let (meta, name) = (&world.meta, &world.meta.names[i]);
     let mut doc = Obj::new();
     let mut put = |key: &str, val: Val| doc.set(Atom::new(key), val);

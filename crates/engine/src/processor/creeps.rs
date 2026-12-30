@@ -52,8 +52,8 @@ pub fn creep_orders(s: &mut Scope, creep: &Thing, orders: &Orders) {
             "transfer" => transfer(s, creep, order),
             "withdraw" => withdraw(s, creep, order),
             "pickup" => pickup(s, creep, order),
-            "heal" => heal(s, creep, order, "heal", 1, HEAL_POWER),
-            "rangedHeal" => heal(s, creep, order, "rangedHeal", 3, RANGED_HEAL_POWER),
+            "heal" => heal(s, creep, order, "heal", 1, HEAL_POWER.get()),
+            "rangedHeal" => heal(s, creep, order, "rangedHeal", 3, RANGED_HEAL_POWER.get()),
             "dismantle" => dismantle(s, creep, order),
             "attack" => attack(s, creep, order),
             "harvest" => harvest(s, creep, order),
@@ -64,7 +64,7 @@ pub fn creep_orders(s: &mut Scope, creep: &Thing, orders: &Orders) {
             "rangedAttack" => ranged_attack(s, creep, order),
             "say" => say(s, creep, order),
             "suicide" => {
-                let rate = if owner_of(creep).as_deref() == Some(INVADER) { 0.0 } else { CREEP_CORPSE_RATE };
+                let rate = if owner_of(creep).as_deref() == Some(INVADER) { 0.0 } else { CREEP_CORPSE_RATE.get() };
                 s.die(creep, rate, None);
             }
             "claimController" => claim_controller(s, creep, order),
@@ -118,14 +118,14 @@ pub fn transfer(s: &mut Scope, creep: &Thing, order: &Obj) {
 
 /// The lab now holds this mineral and nothing else beside its energy.
 pub fn reserve_lab(lab: &Node, mineral: &str) {
-    put(&child(lab, "storeCapacityResource"), Atom::new(mineral), LAB_MINERAL_CAPACITY);
+    put(&child(lab, "storeCapacityResource"), Atom::new(mineral), LAB_MINERAL_CAPACITY.get());
     lab.set(atom!("storeCapacity"), V::Null);
 }
 
 /// The lab gave its last mineral and takes any other again.
 pub fn free_lab(lab: &Node, mineral: &str) {
     child(lab, "storeCapacityResource").set(Atom::new(mineral), V::Null);
-    put(lab, atom!("storeCapacity"), LAB_ENERGY_CAPACITY + LAB_MINERAL_CAPACITY);
+    put(lab, atom!("storeCapacity"), LAB_ENERGY_CAPACITY.get() + LAB_MINERAL_CAPACITY.get());
 }
 
 pub fn withdraw(s: &mut Scope, creep: &Thing, order: &Obj) {
@@ -193,19 +193,19 @@ fn victim(s: &Scope, creep: &Thing, order: &Obj, reach: i32) -> Option<Thing> {
 
 fn attack(s: &mut Scope, creep: &Thing, order: &Obj) {
     if let Some(target) = victim(s, creep, order, 1) {
-        s.damage(creep, &target, strength(creep, "attack", "attack", ATTACK_POWER), Attack::Melee);
+        s.damage(creep, &target, strength(creep, "attack", "attack", ATTACK_POWER.get()), Attack::Melee);
     }
 }
 
 fn ranged_attack(s: &mut Scope, creep: &Thing, order: &Obj) {
     if let Some(target) = victim(s, creep, order, 3) {
-        let power = strength(creep, "ranged_attack", "rangedAttack", RANGED_ATTACK_POWER);
+        let power = strength(creep, "ranged_attack", "rangedAttack", RANGED_ATTACK_POWER.get());
         s.damage(creep, &target, power, Attack::Ranged);
     }
 }
 
 fn ranged_mass_attack(s: &mut Scope, creep: &Thing) {
-    let power = strength(creep, "ranged_attack", "rangedMassAttack", RANGED_ATTACK_POWER);
+    let power = strength(creep, "ranged_attack", "rangedMassAttack", RANGED_ATTACK_POWER.get());
     if power == 0.0 || s.is_stopped_by_safe_mode(creep) {
         return;
     }
@@ -250,7 +250,7 @@ fn dismantle(s: &mut Scope, creep: &Thing, order: &Obj) {
         return;
     }
     let target = s.behind_rampart(target);
-    let amount = strength(creep, "work", "dismantle", DISMANTLE_POWER).min(num(&target, "hits"));
+    let amount = strength(creep, "work", "dismantle", DISMANTLE_POWER.get()).min(num(&target, "hits"));
     if amount <= 0.0 {
         return;
     }
@@ -274,7 +274,7 @@ fn harvest(s: &mut Scope, creep: &Thing, order: &Obj) {
             let open = s.controller.as_ref().is_none_or(|c| {
                 mine(c.get("user")) && mine(c.get("reservation").get("user"))
             });
-            let amount = power(HARVEST_POWER).min(num(&target, "energy"));
+            let amount = power(HARVEST_POWER.get()).min(num(&target, "energy"));
             if !open || amount <= 0.0 {
                 return;
             }
@@ -286,27 +286,27 @@ fn harvest(s: &mut Scope, creep: &Thing, order: &Obj) {
             let (x, y) = pos(&target);
             let Some(extractor) = s.at(x, y, "extractor") else { return };
             let is_foreign = owner_of(&extractor).is_some() && !same_owner(&extractor, creep);
-            struck = power(HARVEST_MINERAL_POWER);
+            struck = power(HARVEST_MINERAL_POWER.get());
             let amount = struck.min(num(&target, "mineralAmount"));
             if is_foreign || !s.is_active(&extractor) || num(&extractor, "cooldown") > 0.0 || amount <= 0.0 {
                 return;
             }
             put(&target, atom!("mineralAmount"), num(&target, "mineralAmount") - amount);
-            put(&extractor, atom!("_cooldown"), EXTRACTOR_COOLDOWN);
+            put(&extractor, atom!("_cooldown"), EXTRACTOR_COOLDOWN.get());
             (text(&target, "mineralType"), amount)
         }
         Some("deposit") => {
             if num(&target, "cooldownTime") > s.now() {
                 return;
             }
-            let amount = power(HARVEST_DEPOSIT_POWER);
+            let amount = power(HARVEST_DEPOSIT_POWER.get());
             let harvested = num(&target, "harvested") + amount;
             put(&target, atom!("harvested"), harvested);
             let cooldown = (DEPOSIT_EXHAUST_MULTIPLY * harvested.powf(DEPOSIT_EXHAUST_POW)).ceil();
             if cooldown > 1.0 {
                 put(&target, atom!("_cooldown"), cooldown);
             }
-            put(&target, atom!("decayTime"), (s.time + DEPOSIT_DECAY_TIME) as f64);
+            put(&target, atom!("decayTime"), (s.time + DEPOSIT_DECAY_TIME.get()) as f64);
             (text(&target, "depositType"), amount)
         }
         _ => return,
@@ -345,8 +345,8 @@ fn build(s: &mut Scope, creep: &Thing, order: &Obj) {
     }
     let total = num(&site, "progressTotal");
     let left = total - num(&site, "progress");
-    let effect = strength(creep, "work", "", BUILD_POWER).min(left).min(energy);
-    let gained = boosted_work(creep, "build", BUILD_POWER, effect).min(left);
+    let effect = strength(creep, "work", "", BUILD_POWER.get()).min(left).min(energy);
+    let gained = boosted_work(creep, "build", BUILD_POWER.get(), effect).min(left);
     let progress = num(&site, "progress") + gained;
     put(&site, atom!("progress"), progress);
     add_stored(creep, "energy", -effect);
@@ -374,8 +374,8 @@ fn repair(s: &mut Scope, creep: &Thing, order: &Obj) {
     if construction_cost(&text(&target, "type")).is_none() || missing <= 0.0 {
         return;
     }
-    let effect = strength(creep, "work", "", REPAIR_POWER).min(energy / REPAIR_COST).min(missing);
-    let repaired = boosted_work(creep, "repair", REPAIR_POWER, effect).min(missing);
+    let effect = strength(creep, "work", "", REPAIR_POWER.get()).min(energy / REPAIR_COST).min(missing);
+    let repaired = boosted_work(creep, "repair", REPAIR_POWER.get(), effect).min(missing);
     if repaired <= 0.0 {
         return;
     }
@@ -400,27 +400,27 @@ fn upgrade_controller(s: &mut Scope, creep: &Thing, order: &Obj) {
         return;
     }
     let upgraded = num(&controller, "_upgraded");
-    let mut effect = strength(creep, "work", "", UPGRADE_CONTROLLER_POWER).min(energy);
+    let mut effect = strength(creep, "work", "", UPGRADE_CONTROLLER_POWER.get()).min(energy);
     if level >= 8.0 {
         let extra = power_level(&controller, PWR_OPERATE_CONTROLLER, s.time, true)
             .and_then(|l| rules::power(PWR_OPERATE_CONTROLLER, "effect", l));
-        let limit = CONTROLLER_MAX_UPGRADE_PER_TICK + extra.unwrap_or(0.0);
+        let limit = CONTROLLER_MAX_UPGRADE_PER_TICK.get() + extra.unwrap_or(0.0);
         if upgraded >= limit {
             return;
         }
         effect = effect.min(limit - upgraded);
     }
-    let gained = boosted_work(creep, "upgradeController", UPGRADE_CONTROLLER_POWER, effect);
+    let gained = boosted_work(creep, "upgradeController", UPGRADE_CONTROLLER_POWER.get(), effect);
     if level < 8.0 {
         let progress = num(&controller, "progress") + gained;
-        let needed = CONTROLLER_LEVELS[level as usize];
+        let needed = CONTROLLER_LEVELS.get()[level as usize];
         let kept_up = num(&controller, "downgradeTime") + CONTROLLER_DOWNGRADE_RESTORE
-            >= (s.time + CONTROLLER_DOWNGRADE[level as usize]) as f64;
+            >= (s.time + CONTROLLER_DOWNGRADE.get()[level as usize]) as f64;
         if progress >= needed && kept_up {
             let next = level + 1.0;
             put(&controller, atom!("level"), next);
             put(&controller, atom!("progress"), if next == 8.0 { 0.0 } else { progress - needed });
-            put(&controller, atom!("downgradeTime"), (s.time + CONTROLLER_DOWNGRADE[next as usize] / 2) as f64);
+            put(&controller, atom!("downgradeTime"), (s.time + CONTROLLER_DOWNGRADE.get()[next as usize] / 2) as f64);
             put(&controller, atom!("safeModeAvailable"), num(&controller, "safeModeAvailable") + 1.0);
         } else {
             put(&controller, atom!("progress"), progress);
@@ -463,7 +463,7 @@ fn claim_controller(s: &mut Scope, creep: &Thing, order: &Obj) {
 fn reserve_controller(s: &mut Scope, creep: &Thing, order: &Obj) {
     let Some(controller) = controller_within(s, creep, order, 1) else { return };
     let holder = controller.get("reservation").get("user");
-    let effect = live_parts(creep, "claim") * CONTROLLER_RESERVE;
+    let effect = live_parts(creep, "claim") * CONTROLLER_RESERVE.get();
     if owner_of(&controller).is_some()
         || holder.as_str().is_some_and(|u| Some(u) != owner_of(creep).as_deref())
         || effect == 0.0
@@ -476,7 +476,7 @@ fn reserve_controller(s: &mut Scope, creep: &Thing, order: &Obj) {
         put(&reservation, atom!("endTime"), s.now() + 1.0);
     }
     let ends = num(&reservation, "endTime") + effect;
-    if ends > s.now() + CONTROLLER_RESERVE_MAX {
+    if ends > s.now() + CONTROLLER_RESERVE_MAX.get() {
         return;
     }
     put(&reservation, atom!("endTime"), ends);
@@ -499,7 +499,7 @@ fn attack_controller(s: &mut Scope, creep: &Thing, order: &Obj) {
     }
     if is_reserved {
         let reservation = child(&controller, "reservation");
-        put(&reservation, atom!("endTime"), num(&reservation, "endTime") - claim * CONTROLLER_RESERVE);
+        put(&reservation, atom!("endTime"), num(&reservation, "endTime") - claim * CONTROLLER_RESERVE.get());
     }
     if is_owned {
         let ends = num(&controller, "downgradeTime") - claim * CONTROLLER_CLAIM_DOWNGRADE;
@@ -512,9 +512,9 @@ fn attack_controller(s: &mut Scope, creep: &Thing, order: &Obj) {
 
 fn generate_safe_mode(s: &mut Scope, creep: &Thing, order: &Obj) {
     let Some(controller) = controller_within(s, creep, order, 1) else { return };
-    if stored(creep, "G") >= SAFE_MODE_COST {
+    if stored(creep, "G") >= SAFE_MODE_COST.get() {
         put(&controller, atom!("safeModeAvailable"), num(&controller, "safeModeAvailable") + 1.0);
-        add_stored(creep, "G", -SAFE_MODE_COST);
+        add_stored(creep, "G", -SAFE_MODE_COST.get());
     }
 }
 
@@ -686,11 +686,11 @@ pub fn tick_creep(s: &mut Scope, creep: &Thing) {
         }
         if !truthy(&creep.get("tutorial")) {
             if num(creep, "ageTime") == 0.0 {
-                let life = if has_part(creep, "claim") { CREEP_CLAIM_LIFE_TIME } else { CREEP_LIFE_TIME };
+                let life = if has_part(creep, "claim") { CREEP_CLAIM_LIFE_TIME.get() } else { CREEP_LIFE_TIME.get() };
                 put(creep, atom!("ageTime"), (s.time + life) as f64);
             }
             if s.now() >= num(creep, "ageTime") - 1.0 {
-                return s.die(creep, CREEP_CORPSE_RATE, None);
+                return s.die(creep, CREEP_CORPSE_RATE.get(), None);
             }
         }
     }
@@ -700,7 +700,7 @@ pub fn tick_creep(s: &mut Scope, creep: &Thing) {
     }
     let hits_before = num(creep, "hits");
     if creep.has("hits") && hits_before <= 0.0 {
-        return s.die(creep, CREEP_CORPSE_RATE, None);
+        return s.die(creep, CREEP_CORPSE_RATE.get(), None);
     }
     if truthy(&creep.get("userSummoned")) {
         let owner = s.room_owner();
@@ -719,7 +719,7 @@ pub fn tick_creep(s: &mut Scope, creep: &Thing) {
         return;
     }
     if hits <= 0.0 {
-        return s.die(creep, CREEP_CORPSE_RATE, None);
+        return s.die(creep, CREEP_CORPSE_RATE.get(), None);
     }
     put(creep, atom!("hits"), hits);
     recalc_body(creep);

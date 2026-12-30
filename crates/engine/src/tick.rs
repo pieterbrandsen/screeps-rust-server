@@ -196,7 +196,10 @@ impl TickEngine {
         let p1_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p1);
 
         // If subscribers or history are active, materialize any resident hot rooms back to snapshots.
-        let hot_enabled = !self.publish_view && self.engine_hooks.history_buffered.is_none();
+        // The hot path knows only the stock rules.
+        let hot_enabled = !self.publish_view
+            && self.engine_hooks.history_buffered.is_none()
+            && crate::constants::changed_rules().is_none();
         if !hot_enabled && !world.hot_rooms.is_empty() {
             world.flush_all_hot_rooms();
         }

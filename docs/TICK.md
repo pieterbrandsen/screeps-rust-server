@@ -72,7 +72,7 @@ Each active room is worked out by itself from its own state of the last tick.
   A room in which nothing happened sleeps until something in it is due.
 - **Fast path**, `crates/engine/src/processor/hot_room.rs::process_tick`: plain columns of numbers in place of objects. It needs
   typed orders from a Rust bot, a room with nothing but creeps, sources, a mineral, a controller and one spawn
-  (`crates/engine/src/processor/hot_room.rs::is_eligible`), and no view and no history. `serve` always keeps history, so **only
+  (`crates/engine/src/processor/hot_room.rs::is_eligible`), the normal game constants, and no view and no history. `serve` always keeps history, so **only
   the benchmark uses the fast path today**.
 
 ## P4: install

@@ -39,12 +39,18 @@ pub struct Bots {
 impl Bots {
     #[cfg(feature = "v8-runtime")]
     pub fn new(cfg: &BotsConfig, shard_name: &str) -> Result<Self, String> {
-        let bundle = std::fs::read_to_string(&cfg.api_bundle).map_err(|e| {
+        let mut bundle = std::fs::read_to_string(&cfg.api_bundle).map_err(|e| {
             format!(
                 "cannot read {}: {e}. Make it with tools/bundle-api.js and name it in runner.apiBundle or KREBS_API_BUNDLE",
                 cfg.api_bundle
             )
         })?;
+        if let Some(rules) = engine::constants::changed_rules() {
+            if !bundle.contains("__krebs_rules") {
+                return Err(format!("{} knows no changed constants, make it again with tools/bundle-api.js", cfg.api_bundle));
+            }
+            bundle.insert_str(0, &format!("globalThis.__krebs_rules = {rules};\n"));
+        }
         let js = runtime::js_host::JsHost::new(runtime::js_host::JsHostConfig {
             program: std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?,
             api_bundle: bundle.into(),

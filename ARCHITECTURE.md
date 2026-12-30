@@ -140,6 +140,14 @@ All of it is in the `data` folder. Without one, everything is gone when the serv
 `runner` (threads, time limit, memory per bot, API bundle). `<data>/ucs.json` holds what our own lanes need: the shard's name,
 the folder of the browser client, history, and the rules in `crates/server/src/lane_rules.rs::LaneRules`. `KREBS_V8_FLAGS` replaces the V8 settings of every bot.
 
+`constants` changes the rules of the game by their official names, such as `{"CREEP_LIFE_TIME": 3000, "CONTROLLER_LEVELS": {"3": 9}}`
+(`crates/engine/src/constants.rs::set_rules`). They are set once, before the world is read; a name or a value that cannot be
+used stops the server. The same change goes to every bot, in front of its API bundle (`crates/server/src/bots.rs`), and to the
+console (`crates/runtime/src/cli_js.rs`). The fast path of P3 knows only the normal rules, so it is not used then.
+
+`krebs new --sectors 3x3 --seed 7 --out world.json` makes a new map of whole sectors (`crates/engine/src/sectors.rs::generate_sectors`)
+as a file for `world.original`. A seed always gives the same map. It holds only the rooms, their terrain and their objects.
+
 ## Not finished
 
 - `krebs import`, `krebs export` and `krebs user` only print a line. More than one shard works only in the benchmark.

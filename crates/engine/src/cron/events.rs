@@ -44,7 +44,7 @@ pub fn send_raids(job: &mut Job) {
         }
         let plans = &job.world.meta.plans[job.world.meta.index_of(&name).unwrap_or(0)];
         // A goal of 0 is one that was never set, also when the dice made it 0.
-        let goal = plans.invader_goal.filter(|goal| *goal > 0.0).unwrap_or(INVADERS_ENERGY_GOAL);
+        let goal = plans.invader_goal.filter(|goal| *goal > 0.0).unwrap_or(INVADERS_ENERGY_GOAL.get());
         let harvested: f64 = of_type("source").map(|s| num(&s.obj, "invaderHarvested")).sum();
         if goal != 1.0 && harvested < goal {
             continue;
@@ -57,7 +57,7 @@ pub fn send_raids(job: &mut Job) {
         let owned = of_type("controller").next().filter(|c| !text(&c.obj, "user").is_empty());
         raid(job, &name, (x, y), owned.map_or(0.0, |c| num(&c.obj, "level")), sides.swap_remove(side));
 
-        let mut goal = (INVADERS_ENERGY_GOAL * (job.dice() * 0.6 + 0.7)).floor();
+        let mut goal = (INVADERS_ENERGY_GOAL.get() * (job.dice() * 0.6 + 0.7)).floor();
         if job.dice() < 0.1 {
             goal *= if job.dice() > 0.5 { 2.0 } else { 0.0 };
         }
@@ -175,7 +175,7 @@ fn invader(name: String, body: Body, (x, y): (i32, i32), is_boosted: bool, in_ce
 pub fn place_power_banks(job: &mut Job) {
     for name in job.normal_rooms() {
         let Some(i) = job.world.meta.index_of(&name).filter(|i| job.world.meta.plans[*i].is_highway) else { continue };
-        let wait = (POWER_BANK_RESPAWN_TIME * (job.dice() / 2.0 + 0.75)).round() as u64;
+        let wait = (POWER_BANK_RESPAWN_TIME.get() * (job.dice() / 2.0 + 0.75)).round() as u64;
         let due = job.world.meta.plans[i].power_bank_time;
         if due.is_some_and(|due| job.tick < due) {
             continue;
@@ -191,9 +191,9 @@ pub fn place_power_banks(job: &mut Job) {
             ("x", Val::Num(x as f64)),
             ("y", Val::Num(y as f64)),
             ("store", Val::Obj(fields(&[("power", Val::Num(power))]))),
-            ("hits", Val::Num(POWER_BANK_HITS)),
-            ("hitsMax", Val::Num(POWER_BANK_HITS)),
-            ("decayTime", Val::Num((job.tick + POWER_BANK_DECAY) as f64)),
+            ("hits", Val::Num(POWER_BANK_HITS.get())),
+            ("hitsMax", Val::Num(POWER_BANK_HITS.get())),
+            ("decayTime", Val::Num((job.tick + POWER_BANK_DECAY.get()) as f64)),
         ]);
         job.add(&name, bank);
     }
@@ -256,7 +256,7 @@ pub fn place_deposits(job: &mut Job) {
             ("x", Val::Num(x as f64)),
             ("y", Val::Num(y as f64)),
             ("harvested", Val::Num(0.0)),
-            ("decayTime", Val::Num((job.tick + DEPOSIT_DECAY_TIME) as f64)),
+            ("decayTime", Val::Num((job.tick + DEPOSIT_DECAY_TIME.get()) as f64)),
         ]);
         job.add(&room, deposit);
     }

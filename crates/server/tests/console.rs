@@ -63,13 +63,18 @@ fn start(name: &str) -> (Server, u16, u16) {
 }
 
 fn start_in(dir: std::path::PathBuf) -> (Server, u16, u16) {
+    start_with(dir, "")
+}
+
+/// `more` is put in the settings file.
+fn start_with(dir: std::path::PathBuf, more: &str) -> (Server, u16, u16) {
     let (http, cli) = (free_port(), free_port());
     let config = dir.join("krebs.json");
     let data = dir.join("data").display().to_string().replace('\\', "/");
     std::fs::write(
         &config,
         format!(
-            r#"{{"http":{{"host":"127.0.0.1","port":{http}}},"cli":{{"host":"127.0.0.1","port":{cli},"http":true}},"data":"{data}","auth":{{"steam":"off"}}}}"#
+            r#"{{"http":{{"host":"127.0.0.1","port":{http}}},"cli":{{"host":"127.0.0.1","port":{cli},"http":true}},"data":"{data}","auth":{{"steam":"off"}}{more}}}"#
         ),
     )
     .unwrap();
@@ -334,4 +339,39 @@ fn the_console_places_a_stronghold_that_unfolds() {
     assert_eq!(say(cli, "system.runCronjob('deletePowerCreeps')"), "OK");
     assert_eq!(say(cli, left), "0");
     assert!(say(cli, "system.runCronjob('nonsense')").contains("not found"));
+}
+
+/// A changed constant is the same for the rules of the game, a player's code and the console.
+#[test]
+fn a_server_plays_by_the_constants_in_its_settings() {
+    let dir = std::env::temp_dir().join(format!("krebs-constants-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("data/bots/scout")).unwrap();
+    std::fs::write(
+        dir.join("data/bots/scout/main.js"),
+        "module.exports.loop = () => { Memory.seen = [CREEP_LIFE_TIME, CONTROLLER_LEVELS[1], CONTROLLER_LEVELS[2], BODYPART_COST.move, \
+         typeof __krebs_rules]; Game.spawns.Spawn1.spawnCreep([MOVE], 'a'); Memory.left = Game.creeps.a && Game.creeps.a.ticksToLive; };",
+    )
+    .unwrap();
+    let rules = r#","constants":{"CREEP_LIFE_TIME":70,"CONTROLLER_LEVELS":{"1":50},"BODYPART_COST":{"move":20},"SPAWN_HITS":1234}"#;
+    let (_server, http, cli) = start_with(dir, rules);
+    let say = |command: &str| post(cli, "/cli", "", command).unwrap();
+    say("system.setTickDuration(10)");
+    let room = say("storage.db['rooms.objects'].findOne({type: 'controller'}).then(o => o.room)").trim_matches(['\'', '"']).to_string();
+    let reply = say(&format!("bots.spawn('scout', '{room}', {{username: 'Scout', x: 25, y: 25}})"));
+    assert!(reply.contains("spawned in"), "{reply}");
+    let spawn = say("storage.db['rooms.objects'].findOne({type: 'spawn'}).then(o => JSON.stringify([o.hits, o.store.energy]))");
+    assert!(spawn.contains("[1234,"), "{spawn}");
+    let start = Instant::now();
+    loop {
+        let memory = say("storage.db.users.findOne({username: 'Scout'}).then(u => storage.env.get(storage.env.keys.MEMORY + u._id))");
+        if memory.contains("left") {
+            assert!(memory.contains(r#"[70,50,45000,20,"undefined"]"#), "{memory}");
+            let left: u32 = memory.split("left\":").nth(1).unwrap().chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap();
+            assert!((1..=70).contains(&left), "{memory}");
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "no creep came: {memory}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!request(http, "GET", "/api/version", "", "").unwrap().is_empty());
 }

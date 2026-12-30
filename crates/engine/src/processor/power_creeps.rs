@@ -46,7 +46,7 @@ fn enable_room(s: &mut Scope, creep: &Thing, order: &Obj) {
 fn renew(s: &mut Scope, creep: &Thing, order: &Obj) {
     let Some(target) = s.target_within(creep, order, 1) else { return };
     if is(&target, "powerBank") || is(&target, "powerSpawn") && s.is_active(&target) {
-        put(creep, atom!("ageTime"), (s.time + POWER_CREEP_LIFE_TIME) as f64);
+        put(creep, atom!("ageTime"), (s.time + POWER_CREEP_LIFE_TIME.get()) as f64);
         s.log_at(creep, "healed", creep);
     }
 }

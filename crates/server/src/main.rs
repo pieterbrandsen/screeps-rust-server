@@ -138,6 +138,9 @@ fn load_krebs_config(path: &std::path::Path) -> Result<KrebsConfig, String> {
     {
         cfg.world_original = Some(orig.to_string());
     }
+    if let Some(constants) = root.get("constants") {
+        engine::constants::set_rules(constants)?;
+    }
     if let Some(eng) = root.get("engine") {
         if let Some(cs) = eng.get("historyChunkSize").and_then(|v| v.as_f64()) {
             if cs >= 1.0 {
@@ -268,26 +271,34 @@ fn arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
+/// `--world 4x4` is counted in rooms. `--sectors 3x3` makes whole sectors as the official game does, and `--out` keeps
+/// the world as an official `db.json`, which `world.original` takes.
 fn cmd_new(args: &[String]) {
     let (w, h) = arg_val(args, "--world").map(parse_dims).unwrap_or((2, 2));
     let seed: u64 = arg_val(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
     let mut world = World::new(Policy::new(seed, engine::policy::Compat::Private));
-    let rooms = generate_world(
-        &mut world,
-        &MapGenOptions {
-            width: w,
-            height: h,
-            seed,
-            portals: false,
-            threads: util::sys::physical_cores(),
-        },
-    )
-    .expect("mapgen failed");
-    println!(
-        "generated {w}x{h} world (seed={seed}, rooms={}): {}",
-        rooms.len(),
-        rooms.join(", ")
-    );
+    let threads = util::sys::physical_cores();
+    let made = if let Some(sectors) = arg_val(args, "--sectors") {
+        sectors
+            .split_once('x')
+            .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+            .ok_or_else(|| format!("--sectors {sectors}: expected a size such as 3x3"))
+            .and_then(|(w, h)| engine::sectors::generate_sectors(&mut world, w, h, seed, threads))
+            .map(|()| println!("generated {sectors} sectors (seed={seed}, rooms={})", world.meta.len()))
+    } else {
+        let options = MapGenOptions { width: w, height: h, seed, portals: false, threads };
+        generate_world(&mut world, &options).map(|rooms| {
+            println!("generated {w}x{h} world (seed={seed}, rooms={}): {}", rooms.len(), rooms.join(", "))
+        })
+    };
+    let written = made.and_then(|()| match arg_val(args, "--out") {
+        Some(out) => engine::loki::export_db_json(&world, std::path::Path::new(out)),
+        None => Ok(()),
+    });
+    if let Err(e) = written {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
 }
 
 fn parse_shards(s: Option<&str>) -> Vec<String> {
