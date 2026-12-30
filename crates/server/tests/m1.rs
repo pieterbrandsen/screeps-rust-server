@@ -31,7 +31,7 @@ fn m1() {
 
     let out = chitin(&data).args(["new", "--world", "2x2", "--seed", "1"]).output().unwrap();
     assert!(out.status.success(), "chitin new: {}", String::from_utf8_lossy(&out.stderr));
-    let server = Server::start(&data, port, cli_port);
+    let server = Server::start(&data, port, cli_port, "history,devtools");
     wait_for(Duration::from_secs(120), "server up", || http(&addr, "GET", "/api/version", None, None).is_ok());
 
     // FLOW-FIRST-LOGIN over the screepsmod-auth surface; extra players (CHITIN_M1_BOTS, default 2) run the same bot
@@ -149,7 +149,7 @@ fn m1() {
     wait_for(Duration::from_secs(30), "a checkpoint after the run", || mtime() > before);
     let checkpointed = game_time(&addr);
     drop(server);
-    let server = Server::start(&data, port, cli_port);
+    let server = Server::start(&data, port, cli_port, "history,devtools");
     wait_for(Duration::from_secs(120), "server up again", || http(&addr, "GET", "/api/version", None, None).is_ok());
     let resumed = game_time(&addr);
     assert!(resumed + 200 > checkpointed && resumed > start + ticks / 2, "resumed at {resumed}, checkpoint near {checkpointed}");
@@ -172,6 +172,97 @@ fn m1() {
         println!("server left running on http://{addr} (data {}); Ctrl-C to stop", data.display());
         std::mem::forget(server);
     }
+}
+
+/// The ucs mod's `scenes` commands on a real world: two saved bases laid with every timer moved along, then a squad.
+/// Run: `cargo test -p server --release --test m1 scenes`.
+#[test]
+fn scenes() {
+    let data = std::env::temp_dir().join(format!("chitin-scenes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let (port, cli_port) = (free_port(), free_port());
+    let out = chitin(&data).args(["new", "--world", "2x2", "--seed", "1"]).output().unwrap();
+    assert!(out.status.success(), "chitin new: {}", String::from_utf8_lossy(&out.stderr));
+    std::fs::create_dir_all(data.join("bots").join("idle")).unwrap();
+    std::fs::write(data.join("bots").join("idle").join("main.js"), "module.exports.loop = () => {};").unwrap();
+    let _server = Server::start(&data, port, cli_port, "ucs");
+    wait_for(Duration::from_secs(120), "console up", || TcpStream::connect(("127.0.0.1", cli_port)).is_ok());
+    let mut cli = Cli::connect(cli_port);
+
+    // a base as screeps-bot exports it: its account is called old, and its ticks are the ones it was saved on
+    cli.run(
+        "var base = (room, gameTime, left) => ({ room, gameTime, user: 'old', memory: { from: room }, segments: { 3: 'kept' }, objects: [\
+         { type: 'source', room, x: 1, y: 1 }, { type: 'controller', room, x: 2, y: 2, user: 'old', level: 5, progress: 7, downgradeTime: gameTime + left },\
+         { type: 'spawn', room, x: 20, y: 20, user: 'old', name: 'Main', store: { energy: 300 }, storeCapacityResource: { energy: 300 }, hits: 5000, hitsMax: 5000, spawning: null, off: false },\
+         { type: 'tower', room, x: 22, y: 20, user: 'old', store: { energy: 500 }, storeCapacityResource: { energy: 1000 }, hits: 3000, hitsMax: 3000, off: false },\
+         { type: 'rampart', room, x: 22, y: 20, user: 'old', hits: 9000, hitsMax: 1000000, nextDecayTime: gameTime + 60, effects: [{ effect: 1, endTime: gameTime + 70 }] }] })"
+    );
+    let said = cli.ask("scenes.layBases([{ username: 'One', base: base('W2N2', 50000, 9000) }])");
+    assert!(said.contains("pause the simulation first"), "{said}");
+    cli.run("system.pauseSimulation()");
+    std::thread::sleep(Duration::from_millis(500));
+    for (name, room) in [("One", "W2N2"), ("Two", "W3N3")] {
+        let said = cli.ask(&format!("bots.spawn('idle', '{room}', {{ username: '{name}', x: 20, y: 25 }})"));
+        assert!(said.contains("spawned in"), "{said}");
+    }
+    cli.ask("storage.db['rooms.objects'].insert({ type: 'ruin', room: 'W7N3', x: 9, y: 9, store: {}, decayTime: 5000 })");
+    let was = cli.ask("storage.env.get('gameTime').then(t => Number(t))");
+
+    // refused before anything is written
+    for (bases, why) in [
+        ("[{ username: 'Nobody', base: base('W2N2', 50000, 9000) }]", "there is no player Nobody"),
+        ("[{ username: 'One', base: base('W3N3', 50000, 9000) }]", "One has no spawn in W3N3"),
+        ("[{ username: 'One', base: base('W2N2', 50000, 1) }]", "no time is left for: controller in W2N2"),
+        ("[{ username: 'One', base: base('W2N2', 50000, 9000) }, { username: 'Two', base: base('W3N3', 50001, 9000) }]", "later tick"),
+    ] {
+        let said = cli.ask(&format!("scenes.layBases({bases})"));
+        assert!(said.contains(why), "{said}");
+    }
+    assert_eq!(cli.ask("storage.db['rooms.objects'].count({ type: 'tower', room: 'W2N2' }).then(n => n)"), "0");
+    assert_eq!(cli.ask("storage.env.get('gameTime').then(t => Number(t))"), was);
+
+    let said = cli.ask("scenes.layBases([{ username: 'One', base: base('W2N2', 50000, 9000) }, { username: 'Two', base: base('W3N3', 49000, 9000) }])");
+    assert!(said.contains("Laid W2N2, W3N3 at tick 50000"), "{said}");
+    assert_eq!(cli.ask("storage.env.get('gameTime').then(t => Number(t))"), "50000");
+    let read = |cli: &mut Cli, room: &str, name: &str| {
+        cli.ask(&format!(
+            "Promise.all([storage.db.users.findOne({{ username: '{name}' }}), storage.db['rooms.objects'].find({{ room: '{room}' }})]).then(async ([u, os]) => {{ \
+             const own = os.filter(o => o.user === u._id), one = t => own.find(o => o.type === t); \
+             return JSON.stringify([own.map(o => o.type).sort().join(), one('controller').level, one('controller').downgradeTime, one('rampart').nextDecayTime, one('rampart').effects[0].endTime, \
+             'off' in one('tower'), one('spawn').name, JSON.parse(await storage.env.get('memory:' + u._id)).from, os.filter(o => o.type === 'source').length > 0, one('controller').x === 2]) }})"
+        ))
+    };
+    assert_eq!(read(&mut cli, "W2N2", "One"), "[\"controller,rampart,spawn,tower\",5,59000,50060,50070,false,\"Main\",\"W2N2\",true,false]");
+    // saved a thousand ticks earlier, with the same time left
+    assert_eq!(read(&mut cli, "W3N3", "Two"), "[\"controller,rampart,spawn,tower\",5,59000,50060,50070,false,\"Main\",\"W3N3\",true,false]");
+    assert_eq!(cli.ask(&format!("storage.db['rooms.objects'].findOne({{ type: 'ruin', room: 'W7N3' }}).then(r => r.decayTime - 50000 === 5000 - {was})")), "true");
+
+    // the squad: one step inside the top side, side by side, never on the wall or on each other
+    let squad = "name: 'raid_a_spawn', members: [{ count: 2, body: [['tough', 2, 'XGHO2'], ['move', 1]] }, { count: 1, body: [['heal', 1], ['move', 1]] }]";
+    for (what, why) in [("exit: 'up', user: '2'", "exit is"), ("exit: 'top', user: 'x'", "there is no player x")] {
+        let said = cli.ask(&format!("scenes.sendSquad({{ room: 'W2N2', {what}, {squad} }})"));
+        assert!(said.contains(why), "{said}");
+    }
+    let crowd = cli.ask("scenes.sendSquad({ room: 'W2N2', exit: 'top', user: '2', name: 'crowd', members: [{ count: 49, body: [['move', 1]] }] })");
+    assert!(crowd.contains("has room for"), "{crowd}");
+    for _ in 0..2 {
+        let said = cli.ask(&format!("scenes.sendSquad({{ room: 'W2N2', exit: 'top', user: '2', {squad} }})"));
+        assert!(said.contains("3 creeps entered W2N2 at tick 50000"), "{said}");
+    }
+    let creeps = "Promise.all([storage.db['rooms.objects'].find({ room: 'W2N2', type: 'creep' }), storage.db['rooms.terrain'].findOne({ room: 'W2N2' })]).then(([cs, t]) => \
+        JSON.stringify([cs.length, cs.every(c => c.y === 1 && c.ageTime === 51500 && !(t.terrain[50 + c.x] & 1)), new Set(cs.map(c => c.x)).size, cs[0].name, cs[0].hits, cs[0].body[0]]))";
+    assert_eq!(cli.ask(creeps), "[6,true,6,\"raid_a_spawn_0\",300,{\"type\":\"tough\",\"hits\":100,\"boost\":\"XGHO2\"}]");
+
+    // the world runs on from there, and both bases still have their owners
+    assert!(cli.ask("system.runTicks(20)").contains("OK"));
+    let mut at = String::new();
+    wait_for(Duration::from_secs(20), "20 ticks", || {
+        at = cli.ask("storage.env.get('gameTime').then(t => Number(t))");
+        at == "50020"
+    });
+    assert_eq!(cli.ask("storage.db['rooms.objects'].find({ type: 'controller', level: 5 }).then(cs => cs.filter(c => c.user).length)"), "2");
+    drop(cli);
+    let _ = std::fs::remove_dir_all(&data);
 }
 
 fn chitin(data: &Path) -> Command {
@@ -199,13 +290,13 @@ struct Server {
 }
 
 impl Server {
-    fn start(data: &Path, port: u16, cli_port: u16) -> Server {
+    fn start(data: &Path, port: u16, cli_port: u16, mods: &str) -> Server {
         let log = data.join("server.log");
         let file = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
         let config = data.join("krebs.json");
         std::fs::write(&config, r#"{"persist": {"intervalS": 2}}"#).unwrap();
         let child = chitin(data)
-            .args(["serve", "--config", config.to_str().unwrap(), "--port", &port.to_string(), "--cli-port", &cli_port.to_string(), "--tick-rate", "0", "--mods", "history,devtools"])
+            .args(["serve", "--config", config.to_str().unwrap(), "--port", &port.to_string(), "--cli-port", &cli_port.to_string(), "--tick-rate", "0", "--mods", mods])
             .stdout(file.try_clone().unwrap())
             .stderr(file)
             .spawn()
@@ -246,6 +337,26 @@ impl Cli {
         self.s.write_all(format!("{line}\r\nprint('##')\r\n").as_bytes()).unwrap();
         let out = read_until(&mut self.s, |t| t.ends_with("'##'\r\n< "));
         out.strip_suffix("'##'\r\n< ").unwrap().to_string()
+    }
+
+    /// What an expression comes to once its promise has settled, or its error, as plain text.
+    fn ask(&mut self, expression: &str) -> String {
+        eprintln!("cli> {expression}");
+        self.s.write_all(format!("(async () => ({expression}))().then(String, String).then(said => {{ print('<<' + encodeURIComponent(said) + '>>') }})\r\n").as_bytes()).unwrap();
+        let out = read_until(&mut self.s, |t| t.contains(">>'\r\n"));
+        let said = out.split_once("<<").and_then(|(_, rest)| rest.split_once(">>")).unwrap().0;
+        let mut bytes = Vec::new();
+        let mut rest = said.as_bytes();
+        while let Some((&b, tail)) = rest.split_first() {
+            if b == b'%' {
+                bytes.push(u8::from_str_radix(std::str::from_utf8(&tail[..2]).unwrap(), 16).unwrap());
+                rest = &tail[2..];
+            } else {
+                bytes.push(b);
+                rest = tail;
+            }
+        }
+        String::from_utf8(bytes).unwrap()
     }
 }
 

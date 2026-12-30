@@ -65,6 +65,7 @@ pub fn register(r: &mut Registry) {
     let _ = SETTINGS.set(settings);
     r.engine.processor.global_stage.push(crons);
     r.cli_js.push(CLI_JS);
+    r.cli_js.push(include_str!("scenes.js"));
     r.cli_calls.push(("ucs.randomToken", random_token));
     r.cli_calls.push(("ucs.whitelist", whitelist_get));
     r.cli_calls.push(("ucs.whitelistAdd", whitelist_add));

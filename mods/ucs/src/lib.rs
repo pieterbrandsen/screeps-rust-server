@@ -5,6 +5,7 @@
 //!   (Source Keeper). No `ok` field and no auth, as admin-utils answers it.
 //! * `GET /api/game/shards/info`: `{ok, shards: [{cpuLimit, lastTicks, name, rooms, tick}]}`.
 //! * the console helpers, crons and shard name in `admin` (admin-utils' and screepsmod-auth's);
+//! * the console's `scenes.layBases` and `scenes.sendSquad` (saved bases and attacking squads), in `scenes.js`;
 //! * room history as our screepsmod-history fork keeps and serves it, in `history`;
 //! * the browser client at `/client` and the `/broadcast` page, in `client`;
 //! * the lanes' local socket mods (open rooms in segment 98, the recording lanes' unlimited room streams), in `watch`.
