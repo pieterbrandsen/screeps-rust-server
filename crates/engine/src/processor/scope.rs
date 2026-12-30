@@ -16,6 +16,8 @@ use crate::world::{RoomSnapshot, RoomTerrain, UserState};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use util::json::write_json_string;
+use util::num::format_json_number;
 
 pub type Thing = Rc<Node>;
 
@@ -64,6 +66,8 @@ pub struct Scope<'a> {
     /// Objects made this tick, by their place in `objects` (or a name of their own).
     pub made: Vec<(String, Thing)>,
     logs: util::hash::FxHashMap<String, Thing>,
+    /// What happened this tick, as the inside of the JSON list that `Room.getEventLog` reads.
+    pub events: String,
     next_key: u64,
     /// Energy in all working spawns and extensions once every order is done.
     pub energy_available: f64,
@@ -293,6 +297,7 @@ impl<'a> Scope<'a> {
             effects,
             made: Vec::new(),
             logs: Default::default(),
+            events: String::new(),
             next_key: 0,
             energy_available: 0.0,
         }
@@ -312,6 +317,22 @@ impl<'a> Scope<'a> {
         self.log(o, action, xy(target));
     }
 
+    /// Logs goods that a creep moved with how much and of what, which the reports of our lanes count. The
+    /// official server logs none of these actions.
+    pub fn log_goods(&mut self, o: &Node, action: &'static str, target: &Node, resource: &str, amount: f64) {
+        let what = object_from(vec![
+            ("x", target.get("x")),
+            ("y", target.get("y")),
+            ("amount", V::Num(amount)),
+            ("resourceType", V::str(resource)),
+        ]);
+        if id_of(target) != id_of(o) {
+            what.set(atom!("targetId"), V::str(id_of(target)));
+        }
+        self.log(o, action, V::Obj(what));
+        self.report_amount(o, action, amount);
+    }
+
     /// Writes this tick's actions onto the objects that are still there.
     pub fn flush_logs(&mut self) {
         for (id, log) in self.logs.drain() {
@@ -321,7 +342,54 @@ impl<'a> Scope<'a> {
         }
     }
 
-    pub fn report_amount(&self, o: &Node, action: &str, amount: f64) {
+    /// Adds a line to the room's event log. A value that is not set is left out.
+    pub fn event(&mut self, event: u32, o: &Node, data: &[(&str, V)]) {
+        let out = &mut self.events;
+        out.push_str(if out.is_empty() { "" } else { "," });
+        out.push_str(&format!(r#"{{"event":{event},"objectId":"#));
+        write_json_string(out, &id_of(o));
+        if !data.is_empty() {
+            out.push_str(r#","data":{"#);
+            let mut is_first = true;
+            for (key, value) in data {
+                if !matches!(value, V::Bool(_) | V::Num(_) | V::Str(_)) {
+                    continue;
+                }
+                out.push_str(if std::mem::take(&mut is_first) { "\"" } else { ",\"" });
+                out.push_str(key);
+                out.push_str("\":");
+                match value {
+                    V::Num(n) => out.push_str(&format_json_number(*n)),
+                    V::Str(text) => write_json_string(out, text),
+                    other => out.push_str(if truthy(other) { "true" } else { "false" }),
+                }
+            }
+            out.push('}');
+        }
+        out.push('}');
+    }
+
+    pub fn moved_goods(&mut self, from: &Node, to: &Node, resource: &str, amount: f64) {
+        let data = [("targetId", V::str(id_of(to))), ("resourceType", V::str(resource)), ("amount", V::Num(amount))];
+        self.event(EVENT_TRANSFER, from, &data);
+    }
+
+    pub fn healed(&mut self, healer: &Node, target: &Node, amount: f64, kind: f64) {
+        let data = [("targetId", V::str(id_of(target))), ("amount", V::Num(amount)), ("healType", V::Num(kind))];
+        self.event(EVENT_HEAL, healer, &data);
+    }
+
+    pub fn repaired(&mut self, by: &Node, target: &Node, amount: f64, energy: f64) {
+        let data = [("targetId", V::str(id_of(target))), ("amount", V::Num(amount)), ("energySpent", V::Num(energy))];
+        self.event(EVENT_REPAIR, by, &data);
+    }
+
+    fn struck(&mut self, attacker: &Node, target: &Node, damage: f64, kind: f64) {
+        let data = [("targetId", V::str(id_of(target))), ("damage", V::Num(damage)), ("attackType", V::Num(kind))];
+        self.event(EVENT_ATTACK, attacker, &data);
+    }
+
+    fn report_amount(&self, o: &Node, action: &str, amount: f64) {
         if let Some(cb) = &self.hooks.actionlog_amounts {
             cb(self.room, &id_of(o), action, amount);
         }
@@ -502,7 +570,7 @@ impl<'a> Scope<'a> {
     pub fn die(&mut self, creep: &Node, rate: f64, attack: Option<Attack>) {
         self.remove(creep);
         if attack == Some(Attack::Nuke) {
-            return;
+            return self.event(EVENT_OBJECT_DESTROYED, creep, &[("type", V::str("creep"))]);
         }
         let body = parts(creep);
         let own_decay = num(creep, "tombstoneDecay");
@@ -559,6 +627,7 @@ impl<'a> Scope<'a> {
             }
         }
         self.make(tombstone);
+        self.event(EVENT_OBJECT_DESTROYED, creep, &[("type", V::str("creep"))]);
     }
 
     /// The structure falls and leaves a ruin.
@@ -646,6 +715,9 @@ impl<'a> Scope<'a> {
             self.clear_newbie_walls();
         } else if num(target, "hits") <= 0.0 {
             self.destroy(target, Some(attack));
+            if !is_creep {
+                self.event(EVENT_OBJECT_DESTROYED, target, &[("type", target.get("type"))]);
+            }
         }
         if is(attacker, "creep") {
             match attack {
@@ -660,7 +732,16 @@ impl<'a> Scope<'a> {
         if hit_back > 0.0 {
             put(attacker, atom!("_damage"), num(attacker, "_damage") + hit_back);
             self.log_at(attacker, "attacked", target);
+            self.struck(target, attacker, hit_back, EVENT_ATTACK_TYPE_HIT_BACK);
         }
+        let kind = match attack {
+            Attack::Melee => EVENT_ATTACK_TYPE_MELEE,
+            Attack::Ranged => EVENT_ATTACK_TYPE_RANGED,
+            Attack::RangedMass => EVENT_ATTACK_TYPE_RANGED_MASS,
+            Attack::Dismantle => EVENT_ATTACK_TYPE_DISMANTLE,
+            Attack::Nuke => EVENT_ATTACK_TYPE_NUKE,
+        };
+        self.struck(attacker, target, amount, kind);
     }
 
     fn clear_newbie_walls(&mut self) {

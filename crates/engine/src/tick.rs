@@ -490,6 +490,7 @@ impl TickEngine {
             self.record_history(world, &room_name, game_time, changes);
             let mut snap = RoomSnapshot::new(room_name, docs);
             snap.last_active = game_time;
+            snap.event_log = res.event_log;
             world.install_room(Arc::new(snap));
             for (room, new) in elsewhere {
                 launched.push((room, new));
@@ -506,6 +507,7 @@ impl TickEngine {
             self.record_history(world, &room, game_time, changes);
             let mut snap = RoomSnapshot::new(room, prev.objects.iter().cloned().chain(new).collect());
             snap.last_active = prev.last_active;
+            snap.event_log = prev.event_log.clone();
             world.install_room(Arc::new(snap));
         }
 
@@ -1021,7 +1023,7 @@ mod tests {
         assert_eq!(flushed[0].0, "W0N0");
         assert_eq!(flushed[0].1, 0);
         let chunk_json = &flushed[0].2;
-        assert!(chunk_json.contains(r#""withdraw":{"x":10,"y":11}"#), "chunk={chunk_json}");
+        assert!(chunk_json.contains(r#""withdraw":{"x":10,"y":11,"amount":50,"resourceType":"energy","targetId":"#), "chunk={chunk_json}");
         assert!(chunk_json.contains(r#""move":{"x":11,"y":10}"#), "chunk={chunk_json}");
         // The first tick shows the whole room and the next one only what changed.
         let ticks = util::json::parse(chunk_json).unwrap().get("ticks").unwrap().clone();

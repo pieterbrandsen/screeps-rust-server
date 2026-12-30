@@ -35,6 +35,8 @@ pub struct P3RoomResult {
     pub surviving_docs: Vec<DocRef>,
     /// `true` if nothing in the room mutated (so P4 keeps `prev` `Arc<RoomSnapshot>` pointer-equal).
     pub unchanged: bool,
+    /// The room's event log of this tick, or nothing when nothing happened that belongs in it.
+    pub event_log: Option<Arc<str>>,
 }
 
 fn untouched(prev: &RoomSnapshot, crash: Option<String>) -> P3RoomResult {
@@ -51,6 +53,7 @@ fn untouched(prev: &RoomSnapshot, crash: Option<String>) -> P3RoomResult {
         pending_inserts: Vec::new(),
         surviving_docs: Vec::new(),
         unchanged: true,
+        event_log: None,
     }
 }
 
@@ -186,8 +189,10 @@ fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
         data.remove("_id");
         res.pending_inserts.push(PendingInsert { temp_id: i as u64 + 1, data });
     }
-    res.unchanged =
-        res.outcome.updated_docs.is_empty() && res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
+    res.event_log = (!s.events.is_empty()).then(|| format!("[{}]", s.events).into());
+    // An event log lasts one tick, so a room that had one is changed when it is gone.
+    res.unchanged = res.event_log == prev.event_log
+        && res.outcome.updated_docs.is_empty() && res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
     res
 }
 

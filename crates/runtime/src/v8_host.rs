@@ -1077,7 +1077,15 @@ mod imp {
             out.push(':');
             creep.write_json(&mut out);
         }
-        out.push_str(r#"},"roomEventLog":{},"#);
+        out.push_str(r#"},"roomEventLog":{"#);
+        let logs = visible.iter().filter_map(|rn| Some((*rn, world.rooms.get(*rn)?.event_log.as_deref()?)));
+        for (i, (rn, log)) in logs.enumerate() {
+            out.push_str(if i > 0 { "," } else { "" });
+            json::write_json_string(&mut out, rn);
+            out.push(':');
+            json::write_json_string(&mut out, log);
+        }
+        out.push_str("},");
         let partners = write_trade_json(world, user_id, &mut out);
         out.push_str(r#","users":{"#);
         json::write_json_string(&mut out, user_id);

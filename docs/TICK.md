@@ -161,7 +161,7 @@ These make a tick look cheaper than on the official server, so keep them in mind
 - The repeating jobs for invaders, strongholds, power banks, deposits, market prices and the computer players' orders exist
   by name but do nothing (`crates/engine/src/cron/cronjobs.rs::run_all`).
 - Source keepers are born, but nothing makes them move or fight.
-- `Room.getEventLog()` is always empty (`crates/runtime/src/v8_host.rs::build_runtime_data_json`).
+- The fast path of P3 keeps no event log, so `Room.getEventLog()` is empty there. `serve` does not use that path.
 
 ## Measuring
 

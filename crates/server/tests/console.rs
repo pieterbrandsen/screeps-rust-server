@@ -289,6 +289,18 @@ fn a_change_that_is_refused_does_not_lose_the_object() {
 }
 
 #[test]
+fn a_bot_reads_what_happened_in_its_room() {
+    let (_server, http, cli) = start("events");
+    let (_, _, room) = join(http, cli, r#"module.exports.loop = () => { for (const r of Object.values(Game.rooms)) { const log = r.getEventLog(); if (log.length) Memory.log = log; } };"#);
+    let creep = format!(
+        r#"storage.db.users.findOne({{username:"alice"}}).then(u => storage.db["rooms.objects"].insert({{type:"creep",name:"old",user:u._id,room:"{room}",x:5,y:5,body:[{{type:"move",hits:100}}],hits:100,hitsMax:100,ageTime:1,fatigue:0,spawning:false,store:{{}},storeCapacity:0}}))"#
+    );
+    say(cli, &creep);
+    let log = r#"storage.db.users.findOne({username:"alice"}).then(u => storage.env.get("memory:" + u._id)).then(m => JSON.stringify(JSON.parse(m).log))"#;
+    eventually("the bot sees its creep die", || say(cli, log).contains(r#""event":2"#));
+}
+
+#[test]
 fn the_game_port_does_not_answer_the_console() {
     let (_server, http, cli) = start("ports");
     assert!(ask(cli).unwrap().parse::<u32>().is_ok());

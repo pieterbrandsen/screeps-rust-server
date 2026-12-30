@@ -272,6 +272,17 @@ fn differences(scenario: &Json, fast: bool, hot_ticks: &mut usize) -> Vec<String
             compare("object", without_log(ours), without_log(official), &given, &mut found);
         } else {
             compare("object", ours, official, &given, &mut found);
+            // The fast path keeps no event log either.
+            for room in world.rooms.values() {
+                let ours = room.event_log.as_deref().map(|log| json::parse(log).unwrap());
+                let ours = ours.and_then(|log| plain(&Val::from_json(&log))).unwrap_or(Json::Arr(Vec::new()));
+                let official = expected.get("events").and_then(|e| e.get(&room.name));
+                let official = official.and_then(|log| plain(&Val::from_json(log))).unwrap_or(Json::Arr(Vec::new()));
+                if ours != official {
+                    let (ours, official) = (ours.to_json_string(), official.to_json_string());
+                    found.push(format!("events of {}: ours {ours}\n      official {official}", room.name));
+                }
+            }
         }
         let users = world.users.values().map(|u| {
             let resources = u.resources.iter().map(|(k, v)| (k.clone(), Json::Num(*v))).collect();

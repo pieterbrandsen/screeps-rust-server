@@ -3,7 +3,7 @@
 
 use crate::atom;
 use crate::constants::*;
-use crate::doc::{Atom, Obj};
+use crate::doc::{Atom, Obj, Val};
 use crate::live::{truthy, V};
 use crate::processor::creeps::{self, Orders};
 use crate::processor::room_orders::{site_fits, terrain_allows};
@@ -131,6 +131,8 @@ fn use_power(s: &mut Scope, creep: &Thing, order: &Obj) -> Option<()> {
     let cooldown = rules::power(power, "cooldown", level).unwrap_or(0.0);
     put(&known, atom!("cooldownTime"), s.now() + cooldown);
     add_stored(creep, "ops", -ops);
+    let aim = order.get("id").and_then(Val::as_str).map_or(V::Undef, V::str);
+    s.event(EVENT_POWER, creep, &[("power", V::Num(power as f64)), ("targetId", aim)]);
     let at = target.as_ref().unwrap_or(creep);
     let used = object_from(vec![("id", V::Num(power as f64)), ("x", at.get("x")), ("y", at.get("y"))]);
     s.log(creep, "power", V::Obj(used));

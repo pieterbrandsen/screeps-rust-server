@@ -362,6 +362,7 @@ pub fn extract_portal_transfers(
             }
             let mut next = RoomSnapshot::new(rname.clone(), kept);
             next.last_active = game_time;
+            next.event_log = world.rooms.get(&rname).and_then(|r| r.event_log.clone());
             world.rooms.insert(rname, Arc::new(next));
             world.access.dirty = true;
             total_moved += room_moved;
@@ -423,6 +424,7 @@ pub fn install_incoming_transfers(
         docs.push(Doc::new(seq, obj));
         let mut next = RoomSnapshot::new(xfer.to_room.clone(), docs);
         next.last_active = game_time;
+        next.event_log = prev.event_log.clone();
         world.rooms.insert(xfer.to_room.clone(), Arc::new(next));
         world
             .index
@@ -473,6 +475,7 @@ pub fn expire_portals(world: &mut World, game_time: u64) -> usize {
             total_removed += removed_ids.len();
             let mut next = RoomSnapshot::new(rname.clone(), kept);
             next.last_active = game_time;
+            next.event_log = world.rooms.get(&rname).and_then(|r| r.event_log.clone());
             world.rooms.insert(rname, Arc::new(next));
             world.access.dirty = true;
         }

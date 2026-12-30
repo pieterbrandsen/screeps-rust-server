@@ -320,3 +320,25 @@ pub fn rampart_hits_max(rcl: u8) -> f64 {
 pub fn is_obstacle_type(t: &str) -> bool {
     OBSTACLE_OBJECT_TYPES.contains(&t)
 }
+
+// What `Room.getEventLog` tells.
+pub const EVENT_ATTACK: u32 = 1;
+pub const EVENT_OBJECT_DESTROYED: u32 = 2;
+pub const EVENT_ATTACK_CONTROLLER: u32 = 3;
+pub const EVENT_BUILD: u32 = 4;
+pub const EVENT_HARVEST: u32 = 5;
+pub const EVENT_HEAL: u32 = 6;
+pub const EVENT_REPAIR: u32 = 7;
+pub const EVENT_RESERVE_CONTROLLER: u32 = 8;
+pub const EVENT_UPGRADE_CONTROLLER: u32 = 9;
+pub const EVENT_EXIT: u32 = 10;
+pub const EVENT_POWER: u32 = 11;
+pub const EVENT_TRANSFER: u32 = 12;
+pub const EVENT_ATTACK_TYPE_MELEE: f64 = 1.0;
+pub const EVENT_ATTACK_TYPE_RANGED: f64 = 2.0;
+pub const EVENT_ATTACK_TYPE_RANGED_MASS: f64 = 3.0;
+pub const EVENT_ATTACK_TYPE_DISMANTLE: f64 = 4.0;
+pub const EVENT_ATTACK_TYPE_HIT_BACK: f64 = 5.0;
+pub const EVENT_ATTACK_TYPE_NUKE: f64 = 6.0;
+pub const EVENT_HEAL_TYPE_MELEE: f64 = 1.0;
+pub const EVENT_HEAL_TYPE_RANGED: f64 = 2.0;
