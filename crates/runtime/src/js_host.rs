@@ -42,6 +42,8 @@ pub struct JsHostConfig {
     /// The longest a tick may take on the clock. Generous, because a busy computer slows bots down.
     pub timeout: Duration,
     pub heap_limit_mb: usize,
+    /// The young part of V8's memory in megabytes, when it is not V8's own choice.
+    pub semi_space_mb: Option<usize>,
 }
 
 struct Bot {
@@ -173,6 +175,13 @@ impl JsHost {
             }
             Ok(run) => {
                 let (intents, stats) = read_run(run);
+                if stats.halted {
+                    // The game drops everything of such a tick, and the next one starts the bot afresh.
+                    place.bot = None;
+                    out.console_error = Some("CPU halted".into());
+                    return out;
+                }
+                out.console_results = stats.results;
                 out.console_error = stats.error.map(|e| e.chars().take(ERROR_CHARS).collect());
                 out.intents = intents;
                 out.memory = stats.memory;
@@ -213,6 +222,13 @@ impl JsHost {
         self.bots.lock().unwrap().retain(|id, _| world.users.contains_key(id));
     }
 
+    /// Ends a player's bot, which starts afresh in the next tick.
+    pub fn restart(&self, user: &str) {
+        if let Some(slot) = self.bots.lock().unwrap().remove(user) {
+            slot.lock().unwrap().bot = None;
+        }
+    }
+
     /// A player with an empty CPU bucket gets less time, so an endless loop soon costs little.
     fn tick_timeout(&self, job: &RunJob) -> Duration {
         let allowed_ms = (job.cpu_limit as i64 + job.cpu_bucket).clamp(20, TICK_LIMIT_MS);
@@ -240,7 +256,8 @@ impl JsHost {
             heap_limit_bytes: self.config.heap_limit_mb * 1024 * 1024,
         };
         // Nothing of the server's own surroundings goes along, only V8's settings.
-        let v8_flags = std::env::var_os("KREBS_V8_FLAGS").map(|flags| ("KREBS_V8_FLAGS", flags));
+        let chosen = self.config.semi_space_mb.map(|mb| crate::v8_host::flags_with_semi_space(mb).into());
+        let v8_flags = std::env::var_os("KREBS_V8_FLAGS").or(chosen).map(|flags| ("KREBS_V8_FLAGS", flags));
         let mut process = Command::new(&self.config.program)
             .arg("bot-process")
             .env_clear()

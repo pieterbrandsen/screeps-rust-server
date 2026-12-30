@@ -48,6 +48,8 @@ pub struct TickEngine {
     history_buffers: BTreeMap<(String, u64), HistoryChunk>,
     /// The first tick of which there is history.
     history_from: Option<u64>,
+    /// The tick that follows the last one, unless somebody moves the clock.
+    next_time: Option<u64>,
 }
 
 impl TickEngine {
@@ -63,6 +65,7 @@ impl TickEngine {
             history_chunk_size: 20,
             history_buffers: BTreeMap::new(),
             history_from: None,
+            next_time: None,
         }
     }
 
@@ -151,8 +154,16 @@ impl TickEngine {
             };
         }
 
+        // History that was under way ends where somebody moves the clock.
+        if self.next_time.replace(game_time + 1).is_some_and(|expected| expected != game_time) {
+            self.history_buffers.clear();
+            self.history_from = None;
+        }
         if self.engine_hooks.history_buffered.is_some() {
             self.history_from.get_or_insert(game_time);
+        }
+        for (room, id, object) in std::mem::take(&mut world.outside_changes) {
+            self.record_history(world, &room, game_time, vec![(id, object)]);
         }
 
         // P1: Parallel runner execution.

@@ -16,6 +16,7 @@ pub struct BotsConfig {
     pub api_bundle: String,
     pub timeout_ms: u64,
     pub heap_mb: usize,
+    pub semi_space_mb: Option<usize>,
 }
 
 impl Default for BotsConfig {
@@ -25,6 +26,7 @@ impl Default for BotsConfig {
                 .unwrap_or_else(|_| "crates/runtime/js/api_bundle.js".into()),
             timeout_ms: 1500,
             heap_mb: 256,
+            semi_space_mb: None,
         }
     }
 }
@@ -49,6 +51,7 @@ impl Bots {
             shard_name: shard_name.to_string(),
             timeout: std::time::Duration::from_millis(cfg.timeout_ms),
             heap_limit_mb: cfg.heap_mb,
+            semi_space_mb: cfg.semi_space_mb,
         });
         Ok(Self { js })
     }
@@ -65,6 +68,12 @@ impl Bots {
             return self.js.run(world, job);
         }
         NativeBotRunner::new(StarterNativeBot).run(world, job)
+    }
+
+    /// Ends a player's bot, which starts afresh in the next tick.
+    pub fn restart(&self, _user: &str) {
+        #[cfg(feature = "v8-runtime")]
+        self.js.restart(_user);
     }
 
     pub fn forget_missing(&self, _world: &World) {

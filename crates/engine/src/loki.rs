@@ -1,9 +1,10 @@
 //! Official Loki `db.json` import/export and `world.original` support.
 
 use crate::common::room_name_to_xy;
+use crate::db::{module_name, put_room_doc, write, Write};
 use crate::doc::{Doc, Id, Val};
 use crate::policy::{Compat, Policy};
-use crate::world::{RoomSnapshot, RoomStatus, RoomTerrain, TerrainStore, UserState, World};
+use crate::world::{RoomSnapshot, RoomStatus, RoomTerrain, TerrainStore, World};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +32,9 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
                         if let Some(rname) = rv.get("_id").and_then(|v| v.as_str()) {
                             if let Some((rx, ry)) = room_name_to_xy(rname) {
                                 world.meta.insert(rname.to_string(), rx, ry, RoomStatus::Normal);
+                                if let Val::Obj(doc) = Val::from_json(rv) {
+                                    put_room_doc(&mut world, rname, &doc)?;
+                                }
                             }
                         }
                     }
@@ -81,22 +85,11 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
                     }
                 }
                 "users" => {
-                    for uv in data {
-                        let Some(uid) = uv.get("_id").and_then(|v| v.as_str()) else {
-                            continue;
-                        };
-                        let username = uv
-                            .get("username")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(uid)
-                            .to_string();
-                        let cpu = uv.get("cpu").and_then(|v| v.as_f64()).unwrap_or(20.0) as u32;
-                        let mut u = UserState::new(uid.to_string(), username, cpu, world.policy.vclock.now_ms());
-                        u.gcl = uv.get("gcl").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        u.power = uv.get("power").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        u.money = uv.get("money").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        world.users.insert(uid.to_string(), u);
-                    }
+                    let users = data.iter().filter(|u| u.get("_id").is_some()).filter_map(|u| match Val::from_json(u) {
+                        Val::Obj(doc) => Some(Write::Insert(doc)),
+                        _ => None,
+                    });
+                    write(&mut world, "users", users.collect())?;
                 }
                 _ => {}
             }
@@ -104,10 +97,8 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
     }
 
     for (owner, modules) in code {
-        // The database cannot hold these signs in a name.
-        let real_name = |n: String| n.replace("$DOT$", ".").replace("$SLASH$", "/").replace("$BACKSLASH$", "\\");
         let modules: std::collections::HashMap<_, _> =
-            modules.into_iter().map(|(name, module)| (real_name(name), module)).collect();
+            modules.into_iter().map(|(name, module)| (module_name(&name), module)).collect();
         if let Some(user) = world.users.get_mut(&owner) {
             user.code_modules = Arc::new(modules);
         }

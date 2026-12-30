@@ -64,6 +64,7 @@ impl Game {
             shard_name: "shard0".into(),
             timeout: Duration::from_millis(1500),
             heap_limit_mb: 128,
+            semi_space_mb: None,
         });
         Self { world, engine: TickEngine::new(2, None), host }
     }
@@ -420,4 +421,17 @@ fn a_binary_module_arrives_as_bytes() {
     g.world.users.get_mut("alice").unwrap().set_code(modules, 0);
     let out = g.tick().remove("alice").unwrap();
     assert_eq!((lines(&out), out.console_error.clone()), (vec!["true"], None));
+}
+
+/// The second tick reads the flag back from the server, which keeps the players' flags apart.
+#[test]
+fn a_flag_placed_by_code_is_in_game_flags_the_next_tick() {
+    let code = "module.exports.loop = () => {
+        console.log(Object.keys(Game.flags).join());
+        if (Game.time === 1) Game.rooms.E1N1.createFlag(7, 8, 'mine', COLOR_RED, COLOR_BLUE);
+    };";
+    let mut g = Game::new(&[("alice", code), ("bob", code.replace("E1N1", "E2N1").replace("mine", "theirs").as_str())]);
+    g.tick();
+    let out = g.tick();
+    assert_eq!((lines(&out["alice"]), lines(&out["bob"])), (vec!["mine"], vec!["theirs"]));
 }

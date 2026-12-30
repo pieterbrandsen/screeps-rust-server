@@ -374,6 +374,16 @@ pub struct UserState {
     pub notify_prefs: Obj,
     pub skip_ticks_penalty: u32,
     pub auth: UserAuth,
+    /// Expressions to run after the player's own code of the next tick, and whether to hide their result.
+    pub console_commands: Vec<(String, bool)>,
+    /// What was written to the player's memory from outside, which their running bot has yet to be told.
+    pub outside_memory: OutsideMemory,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutsideMemory {
+    pub is_memory_new: bool,
+    pub new_segments: BTreeSet<u8>,
 }
 
 impl UserState {
@@ -404,11 +414,25 @@ impl UserState {
             notify_prefs: Obj::new(),
             skip_ticks_penalty: 0,
             auth: UserAuth::default(),
+            console_commands: Vec::new(),
+            outside_memory: OutsideMemory::default(),
         }
     }
 }
 
 impl UserState {
+    /// Replaces `Memory` from outside the bot.
+    pub fn set_memory(&mut self, memory: JsStr) {
+        self.memory = memory;
+        self.outside_memory.is_memory_new = true;
+    }
+
+    /// Replaces one memory segment from outside the bot.
+    pub fn set_segment(&mut self, id: u8, text: JsStr) {
+        self.segments.insert(id, text);
+        self.outside_memory.new_segments.insert(id);
+    }
+
     /// Replaces the player's code. The timestamp always grows, so a running bot is restarted.
     pub fn set_code(&mut self, modules: HashMap<String, crate::runner::CodeModule>, now_ms: u64) {
         self.code_modules = Arc::new(modules);
@@ -564,6 +588,8 @@ pub struct World {
     pub custom_data: HashMap<String, Val>,
     pub latest_view: Arc<WorldView>,
     pub rooms_dirty: bool,
+    /// Objects changed between two ticks, for the room history: the room, the object's id and what it became.
+    pub outside_changes: Vec<(String, String, Option<DocRef>)>,
 }
 
 impl World {
@@ -593,6 +619,7 @@ impl World {
             custom_data: HashMap::new(),
             latest_view,
             rooms_dirty: true,
+            outside_changes: Vec::new(),
         }
     }
 

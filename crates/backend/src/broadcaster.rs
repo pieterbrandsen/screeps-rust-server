@@ -4,7 +4,7 @@ use crate::sockjs::MAX_WS_QUEUE_BYTES;
 use engine::common::get_diff;
 use engine::doc::DocRef;
 use engine::world::WorldView;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -50,6 +50,9 @@ impl Subscriber {
     }
 }
 
+/// The world map, among the channels a client follows.
+const MAP: &str = "map";
+
 pub struct Broadcaster {
     pub user_room_limit: usize,
     pub socket_update_throttle: u64,
@@ -90,6 +93,20 @@ impl Broadcaster {
         !self.subs.is_empty()
     }
 
+    pub fn user_of(&self, id: u64) -> Option<String> {
+        self.subs.iter().find(|s| s.id == id)?.user_id.clone()
+    }
+
+    /// The rooms a player's clients have open, and whether one has the world map open.
+    pub fn watched_by(&self, user_id: &str) -> (BTreeSet<String>, bool) {
+        let own = || self.subs.iter().filter(|s| s.user_id.as_deref() == Some(user_id));
+        (own().flat_map(|s| s.rooms.iter().cloned()).collect(), own().any(|s| s.own_channels.contains(MAP)))
+    }
+
+    pub fn send_all(&mut self, channel: &str, body: &str) {
+        self.subs.retain(|s| s.send(format!(r#"["{channel}",{body}]"#)));
+    }
+
     fn sub_mut(&mut self, id: u64) -> Option<&mut Subscriber> {
         self.subs.iter_mut().find(|s| s.id == id)
     }
@@ -109,7 +126,11 @@ impl Broadcaster {
         let limit = self.user_room_limit;
         let Some(sub) = self.subs.iter_mut().find(|s| s.id == id) else { return };
         let Some(user_id) = &sub.user_id else { return };
-        if let Some(room) = channel.strip_prefix("room:") {
+        if let Some(owner) = channel.strip_prefix("mapVisual:") {
+            if owner.split('/').next() == Some(user_id) {
+                sub.own_channels.insert(MAP.into());
+            }
+        } else if let Some(room) = channel.strip_prefix("room:") {
             let Some(snap) = view.rooms.get(room) else { return };
             if sub.rooms.len() >= limit || !sub.rooms.insert(room.to_string()) {
                 return;
@@ -132,6 +153,8 @@ impl Broadcaster {
         let Some(sub) = self.sub_mut(id) else { return };
         if let Some(room) = channel.strip_prefix("room:") {
             sub.rooms.remove(room);
+        } else if channel.starts_with("mapVisual:") {
+            sub.own_channels.remove(MAP);
         } else if let Some((_, topic)) = channel.split_once('/') {
             sub.own_channels.remove(topic);
         }
@@ -149,8 +172,8 @@ impl Broadcaster {
         self.subs.retain(|s| !follows(s) || s.send(msg()));
     }
 
-    pub fn send_console(&mut self, user_id: &str, lines: &[(String, bool)], error: Option<&str>) {
-        if !lines.is_empty() {
+    pub fn send_console(&mut self, user_id: &str, lines: &[(String, bool)], results: &[String], error: Option<&str>) {
+        if !lines.is_empty() || !results.is_empty() {
             let mut body = String::from(r#"{"messages":{"log":["#);
             for (i, (line, escape)) in lines.iter().enumerate() {
                 if i > 0 {
@@ -162,7 +185,12 @@ impl Broadcaster {
                     json::write_json_string(&mut body, line);
                 }
             }
-            body.push_str(r#"],"results":[]}}"#);
+            body.push_str(r#"],"results":["#);
+            for (i, result) in results.iter().enumerate() {
+                body.push_str(if i > 0 { "," } else { "" });
+                json::write_json_string(&mut body, &escape_html(result));
+            }
+            body.push_str("]}}");
             self.send_own(user_id, "console", &body);
         }
         if let Some(error) = error {

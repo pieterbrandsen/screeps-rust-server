@@ -57,6 +57,10 @@ pub struct V8TickStats {
     pub first_log: Option<String>,
     /// Console lines of this tick, each with whether the client must escape its HTML.
     pub logs: Vec<(String, bool)>,
+    /// What the player's console commands came to.
+    pub results: Vec<String>,
+    /// The bot asked for a fresh start with `Game.cpu.halt()`.
+    pub halted: bool,
     /// `Memory` as text, only when it changed this tick.
     pub memory: Option<util::jsstr::JsStr>,
     /// Memory segments that changed this tick.
@@ -94,6 +98,10 @@ mod imp {
         static TL_TERRAIN: RefCell<Arc<PfTerrain>> = RefCell::new(Arc::new(PfTerrain::new()));
     }
 
+    pub fn flags_with_semi_space(mb: usize) -> String {
+        format!("--max-semi-space-size={mb} --no-lazy --wasm-max-mem-pages=4096")
+    }
+
     /// Call this on the main thread before it starts others: only threads that come after it may
     /// touch V8's code pages, on processors that guard those.
     pub fn init_v8(platform_threads: u32) {
@@ -102,7 +110,7 @@ mod imp {
             std::env::set_var("TZ", "UTC");
             // Apply GC flags matching V8RuntimeConfig defaults before V8::initialize().
             let flags = std::env::var("KREBS_V8_FLAGS")
-                .unwrap_or_else(|_| "--max-semi-space-size=16 --no-lazy --wasm-max-mem-pages=4096".to_string());
+                .unwrap_or_else(|_| flags_with_semi_space(16));
             v8::V8::set_flags_from_string(&flags);
             // V8 13.0 leaves the stop check out of an endless loop that has a short loop inside it,
             // so such a bot could never be stopped.
@@ -821,6 +829,9 @@ mod imp {
                     stats.logs.push((message.to_string(), escape.as_bool() != Some(false)));
                 }
             }
+            let results = parsed.get("results").and_then(|v| v.as_arr()).into_iter().flatten();
+            stats.results = results.filter_map(|r| r.as_str().map(String::from)).collect();
+            stats.halted = parsed.get("halted").and_then(|v| v.as_bool()) == Some(true);
             for (id, text) in parsed.get("segments").and_then(|v| v.as_obj()).into_iter().flatten() {
                 if let (Ok(id @ 0..=99), Some(text)) = (id.parse::<u8>(), text.as_str()) {
                     stats.segments.push((id, JsStr::from_utf8(text)));
@@ -976,6 +987,31 @@ mod imp {
         out.push_str(&format!(r#"{{"novice":{{{novice}}},"respawn":{{{respawn}}},"closed":{{{closed}}}}}"#));
     }
 
+    /// Console commands, and memory that was written from outside since the bot's last tick.
+    fn write_outside_json(u: &engine::world::UserState, out: &mut String) {
+        if !u.console_commands.is_empty() {
+            out.push_str(r#","consoleCommands":["#);
+            for (i, (expression, hidden)) in u.console_commands.iter().enumerate() {
+                out.push_str(if i > 0 { r#",{"expression":"# } else { r#"{"expression":"# });
+                json::write_json_string(out, expression);
+                out.push_str(&format!(r#","hidden":{hidden}}}"#));
+            }
+            out.push(']');
+        }
+        if u.outside_memory.is_memory_new {
+            out.push_str(r#","outsideMemory":"#);
+            json::write_json_utf16(out, &u.memory.to_utf16_vec());
+        }
+        if !u.outside_memory.new_segments.is_empty() {
+            out.push_str(r#","outsideSegments":{"#);
+            for (i, id) in u.outside_memory.new_segments.iter().enumerate() {
+                out.push_str(&format!(r#"{}"{id}":"#, if i > 0 { "," } else { "" }));
+                json::write_json_utf16(out, &u.segments.get(id).map(JsStr::to_utf16_vec).unwrap_or_default());
+            }
+            out.push('}');
+        }
+    }
+
     pub fn build_runtime_data_json(world: &World, user_id: &str) -> String {
         let u = world.users.get(user_id);
         let (username, cpu, cpu_avail, gcl, power, money) = match u {
@@ -1070,6 +1106,9 @@ mod imp {
         }
         out.push_str(r#"},"roomHistory":{},"roomStatusData":"#);
         write_room_status_json(world, &mut out);
+        if let Some(u) = u {
+            write_outside_json(u, &mut out);
+        }
         out.push('}');
         out
     }
@@ -1120,4 +1159,4 @@ mod imp {
 }
 
 #[cfg(feature = "v8-runtime")]
-pub use imp::{build_runtime_data_json, init_v8, read_run, BotStart, StopHandle, V8BotRunner, WorldFacts};
+pub use imp::{flags_with_semi_space, build_runtime_data_json, init_v8, read_run, BotStart, StopHandle, V8BotRunner, WorldFacts};

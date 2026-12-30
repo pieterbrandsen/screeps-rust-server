@@ -190,7 +190,7 @@ fn a_killed_server_goes_on_from_its_last_save() {
     let server = Server::start(&dir.0, 0);
     wait_for("some ticks", || (server.time() > 50).then_some(()));
     let asked_at = server.time();
-    assert_eq!(server.console("system.save()").unwrap(), "true");
+    assert_eq!(server.console("system.save()").unwrap(), "OK");
     wait_for("the save", || dir.0.join("data/world.bin").exists().then_some(()));
     drop(server);
 

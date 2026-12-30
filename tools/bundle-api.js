@@ -212,10 +212,14 @@ module.exports = {
         return bytes;
     },
     evalCode(moduleObject, globals, returnResult) {
+        if (returnResult) {
+            // A console command: the text of its value is the answer, as in the official driver.
+            const command = '(function(code,module,exports) { return "" + eval(code); })';
+            return __krebs_eval_code(command, moduleObject.name).call(globals, moduleObject.code, moduleObject, moduleObject.exports);
+        }
         const wrapper = '(function __module(module,exports){ ' + moduleObject.code + '\\n})';
         const fn = __krebs_eval_code(wrapper, moduleObject.name || 'main');
-        const res = fn.call(globals, moduleObject, moduleObject.exports);
-        return returnResult ? res : undefined;
+        fn.call(globals, moduleObject, moduleObject.exports);
     }
 };
 `;
@@ -474,10 +478,12 @@ globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
         if (_unsavedMemoryStr !== undefined) _savedMemoryStr = _unsavedMemoryStr;
         for (const id in _unsavedSegments) _savedSegments[id] = _unsavedSegments[id];
     }
-    _userMemoryStr = _savedMemoryStr;
-    _unsavedMemoryStr = _unsavedSegments = undefined;
     const t0 = __krebs_cpu_ns();
     const data = typeof dataInput === 'string' ? _origJsonParse(dataInput) : dataInput;
+    if (data.outsideMemory !== undefined) _savedMemoryStr = data.outsideMemory || '{}';
+    for (const id in data.outsideSegments) _savedSegments[id] = data.outsideSegments[id];
+    _userMemoryStr = _savedMemoryStr;
+    _unsavedMemoryStr = _unsavedSegments = undefined;
     const tParse = __krebs_cpu_ns();
 
     data.userCode = _userCode;
@@ -486,7 +492,7 @@ globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
     data.accessibleRooms = _accessibleRoomsJson;
     data.staticTerrainData = _staticTerrain;
     data.customObjectPrototypes = _emptyArr;
-    data.consoleCommands = _emptyArr;
+    data.consoleCommands = data.consoleCommands || _emptyArr;
     data.userMemory = { data: _userMemoryStr };
     // Derive userObjects from roomObjects once in JS instead of duplicating JSON on the wire.
     const uId = data.user._id;
@@ -513,10 +519,12 @@ globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
         setActiveForeignSegment: { value: _noop },
     });
 
+    let halted = false;
+    const cpuHalt = () => { halted = true; throw new Error('CPU halted'); };
     let startLoopNs = 0;
     const getUsedCpu = () => ((__krebs_cpu_ns() - startLoopNs) / 1e6) + intents.cpu;
     const fc = _fakeConsole.makeConsole(data.user._id, fn => fn);
-    _game.init(globalThis, _userCode, data, intents, rawMemory, fc, _emptyArr, data.cpu, getUsedCpu, _noop, undefined, _heapStatsFn, _noop);
+    _game.init(globalThis, _userCode, data, intents, rawMemory, fc, data.consoleCommands, data.cpu, getUsedCpu, _noop, undefined, _heapStatsFn, cpuHalt);
     if (globalThis.Game && !globalThis.Game.shard) {
         globalThis.Game.shard = _shardObj;
     }
@@ -531,6 +539,7 @@ globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
         errStr = (e && e.stack) ? String(e.stack) : String(e);
     }
     const tLoop = __krebs_cpu_ns();
+    if (halted) return '{"halted":true}';
 
     try {
         const next = rawMemory._parsed ? _origJsonStringify(rawMemory._parsed) : data.userMemory.data;
@@ -555,6 +564,7 @@ globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
         logCount: msgs.length,
         firstLog: msgs.length > 0 ? String(msgs[0].message).slice(0, 1000) : null,
         logs: _logLines(msgs),
+        results: _fakeConsole.getCommandResults(data.user._id).map(r => r.slice(0, LOG_CHARS_LIMIT)),
         segments,
         nsParse: tParse - t0,
         nsSetup: tSetup - tParse,

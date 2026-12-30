@@ -2,9 +2,10 @@
 //! `market`, `power-creeps`, `leaderboard`, `badge`, `user-messages`, `/api/version`).
 
 use crate::http::{HttpRequest, HttpResponse};
+use crate::map_png;
+use engine::common::{get_room_name_from_xy, room_name_to_xy};
 use engine::world::World;
 use util::json;
-use util::png;
 
 pub const API_VERSION: u32 = 1;
 
@@ -20,22 +21,6 @@ pub fn handle_common_routes_with_shards(
     shards: &[String],
 ) -> Option<HttpResponse> {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/version") => {
-            let mut s_list = String::from("[");
-            for (i, s) in shards.iter().enumerate() {
-                if i > 0 {
-                    s_list.push(',');
-                }
-                json::write_json_string(&mut s_list, s);
-            }
-            s_list.push(']');
-            Some(HttpResponse::json(
-                200,
-                format!(
-                    r#"{{"ok":1,"protocol":14,"useNativeAuth":false,"serverData":{{"shards":{s_list},"welcomeText":"krebs-rs"}}}}"#
-                ),
-            ))
-        }
         ("GET", "/api/game/shards/info") => {
             let mut arr = String::from("[");
             let gt = world.game_time();
@@ -88,26 +73,22 @@ pub fn handle_common_routes_with_shards(
             ))
         }
         ("GET", p) if p.starts_with("/assets/map/") && p.ends_with(".png") => {
-            let room = p
-                .trim_start_matches("/assets/map/")
-                .trim_end_matches(".png");
-            let Some(t) = world.terrain.get(room) else {
-                return Some(HttpResponse::json(404, r#"{"error":"room not found"}"#));
-            };
-            let mut rgba = vec![0u8; 50 * 50 * 4];
-            for y in 0..50usize {
-                for x in 0..50usize {
-                    let off = (y * 50 + x) * 4;
-                    let color: [u8; 4] = match t.at(x, y) & 3 {
-                        1 => [20, 20, 20, 255],   // wall
-                        2 => [45, 70, 35, 255],   // swamp
-                        3 => [15, 25, 15, 255],   // wall+swamp
-                        _ => [60, 60, 60, 255],   // plain
+            let name = p.trim_start_matches("/assets/map/").trim_end_matches(".png");
+            let bytes = match name.strip_prefix("zoom2/") {
+                Some(corner) => {
+                    let Some((x0, y0)) = room_name_to_xy(corner) else {
+                        return Some(HttpResponse::json(404, r#"{"error":"room not found"}"#));
                     };
-                    rgba[off..off + 4].copy_from_slice(&color);
+                    let room = |x, y| get_room_name_from_xy(x0 + x as i32, y0 + y as i32);
+                    map_png::block(|x, y| world.terrain.get(&room(x, y)).map(|t| &**t))
                 }
-            }
-            let bytes = png::encode_rgba(50, 50, &rgba);
+                None => {
+                    let Some(t) = world.terrain.get(name) else {
+                        return Some(HttpResponse::json(404, r#"{"error":"room not found"}"#));
+                    };
+                    map_png::room(t)
+                }
+            };
             Some(HttpResponse::text(200, "image/png", bytes))
         }
         _ => None,

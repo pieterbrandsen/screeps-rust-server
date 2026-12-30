@@ -43,9 +43,12 @@ pub fn save_run(world: &mut World, out: &RunOutput) {
     let Some(user) = world.users.get_mut(&out.user_id) else {
         return;
     };
+    // A command gets one try, also when it is what broke the tick.
+    user.console_commands.clear();
     if out.wall_reset || out.total_error {
         return;
     }
+    user.outside_memory = Default::default();
     if let Some(mem) = &out.memory {
         user.memory = mem.clone();
     }
