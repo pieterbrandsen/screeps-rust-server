@@ -53,6 +53,7 @@ impl Bots {
             heap_limit_mb: cfg.heap_mb,
             semi_space_mb: cfg.semi_space_mb,
         });
+        js.check().map_err(|e| format!("no bot can run with {}: {e}", cfg.api_bundle))?;
         Ok(Self { js })
     }
 
