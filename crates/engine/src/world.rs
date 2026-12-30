@@ -261,8 +261,119 @@ pub struct RoomSnapshot {
     pub map_view: Option<Arc<str>>,
     pub controller_user: Option<String>,
     pub controller_level: u8,
+    /// Earliest tick at which any object in this room can mutate without intents
+    /// (`0` = ticks every tick, `u64::MAX` = permanently static without intents).
+    pub next_wake_tick: u64,
     pub last_active: u64,
     blob: OnceLock<Arc<RoomBlob>>,
+}
+
+/// Computes the earliest tick at which any object in `objects` can mutate without intents.
+/// Matches the exact rules of `processor::room_tick` conservatively.
+pub fn compute_next_wake_tick(objects: &[DocRef]) -> u64 {
+    let mut wake = u64::MAX;
+    for d in objects {
+        if let Some(v) = d.get("actionLog") {
+            if !matches!(v, Val::Null | Val::Bool(false)) {
+                return 0;
+            }
+        }
+        if let Some(dmg) = d.get("_damageToApply").and_then(Val::as_f64) {
+            if dmg > 0.0 {
+                return 0;
+            }
+        }
+        if let Some(heal) = d.get("_healToApply").and_then(Val::as_f64) {
+            if heal > 0.0 {
+                return 0;
+            }
+        }
+        let Some(t) = d.get("type").and_then(Val::as_str) else {
+            return 0;
+        };
+        match t {
+            "creep" => {
+                if matches!(d.get("spawning"), Some(Val::Bool(true) | Val::Obj(_))) {
+                    return 0;
+                }
+                if let Some(f) = d.get("fatigue").and_then(Val::as_f64) {
+                    if f.is_finite() && f > 0.0 {
+                        return 0;
+                    }
+                }
+                if let Some(age) = d.get("ageTime").and_then(Val::as_f64) {
+                    if age.is_finite() && age > 0.0 {
+                        wake = wake.min(age as u64);
+                    }
+                }
+            }
+            "source" => {
+                if let Some(nr) = d.get("nextRegenerationTime").and_then(Val::as_f64) {
+                    if nr.is_finite() && nr > 0.0 {
+                        wake = wake.min(nr as u64);
+                    }
+                }
+            }
+            "spawn" => {
+                if matches!(d.get("spawning"), Some(Val::Bool(true) | Val::Obj(_))) {
+                    return 0;
+                }
+                let energy = d
+                    .get("store")
+                    .and_then(Val::as_obj)
+                    .and_then(|s| s.get("energy"))
+                    .and_then(Val::as_f64)
+                    .unwrap_or(0.0);
+                if energy < crate::constants::SPAWN_ENERGY_START {
+                    return 0;
+                }
+            }
+            "controller" => {
+                let has_user = match d.get("user") {
+                    Some(Val::Str(s)) => !s.is_empty(),
+                    Some(Val::Null | Val::Bool(false)) | None => false,
+                    _ => true,
+                };
+                if has_user {
+                    if let Some(dt) = d.get("downgradeTime").and_then(Val::as_f64) {
+                        if dt.is_finite() && dt > 0.0 {
+                            wake = wake.min(dt as u64);
+                        }
+                    }
+                } else if matches!(d.get("reservation"), Some(Val::Obj(_))) {
+                    return 0;
+                }
+            }
+            "link" => {
+                if let Some(cd) = d.get("cooldown").and_then(Val::as_f64) {
+                    if cd > 0.0 {
+                        return 0;
+                    }
+                }
+            }
+            "tombstone" | "ruin" => {
+                let dt = d.get("deathTime").and_then(Val::as_f64).unwrap_or(0.0);
+                wake = wake.min(if dt.is_finite() && dt > 0.0 { dt as u64 } else { 0 });
+            }
+            "road" | "container" => {
+                let nd = d.get("nextDecayTime").and_then(Val::as_f64).unwrap_or(0.0);
+                wake = wake.min(if nd.is_finite() && nd > 0.0 { nd as u64 } else { 0 });
+            }
+            "keeperLair" => {
+                if let Some(nst) = d.get("nextSpawnTime").and_then(Val::as_f64) {
+                    if nst.is_finite() && nst > 0.0 {
+                        wake = wake.min(nst as u64);
+                    }
+                }
+            }
+            "energy" => return 0,
+            "mineral" | "constructedWall" | "rampart" | "storage" | "terminal" | "extension"
+            | "tower" | "lab" | "factory" | "powerSpawn" | "nuker" | "observer" | "portal"
+            | "deposit" | "constructionSite" => {}
+            _ => return 0,
+        }
+    }
+    wake
 }
 
 impl RoomSnapshot {
@@ -279,6 +390,7 @@ impl RoomSnapshot {
                 break;
             }
         }
+        let next_wake_tick = compute_next_wake_tick(&objects);
         Self {
             name,
             objects,
@@ -287,6 +399,7 @@ impl RoomSnapshot {
             map_view: None,
             controller_user,
             controller_level,
+            next_wake_tick,
             last_active: 0,
             blob: OnceLock::new(),
         }
@@ -484,7 +597,7 @@ pub enum Command {
 #[derive(Debug)]
 pub struct WorldView {
     pub game_time: u64,
-    pub rooms: HashMap<String, Arc<RoomSnapshot>>,
+    pub rooms: Arc<HashMap<String, Arc<RoomSnapshot>>>,
     pub users: HashMap<String, Arc<UserPublicView>>,
     pub market_orders: Arc<Vec<DocRef>>,
 }
@@ -518,6 +631,7 @@ pub struct World {
     pub mods: Vec<String>,
     pub custom_data: HashMap<String, Val>,
     pub latest_view: Arc<WorldView>,
+    pub rooms_dirty: bool,
 }
 
 impl World {
@@ -526,7 +640,7 @@ impl World {
         let meta = RoomsMeta::new(-10, 10, -10, 10, policy.wide_coords);
         let latest_view = Arc::new(WorldView {
             game_time: policy.vclock.game_time,
-            rooms: HashMap::new(),
+            rooms: Arc::new(HashMap::new()),
             users: HashMap::new(),
             market_orders: Arc::new(Vec::new()),
         });
@@ -544,6 +658,7 @@ impl World {
             mods: Vec::new(),
             custom_data: HashMap::new(),
             latest_view,
+            rooms_dirty: true,
         }
     }
 
@@ -570,9 +685,15 @@ impl World {
                 }),
             );
         }
+        let rooms = if self.rooms_dirty || self.latest_view.rooms.len() != self.rooms.len() {
+            self.rooms_dirty = false;
+            Arc::new(self.rooms.clone())
+        } else {
+            self.latest_view.rooms.clone()
+        };
         let view = Arc::new(WorldView {
             game_time: self.game_time(),
-            rooms: self.rooms.clone(),
+            rooms,
             users,
             market_orders: Arc::new(self.market.orders.clone()),
         });

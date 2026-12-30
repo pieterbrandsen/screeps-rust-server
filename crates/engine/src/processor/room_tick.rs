@@ -44,119 +44,6 @@ pub struct P3RoomResult {
     pub unchanged: bool,
 }
 
-/// Conservative zero-alloc check: returns `true` only when no object in `prev`
-/// can mutate on `game_time` (assuming `intents` is empty).
-fn room_can_skip_p3(prev: &RoomSnapshot, game_time: u64) -> bool {
-    let gt = game_time as f64;
-    for d in &prev.objects {
-        // Stale actionLog or pending deferred damage/heal must be cleared/applied.
-        if let Some(v) = d.get("actionLog") {
-            if !matches!(v, Val::Null | Val::Bool(false)) {
-                return false;
-            }
-        }
-        if let Some(dmg) = d.get("_damageToApply").and_then(Val::as_f64) {
-            if dmg > 0.0 {
-                return false;
-            }
-        }
-        if let Some(heal) = d.get("_healToApply").and_then(Val::as_f64) {
-            if heal > 0.0 {
-                return false;
-            }
-        }
-        let Some(t) = d.get("type").and_then(Val::as_str) else {
-            return false;
-        };
-        match t {
-            "creep" => {
-                if matches!(d.get("spawning"), Some(Val::Bool(true) | Val::Obj(_))) {
-                    return false;
-                }
-                if let Some(age) = d.get("ageTime").and_then(Val::as_f64) {
-                    if age.is_finite() && age <= gt {
-                        return false;
-                    }
-                }
-                if let Some(f) = d.get("fatigue").and_then(Val::as_f64) {
-                    if f.is_finite() && f > 0.0 {
-                        return false;
-                    }
-                }
-            }
-            "source" => {
-                if let Some(nr) = d.get("nextRegenerationTime").and_then(Val::as_f64) {
-                    if nr.is_finite() && nr <= gt {
-                        return false;
-                    }
-                }
-            }
-            "spawn" => {
-                if matches!(d.get("spawning"), Some(Val::Bool(true) | Val::Obj(_))) {
-                    return false;
-                }
-                let energy = d
-                    .get("store")
-                    .and_then(Val::as_obj)
-                    .and_then(|s| s.get("energy"))
-                    .and_then(Val::as_f64)
-                    .unwrap_or(0.0);
-                if energy < SPAWN_ENERGY_START {
-                    return false;
-                }
-            }
-            "controller" => {
-                let has_user = match d.get("user") {
-                    Some(Val::Str(s)) => !s.is_empty(),
-                    Some(Val::Null | Val::Bool(false)) | None => false,
-                    _ => true,
-                };
-                if has_user {
-                    if let Some(dt) = d.get("downgradeTime").and_then(Val::as_f64) {
-                        if dt.is_finite() && dt <= gt {
-                            return false;
-                        }
-                    }
-                } else if matches!(d.get("reservation"), Some(Val::Obj(_))) {
-                    return false;
-                }
-            }
-            "link" => {
-                if let Some(cd) = d.get("cooldown").and_then(Val::as_f64) {
-                    if cd > 0.0 {
-                        return false;
-                    }
-                }
-            }
-            "tombstone" | "ruin" => {
-                let dt = d.get("deathTime").and_then(Val::as_f64).unwrap_or(0.0);
-                if dt <= gt {
-                    return false;
-                }
-            }
-            "road" | "container" => {
-                let nd = d.get("nextDecayTime").and_then(Val::as_f64).unwrap_or(0.0);
-                if nd <= gt {
-                    return false;
-                }
-            }
-            "keeperLair" => {
-                if let Some(nst) = d.get("nextSpawnTime").and_then(Val::as_f64) {
-                    if nst.is_finite() && nst <= gt {
-                        return false;
-                    }
-                }
-            }
-            "energy" => return false,
-            "mineral" | "constructedWall" | "rampart" | "storage" | "terminal" | "extension"
-            | "tower" | "lab" | "factory" | "powerSpawn" | "nuker" | "observer" | "portal"
-            | "deposit" | "constructionSite" => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
 /// Processes a single active room inside P3 (thread-safe; `!Send` live heap stays local).
 pub fn process_room_m1(
     prev: &Arc<RoomSnapshot>,
@@ -166,7 +53,8 @@ pub fn process_room_m1(
     game_time: u64,
     hooks: &ProcessorHooks,
 ) -> P3RoomResult {
-    if intents.is_empty() && room_can_skip_p3(prev, game_time) {
+    // O(1) skip: `prev.next_wake_tick` is precomputed once on `RoomSnapshot::new`.
+    if intents.is_empty() && game_time < prev.next_wake_tick {
         return P3RoomResult {
             outcome: RoomOutcome {
                 room: prev.name.clone(),
@@ -1829,25 +1717,24 @@ mod tests {
         s.set(atom!("type"), Val::str("source"));
         s.set(atom!("nextRegenerationTime"), Val::Num(500.0));
         let idle = RoomSnapshot::new("W0N0".into(), vec![Doc::new(1, s.clone())]);
-        assert!(room_can_skip_p3(&idle, 100));
-        assert!(!room_can_skip_p3(&idle, 500));
+        assert_eq!(idle.next_wake_tick, 500);
 
         let mut e = Obj::new();
         e.set(atom!("_id"), Val::str("e1"));
         e.set(atom!("type"), Val::str("energy"));
         let with_energy = RoomSnapshot::new("W0N0".into(), vec![Doc::new(2, e)]);
-        assert!(!room_can_skip_p3(&with_energy, 100));
+        assert_eq!(with_energy.next_wake_tick, 0);
 
         let mut al = Obj::new();
         al.set(atom!("move"), Val::Obj(Obj::new()));
         s.set(atom!("actionLog"), Val::Obj(al));
         let with_action_log = RoomSnapshot::new("W0N0".into(), vec![Doc::new(3, s)]);
-        assert!(!room_can_skip_p3(&with_action_log, 100));
+        assert_eq!(with_action_log.next_wake_tick, 0);
 
         let mut u = Obj::new();
         u.set(atom!("_id"), Val::str("u1"));
         u.set(atom!("type"), Val::str("customModObj"));
         let with_unknown = RoomSnapshot::new("W0N0".into(), vec![Doc::new(4, u)]);
-        assert!(!room_can_skip_p3(&with_unknown, 100));
+        assert_eq!(with_unknown.next_wake_tick, 0);
     }
 }

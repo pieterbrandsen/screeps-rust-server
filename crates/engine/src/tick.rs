@@ -163,9 +163,16 @@ impl TickEngine {
             }
         }
 
-        // Mark rooms with player presence as active (avoids O(total_rooms) scan every tick).
+        // Mark rooms with player presence as active only when they have intents or a due timer (O(1)).
         for rooms_set in world.index.presence.values() {
             for name in rooms_set {
+                if !room_intents.contains_key(name) {
+                    if let Some(snap) = world.rooms.get(name) {
+                        if game_time < snap.next_wake_tick {
+                            continue;
+                        }
+                    }
+                }
                 if let Some(ridx) = world.meta.index_of(name) {
                     world.active.insert(ridx);
                 }
@@ -356,6 +363,7 @@ impl TickEngine {
             let mut snap = RoomSnapshot::new(room_name.clone(), docs);
             snap.last_active = game_time;
             world.rooms.insert(room_name, Arc::new(snap));
+            world.rooms_dirty = true;
             world.access.dirty = true;
         }
 
