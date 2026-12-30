@@ -9,6 +9,7 @@ use crate::hooks::{EngineHooks, HistoryChunk, ProcessorHooks};
 use crate::intents::TypedIntent;
 use crate::processor::hot_room::{HotRoomResult, HotRoomState};
 use crate::processor::room_orders::PlayerOrders;
+use crate::processor::global::LateChange;
 use crate::processor::room_tick::{process_room_m1, RoomIntents};
 use crate::processor::scope::{Around, Effects};
 use crate::runner::{make, RunJob, RunOutput};
@@ -97,7 +98,10 @@ impl TickEngine {
             base,
             timestamp_ms: 0,
             first,
-            start: world.rooms.get(room).map_or_else(Vec::new, |r| r.objects.clone()),
+            start: match world.rooms_before.get(room) {
+                Some(objects) => objects.clone(),
+                None => world.rooms.get(room).map_or_else(Vec::new, |r| r.objects.clone()),
+            },
             ticks: Vec::new(),
         })
     }
@@ -108,6 +112,21 @@ impl TickEngine {
         for room in rooms {
             self.history_of(world, room, tick);
         }
+    }
+
+    /// Makes sure that the history of this tick begins with the room as it is before something new comes in.
+    fn start_history(&mut self, world: &World, room: &str, tick: u64) {
+        if self.engine_hooks.history_buffered.is_some() {
+            self.history_of(world, room, tick);
+        }
+    }
+
+    /// Adds what a step changed in rooms that are already installed.
+    fn record_late(&mut self, world: &mut World, tick: u64, changes: Vec<LateChange>) {
+        for (room, id, object) in changes {
+            self.record_history(world, &room, tick, vec![(id, object)]);
+        }
+        world.rooms_before.clear();
     }
 
     /// Adds what changed in a room to its history of this tick.
@@ -162,9 +181,8 @@ impl TickEngine {
         if self.engine_hooks.history_buffered.is_some() {
             self.history_from.get_or_insert(game_time);
         }
-        for (room, id, object) in std::mem::take(&mut world.outside_changes) {
-            self.record_history(world, &room, game_time, vec![(id, object)]);
-        }
+        let outside = std::mem::take(&mut world.outside_changes);
+        self.record_late(world, game_time, outside);
 
         // P1: Parallel runner execution.
         let t_p1 = util::sys::thread_cpu_time_ns();
@@ -231,7 +249,7 @@ impl TickEngine {
             // Route object intents to their owning room. A player's code can hand in any order it
             // likes, so an order for another player's object is dropped here.
             let mut owners: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
-            for (obj_id, obj_map) in &out.intents.objects {
+            for (obj_id, obj_map) in out.intents.objects.iter() {
                 if let Some(room_name) = world.index.object_room.get(obj_id) {
                     let room_owners = owners.entry(room_name.as_str()).or_insert_with(|| {
                         let objects = world.rooms.get(room_name).map_or(&[][..], |s| &s.objects);
@@ -246,8 +264,7 @@ impl TickEngine {
                     let entry = room_intents
                         .entry(room_name.clone())
                         .or_default()
-                        .entry(obj_id.clone())
-                        .or_default();
+                        .of(obj_id);
                     for (k, v) in obj_map {
                         entry.insert(k.clone(), v.clone());
                     }
@@ -382,7 +399,7 @@ impl TickEngine {
         let intents_ref = &room_intents;
         let hooks_ref = &self.processor_hooks;
         let orders_ref = &room_orders;
-        let empty_intents = RoomIntents::new();
+        let empty_intents = RoomIntents::default();
 
         let run_p3_room = |rname: &String| {
             let snap = rooms_ref.get(rname).unwrap();
@@ -460,6 +477,9 @@ impl TickEngine {
             let mut docs: Vec<DocRef> = res.surviving_docs;
             let mut elsewhere: HashMap<String, Vec<DocRef>> = HashMap::new();
             let mut changes: Vec<(String, Option<DocRef>)> = Vec::new();
+            // The official server saves a new object after it recorded the room, so the next tick shows it first.
+            let mut born: Vec<LateChange> = Vec::new();
+            let before_births = (!res.pending_inserts.is_empty()).then(|| docs.clone());
             for mut ins in res.pending_inserts {
                 let id = world.ids.next_id();
                 let seq = world.ids.next_seq();
@@ -474,7 +494,7 @@ impl TickEngine {
                     continue;
                 }
                 world.index.object_room.insert(id.to_string(), room);
-                changes.push((id.to_string(), Some(doc.clone())));
+                born.push((room_name.clone(), id.to_string(), Some(doc.clone())));
                 docs.push(doc);
             }
             for d in &res.outcome.updated_docs {
@@ -489,10 +509,15 @@ impl TickEngine {
             }
             changes.extend(res.outcome.removed_ids.iter().map(|id| (id.clone(), None)));
             self.record_history(world, &room_name, game_time, changes);
+            if let Some(objects) = before_births {
+                self.start_history(world, &room_name, game_time);
+                world.rooms_before.insert(room_name.clone(), objects);
+            }
             let mut snap = RoomSnapshot::new(room_name, docs);
             snap.last_active = game_time;
             snap.event_log = res.event_log;
             world.install_room(Arc::new(snap));
+            self.record_late(world, game_time + 1, born);
             if let Some(room) = quiet_room {
                 world.settle_room(&room);
             }
@@ -507,12 +532,14 @@ impl TickEngine {
             for doc in &new {
                 world.index.object_room.insert(doc.id().unwrap_or_default().to_string(), room.clone());
             }
-            let changes = new.iter().map(|d| (d.id().unwrap_or_default().to_string(), Some(d.clone()))).collect();
-            self.record_history(world, &room, game_time, changes);
+            let born = new.iter().map(|d| (room.clone(), d.id().unwrap_or_default().to_string(), Some(d.clone()))).collect();
+            self.start_history(world, &room, game_time);
+            world.remember_room(&room);
             let mut snap = RoomSnapshot::new(room, prev.objects.iter().cloned().chain(new).collect());
             snap.last_active = prev.last_active;
             snap.event_log = prev.event_log.clone();
             world.install_room(Arc::new(snap));
+            self.record_late(world, game_time + 1, born);
         }
 
         let p4_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p4);
@@ -525,9 +552,8 @@ impl TickEngine {
             self.record_quiet_rooms(world, game_time);
         }
         // The history shows these with the next tick, when players see them too.
-        for (room, id, doc) in crate::processor::global::process_global(world, &global_intents, game_time) {
-            self.record_history(world, &room, game_time + 1, vec![(id, doc)]);
-        }
+        let late = crate::processor::global::process_global(world, &global_intents, game_time);
+        self.record_late(world, game_time + 1, late);
         world.active.clear();
         let p5_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p5);
 
@@ -535,9 +561,8 @@ impl TickEngine {
         let t_p6 = util::sys::thread_cpu_time_ns();
         world.policy.vclock.advance();
         let next_tick = world.game_time();
-        for (room, id, doc) in crate::cron::cronjobs::run_all(world, next_tick) {
-            self.record_history(world, &room, next_tick, vec![(id, doc)]);
-        }
+        let late = crate::cron::cronjobs::run_all(world, next_tick);
+        self.record_late(world, next_tick, late);
         if world.access.dirty || next_tick.saturating_sub(world.access.built_at) >= 21 {
             world.access.accessible_rooms.clear();
             for (rname, snap) in &world.rooms {
@@ -598,8 +623,7 @@ impl TickEngine {
 }
 
 fn merge_typed_into_room_intents(ri: &mut RoomIntents, ti: &TypedIntent) {
-    let actor = ti.actor_id().as_str().to_string();
-    let entry = ri.entry(actor).or_default();
+    let entry = ri.of(ti.actor_id().as_str());
     let mut payload = Obj::new();
     match ti {
         TypedIntent::Move { direction, .. } => {
@@ -785,8 +809,7 @@ mod tests {
                 );
                 intents
                     .objects
-                    .entry(spawn_id)
-                    .or_default()
+                    .of(&spawn_id)
                     .insert("createCreep".into(), cc);
             }
 
@@ -849,13 +872,13 @@ mod tests {
                     if d_src <= 1 {
                         let mut h = Obj::new();
                         h.set(atom!("id"), Val::str(source_id.as_str()));
-                        intents.objects.entry(cid).or_default().insert("harvest".into(), h);
+                        intents.objects.of(&cid).insert("harvest".into(), h);
                     } else {
                         let dir = pf_step_dir(cx, cy, source_pos.0, source_pos.1, 1);
                         if dir > 0 {
                             let mut m = Obj::new();
                             m.set(atom!("direction"), Val::Num(dir as f64));
-                            intents.objects.entry(cid).or_default().insert("move".into(), m);
+                            intents.objects.of(&cid).insert("move".into(), m);
                         }
                     }
                 } else if d_ctrl <= 3 {
@@ -863,15 +886,14 @@ mod tests {
                     u.set(atom!("id"), Val::str(ctrl_id.as_str()));
                     intents
                         .objects
-                        .entry(cid)
-                        .or_default()
+                        .of(&cid)
                         .insert("upgradeController".into(), u);
                 } else {
                     let dir = pf_step_dir(cx, cy, c_pos.0, c_pos.1, 3);
                     if dir > 0 {
                         let mut m = Obj::new();
                         m.set(atom!("direction"), Val::Num(dir as f64));
-                        intents.objects.entry(cid).or_default().insert("move".into(), m);
+                        intents.objects.of(&cid).insert("move".into(), m);
                     }
                 }
             }
@@ -1003,7 +1025,7 @@ mod tests {
             wd.set(atom!("amount"), Val::Num(50.0));
             let mut mv = Obj::new();
             mv.set(atom!("direction"), Val::Num(3.0));
-            let cm = intents.objects.entry(creep_id.into()).or_default();
+            let cm = intents.objects.of(creep_id);
             cm.insert("withdraw".into(), wd);
             cm.insert("move".into(), mv);
             RunOutput {

@@ -6,7 +6,7 @@ use crate::constants::{EFFECT_COLLAPSE_TIMER, EFFECT_INVULNERABILITY, INVADER_CO
 use crate::doc::{DocRef, Obj, Val};
 use crate::ids::IdGen;
 use crate::policy::Policy;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -657,6 +657,8 @@ pub struct World {
     pub rooms_dirty: bool,
     /// Objects changed between two ticks, for the room history: the room, the object's id and what it became.
     pub outside_changes: Vec<(String, String, Option<DocRef>)>,
+    /// The objects of rooms before a change that the room history has yet to record.
+    pub rooms_before: BTreeMap<String, Vec<DocRef>>,
 }
 
 impl World {
@@ -687,11 +689,20 @@ impl World {
             latest_view,
             rooms_dirty: true,
             outside_changes: Vec::new(),
+            rooms_before: BTreeMap::new(),
         }
     }
 
     pub fn game_time(&self) -> u64 {
         self.policy.vclock.game_time
+    }
+
+    /// Keeps the objects of a room as they are now, for a history that starts with the change that follows.
+    pub fn remember_room(&mut self, name: &str) {
+        if !self.rooms_before.contains_key(name) {
+            let objects = self.rooms.get(name).map_or_else(Vec::new, |r| r.objects.clone());
+            self.rooms_before.insert(name.to_string(), objects);
+        }
     }
 
     /// Notes that a tick without orders changed nothing in this room, which sleeps until its next timer.

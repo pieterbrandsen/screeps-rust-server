@@ -68,8 +68,7 @@ impl NativeBot for StarterNativeBot {
                     );
                     intents
                         .objects
-                        .entry(sid)
-                        .or_default()
+                        .of(&sid)
                         .insert("createCreep".into(), cc);
                 }
             }
@@ -90,11 +89,11 @@ impl NativeBot for StarterNativeBot {
                         if (cx - source_pos.0).abs().max((cy - source_pos.1).abs()) <= 1 {
                             let mut h = Obj::new();
                             h.set(atom!("id"), Val::str(src.as_str()));
-                            intents.objects.entry(cid).or_default().insert("harvest".into(), h);
+                            intents.objects.of(&cid).insert("harvest".into(), h);
                         } else if let Some(dir) = dir_toward(cx, cy, source_pos.0, source_pos.1) {
                             let mut m = Obj::new();
                             m.set(atom!("direction"), Val::Num(dir as f64));
-                            intents.objects.entry(cid).or_default().insert("move".into(), m);
+                            intents.objects.of(&cid).insert("move".into(), m);
                         }
                     }
                 } else if let Some(ref ctrl) = ctrl_id {
@@ -103,13 +102,12 @@ impl NativeBot for StarterNativeBot {
                         u.set(atom!("id"), Val::str(ctrl.as_str()));
                         intents
                             .objects
-                            .entry(cid)
-                            .or_default()
+                            .of(&cid)
                             .insert("upgradeController".into(), u);
                     } else if let Some(dir) = dir_toward(cx, cy, ctrl_pos.0, ctrl_pos.1) {
                         let mut m = Obj::new();
                         m.set(atom!("direction"), Val::Num(dir as f64));
-                        intents.objects.entry(cid).or_default().insert("move".into(), m);
+                        intents.objects.of(&cid).insert("move".into(), m);
                     }
                 }
             }

@@ -15,12 +15,11 @@ use crate::processor::npc::{self, Sides, Wishes};
 use crate::processor::scope::{is, is_any, num, put, stored, text, Around, Effects, Scope, Thing, INVADER, KEEPER};
 use crate::processor::{creeps, power_creeps, spawns, stronghold, structures, upkeep, RoomCrash, RoomOutcome};
 use crate::world::{RoomSnapshot, RoomTerrain};
-use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-/// Room intents routed in P2 for a single room (`object_id -> intent_name -> payload`).
-pub type RoomIntents = HashMap<String, HashMap<String, Obj>>;
+/// What the players ordered in one room.
+pub type RoomIntents = crate::intents::ObjectOrders;
 
 #[derive(Debug)]
 pub struct PendingInsert {
@@ -143,9 +142,8 @@ fn process(
         carry_out(&mut s, o, given);
     }
     if !intents.is_empty() {
-        for key in s.objects.keys_snapshot() {
-            let Some(given) = intents.get(key.as_str()) else { continue };
-            let Some(o) = s.objects.get(key.as_str()) else { continue };
+        for (id, given) in intents.iter() {
+            let Some(o) = s.objects.get(id) else { continue };
             // Nothing may start to grow in a spawn that a nuke is about to empty.
             if nuke_lands && given.contains_key("createCreep") {
                 let mut rest = given.clone();

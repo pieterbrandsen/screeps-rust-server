@@ -272,6 +272,7 @@ fn put_terrain(world: &mut World, doc: &Obj) -> Result<(), String> {
 
 /// Puts a new set of objects in a room, keeping what the room knows beside them.
 pub fn install_objects(world: &mut World, room: &str, objects: Vec<DocRef>) {
+    world.remember_room(room);
     let mut snap = RoomSnapshot::new(room.to_string(), objects);
     if let Some(old) = world.rooms.get(room) {
         (snap.event_log, snap.map_view, snap.last_active) = (old.event_log.clone(), old.map_view.clone(), old.last_active);

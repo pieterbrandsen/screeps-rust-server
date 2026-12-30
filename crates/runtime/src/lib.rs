@@ -208,8 +208,7 @@ impl<'a> IntentEmitter<'a> {
     fn set_obj(&mut self, id: &str, intent: &str, payload: engine::doc::Obj) {
         self.intents
             .objects
-            .entry(id.to_string())
-            .or_default()
+            .of(id)
             .insert(intent.to_string(), payload);
     }
 
@@ -388,7 +387,7 @@ pub fn read_intents(result: &Json) -> UserIntents {
             if id != "room" {
                 if let Some(order) = known_fields(name, payload) {
                     let order = sanitize_intent(name, &order, &no_custom_orders);
-                    intents.objects.entry(id.clone()).or_default().insert(name.clone(), order);
+                    intents.objects.of(id).insert(name.clone(), order);
                 }
                 continue;
             }
@@ -460,8 +459,8 @@ mod tests {
         let mut em = IntentEmitter::new(&mut intents);
         em.move_dir("c1", 3);
         em.create_creep("sp1", "Harvester1", &["work", "carry", "move"]);
-        assert_eq!(intents.objects["c1"]["move"].get("direction").and_then(Val::as_f64), Some(3.0));
-        assert!(intents.objects["sp1"].contains_key("createCreep"));
+        assert_eq!(intents.objects.get("c1").unwrap()["move"].get("direction").and_then(Val::as_f64), Some(3.0));
+        assert!(intents.objects.get("sp1").unwrap().contains_key("createCreep"));
     }
 
     #[test]
@@ -516,7 +515,7 @@ mod tests {
         };
         assert_eq!(sites("E1N1"), [10.0, 11.0]);
         assert_eq!(sites("E2N1"), [12.0]);
-        assert_eq!(intents.objects["c1"]["move"].get("direction").and_then(Val::as_f64), Some(3.0));
+        assert_eq!(intents.objects.get("c1").unwrap()["move"].get("direction").and_then(Val::as_f64), Some(3.0));
         assert_eq!(intents.billable_count(), 4);
     }
 }

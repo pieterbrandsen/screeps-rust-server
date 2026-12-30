@@ -133,6 +133,10 @@ add('withdraw the last mineral of a lab', [controller(6), creep('a', 'owner', [1
 add('withdraw under a hostile rampart', [creep('a', 'owner', [10, 10], '2carry'), container('c', [11, 10], { store: { energy: 90 } }), rampart('r', [11, 10], { user: 'rival' })], { a: { withdraw: { id: 'c', resourceType: 'energy', amount: 50 } } });
 add('withdraw in a hostile safe mode', [controller(4, { user: 'rival', safeMode: T + 90 }), creep('a', 'owner', [10, 10], '2carry'), container('c', [11, 10], { store: { energy: 90 } })], { a: { withdraw: { id: 'c', resourceType: 'energy', amount: 50 } } });
 add('pickup', [creep('a', 'owner', [10, 10], '2carry'), pile('p', [11, 10], 'energy', 1500)], { a: { pickup: { id: 'p' } } });
+// The order in which a bot gives its orders decides who comes first: a miner whose store is full adds to the pile.
+const digAndPickUp = [creep('a', 'owner', [10, 10], 'carry'), creep('z', 'owner', [10, 11], '2work'), source('s', [11, 12]), pile('p', [10, 11], 'energy', 33)];
+add('pickup before a miner digs', digAndPickUp, { a: { pickup: { id: 'p' } }, z: { harvest: { id: 's' } } });
+add('pickup after a miner dug', digAndPickUp, { z: { harvest: { id: 's' } }, a: { pickup: { id: 'p' } } });
 add('pickup all', [creep('a', 'owner', [10, 10], '2carry'), pile('p', [11, 10], 'H', 60)], { a: { pickup: { id: 'p' } } });
 add('drop', [creep('a', 'owner', [10, 10], '2carry', { store: { energy: 80 } })], { a: { drop: { resourceType: 'energy', amount: 50 } } });
 add('drop on a pile', [creep('a', 'owner', [10, 10], '2carry', { store: { energy: 80 } }), pile('p', [10, 10], 'energy', 20)], { a: { drop: { resourceType: 'energy', amount: 50 } } });

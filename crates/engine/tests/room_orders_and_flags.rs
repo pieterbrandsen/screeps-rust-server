@@ -60,7 +60,7 @@ fn tick(world: &mut World, user: &str, orders: &[(&str, &str)]) {
 fn tick_with(world: &mut World, user: &str, orders: &[(&str, &str)], objects: &[(&str, &str, &str)]) {
     let mut intents = UserIntents::new();
     for (id, name, payload) in objects {
-        intents.objects.entry(id.to_string()).or_default().insert(name.to_string(), obj(payload));
+        intents.objects.of(id).insert(name.to_string(), obj(payload));
     }
     for (name, payload) in orders {
         let by_name = intents.rooms.entry(ROOM.into()).or_default();
@@ -440,4 +440,97 @@ fn an_event_log_lasts_one_tick_when_nothing_else_changed() {
         tick(&mut w, "guest", &[]);
         assert_eq!(w.rooms.get(ROOM).unwrap().event_log, None);
     }
+}
+
+/// Runs ticks 1 to 6 in pieces of `size`, with these room orders in tick 2, and answers per
+/// tick in the history what it says of objects of this type.
+fn history(world: &mut World, size: u64, kind: &str, order: Option<(&str, &str)>, before_tick_2: Option<&str>) -> Vec<(u64, String)> {
+    let pieces: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let kept = pieces.clone();
+    let mut engine = TickEngine::new(1, None);
+    engine.history_chunk_size = size;
+    engine.engine_hooks.history_buffered = Some(Arc::new(move |piece| kept.lock().unwrap().push(piece.to_json())));
+    for tick in 1..=6 {
+        assert_eq!(world.game_time(), tick);
+        let mut intents = UserIntents::new();
+        if tick == 2 {
+            if let Some(made) = before_tick_2 {
+                engine::db::write(world, "rooms.objects", vec![engine::db::Write::Insert(obj(made))]).unwrap();
+            }
+            if let Some((name, payload)) = order {
+                let by_name = intents.rooms.entry(ROOM.into()).or_default();
+                by_name.entry(name.to_string()).or_default().push(obj(payload));
+            }
+        }
+        engine.step(world, Vec::new(), |_, job| RunOutput {
+            user_id: job.user_id.clone(),
+            intents: if job.user_id == "owner" { intents.clone() } else { UserIntents::new() },
+            ..Default::default()
+        });
+    }
+    engine.flush_history(world);
+    let mut seen = Vec::new();
+    for piece in pieces.lock().unwrap().iter() {
+        let piece = json::parse(piece).unwrap();
+        for (tick, objects) in piece.get("ticks").and_then(|t| t.as_obj()).unwrap() {
+            for (_, o) in objects.as_obj().unwrap() {
+                if o.get("type").and_then(|t| t.as_str()) == Some(kind) {
+                    seen.push((tick.parse().unwrap(), o.get("progress").map_or("whole".into(), |p| p.to_json_string())));
+                }
+            }
+        }
+    }
+    seen.sort();
+    seen
+}
+
+#[test]
+fn the_history_shows_what_the_console_made_from_that_tick_on() {
+    let mut w = world(2, &[]);
+    assert_eq!(history(&mut w, 100, "tower", None, Some(TOWER)), [(2, "whole".to_string())]);
+}
+
+#[test]
+fn the_history_shows_what_the_game_made_from_the_next_tick_on() {
+    let (name, order) = site("extension", 10, 10);
+    let first_seen = |tick: u64| (tick, "0".to_string());
+    let mut w = world(2, &[]);
+    assert_eq!(history(&mut w, 100, "constructionSite", Some((name, &order)), None), [first_seen(3)]);
+    // The next tick begins a new piece of history, which shows the whole room.
+    let mut w = world(2, &[]);
+    assert_eq!(history(&mut w, 3, "constructionSite", Some((name, &order)), None), [first_seen(3), first_seen(6)]);
+}
+
+#[test]
+fn a_piece_of_history_that_begins_with_a_birth_has_the_other_changes_of_the_tick_before() {
+    let builder = format!(
+        r#"{{"_id":"b","type":"creep","name":"b","user":"owner","room":"{ROOM}","x":25,"y":25,"hits":100,"hitsMax":100,"fatigue":0,
+        "ageTime":90000,"store":{{"energy":50}},"storeCapacity":50,"body":[{{"type":"carry","hits":100}}]}}"#
+    );
+    let mut w = world(2, &[&builder]);
+    let pieces: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let kept = pieces.clone();
+    let mut engine = TickEngine::new(1, None);
+    engine.history_chunk_size = 1;
+    engine.engine_hooks.history_buffered = Some(Arc::new(move |piece| kept.lock().unwrap().push(piece.to_json())));
+    for tick in 1..=3 {
+        let mut intents = UserIntents::new();
+        if tick == 1 {
+            intents.objects.of("b").insert("drop".into(), obj(r#"{"resourceType":"energy","amount":50}"#));
+        }
+        engine.step(&mut w, Vec::new(), |_, job| RunOutput {
+            user_id: job.user_id.clone(),
+            intents: if job.user_id == "owner" { intents.clone() } else { UserIntents::new() },
+            ..Default::default()
+        });
+    }
+    engine.flush_history(&w);
+    let pieces = pieces.lock().unwrap();
+    let held = |tick: usize| {
+        let piece = json::parse(&pieces[tick - 1]).unwrap();
+        let room = piece.get("ticks").unwrap().get(&tick.to_string()).unwrap().clone();
+        let piles = room.as_obj().unwrap().iter().filter(|(_, o)| o.get("type").and_then(|t| t.as_str()) == Some("energy")).count();
+        (room.get("b").unwrap().get("store").unwrap().get("energy").and_then(|e| e.as_f64()), piles)
+    };
+    assert_eq!((held(1), held(2)), ((Some(0.0), 0), (Some(0.0), 1)));
 }
