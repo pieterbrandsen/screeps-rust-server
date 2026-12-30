@@ -136,7 +136,7 @@ fn process_terminal_sends(world: &mut World, tick: u64) {
 fn process_market_intents(world: &mut World, global_intents: &[(String, UserIntents)], tick: u64) {
     let mut cancelled_ids: Vec<String> = Vec::new();
     for (uid, ui) in global_intents {
-        for co in ui.global.get("createOrder").into_iter().flatten() {
+        if let Some(co) = ui.global.get("createOrder") {
             let price = co.get("price").and_then(Val::as_f64).unwrap_or(0.0);
             let total = co.get("totalAmount").and_then(Val::as_f64).unwrap_or(0.0);
             let otype = co.get("type").and_then(Val::as_str).unwrap_or("buy");
@@ -165,7 +165,7 @@ fn process_market_intents(world: &mut World, global_intents: &[(String, UserInte
                 }
             }
         }
-        for cancel in ui.global.get("cancelOrder").into_iter().flatten() {
+        if let Some(cancel) = ui.global.get("cancelOrder") {
             if let Some(oid) = cancel.get("orderId").and_then(Val::as_str) {
                 let owned = world
                     .market
@@ -212,7 +212,7 @@ mod tests {
         co.set(atom!("price"), Val::Num(1000.0));
         co.set(atom!("totalAmount"), Val::Num(100.0));
         co.set(atom!("roomName"), Val::str("E0N0"));
-        ui.global.insert("createOrder".into(), vec![co]);
+        ui.global.insert("createOrder".into(), co);
         process_global(&mut world, &[("u1".into(), ui)], 1);
 
         assert_eq!(world.market.orders.len(), 1);
@@ -222,7 +222,7 @@ mod tests {
         let mut ui2 = UserIntents::new();
         let mut ca = Obj::new();
         ca.set(atom!("orderId"), Val::str(oid.as_str()));
-        ui2.global.insert("cancelOrder".into(), vec![ca]);
+        ui2.global.insert("cancelOrder".into(), ca);
         process_global(&mut world, &[("u1".into(), ui2)], 2);
         assert!(world.market.orders.is_empty());
     }

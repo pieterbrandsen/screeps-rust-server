@@ -44,6 +44,7 @@ impl Bots {
             )
         })?;
         let js = runtime::js_host::JsHost::new(runtime::js_host::JsHostConfig {
+            program: std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?,
             api_bundle: bundle.into(),
             shard_name: shard_name.to_string(),
             timeout: std::time::Duration::from_millis(cfg.timeout_ms),

@@ -256,6 +256,11 @@ fn serve_client_static(client_dir: &str, req_path: &str) -> Option<HttpResponse>
 }
 
 fn main() {
+    // One player's bot, started by `serve`. It ends when the server closes its pipe.
+    #[cfg(feature = "v8-runtime")]
+    if std::env::args().nth(1).as_deref() == Some("bot-process") {
+        return runtime::bot_process::main();
+    }
     util::sys::install_signal_handlers();
     let mut reg = modlist::Registry::new();
     reg.add(Box::new(modlist::builtins::DevtoolsMod));

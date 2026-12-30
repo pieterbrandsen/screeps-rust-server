@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use util::json;
 
-const BUNDLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/js/api_bundle.js");
+const BUNDLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../runtime/js/api_bundle.js");
 
 fn obj(text: &str) -> Obj {
     match Val::from_json(&json::parse(text).unwrap()) {
@@ -35,7 +35,6 @@ impl Game {
         let bundle = std::env::var("KREBS_API_BUNDLE").unwrap_or_else(|_| BUNDLE.into());
         let bundle = std::fs::read_to_string(&bundle)
             .unwrap_or_else(|e| panic!("{bundle}: {e}. Make it with tools/bundle-api.js"));
-        runtime::v8_host::init_v8_unguarded(2);
         let mut world = World::new(Policy::new(1, Compat::Private));
         let mut terrain = engine::world::TerrainStore::new();
         for (i, (player, code)) in bots.iter().enumerate() {
@@ -60,6 +59,7 @@ impl Game {
         world.terrain = Arc::new(terrain);
         let _ = world.publish_view();
         let host = JsHost::new(JsHostConfig {
+            program: env!("CARGO_BIN_EXE_krebs").into(),
             api_bundle: bundle.into(),
             shard_name: "shard0".into(),
             timeout: Duration::from_millis(1500),
@@ -247,6 +247,57 @@ fn one_enormous_request_for_memory_ends_only_that_bot() {
 }
 
 #[test]
+fn a_step_that_nothing_can_stop_ends_with_its_process() {
+    let code = "let n = 0; module.exports.loop = () => { if (n++) JSON.parse('[' + '[],'.repeat(6e7) + '0]'); };";
+    let mut g = Game::new(&[("alice", COUNTER), ("eve", code)]);
+    g.tick();
+    let started = Instant::now();
+    let outs = g.tick();
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(outs["eve"].timed_out);
+    assert_eq!(outs["eve"].billed_cpu(), 500);
+    assert_eq!(lines(&outs["alice"]), ["n 2"]);
+}
+
+#[test]
+fn uploading_again_does_not_end_the_rest_after_repeated_crashes() {
+    let bomb = "module.exports.loop = () => { const a = []; for (;;) a.push([1]); };";
+    let mut g = Game::new(&[("eve", bomb)]);
+    assert!(g.tick()["eve"].timed_out);
+    g.set_code("eve", bomb);
+    assert!(g.tick()["eve"].timed_out, "the first new code starts at once");
+    g.set_code("eve", bomb);
+    assert!(!g.tick()["eve"].timed_out, "it rests");
+}
+
+#[test]
+fn a_tick_that_does_not_count_saves_nothing() {
+    let code = "let n = 0; module.exports.loop = () => {
+        const s = RawMemory.segments; RawMemory.setActiveSegments([1]);
+        console.log(Memory.v, s[1]);
+        if (++n === 2) { Memory.v = s[1] = 'lost'; Promise.resolve().then(() => { while (true) {} }); }
+        if (n === 1) Memory.v = s[1] = 'kept';
+    };";
+    let mut g = Game::new(&[("alice", code)]);
+    g.tick();
+    assert!(g.tick()["alice"].timed_out);
+    assert_eq!(lines(&g.tick()["alice"]), ["kept kept"]);
+}
+
+#[test]
+fn a_binary_module_loaded_again_counts_as_memory() {
+    let mut g = Game::new(&[("eve", "")]);
+    let main = "const keep = []; module.exports.loop = () => { try { for (let i = 0; i < 100; i++) { delete require.cache.lib; keep.push(require('lib')); } console.log('all', keep[0] === keep[1]); } catch (e) { console.log(e.name); } };";
+    let modules = HashMap::from([
+        ("main".to_string(), CodeModule::from(main)),
+        ("lib".to_string(), CodeModule::Binary("AAAA".repeat(1 << 20))),
+    ]);
+    g.world.users.get_mut("eve").unwrap().set_code(modules, 0);
+    let out = g.tick().remove("eve").unwrap();
+    assert!(lines(&out) == ["RangeError"] || lines(&out) == ["all true"], "{:?} {:?}", lines(&out), out.console_error);
+}
+
+#[test]
 fn a_heavy_path_search_can_be_stopped() {
     let code = "let n = 0; module.exports.loop = () => { if (!n++) return;
         const goals = new Array(300000).fill({ pos: new RoomPosition(1, 1, 'E9N9'), range: 0 });
@@ -286,16 +337,6 @@ fn a_bot_sees_who_owns_what_is_in_its_room() {
     g.world.rooms.insert("E1N1".into(), Arc::new(RoomSnapshot::new("E1N1".into(), docs)));
     let out = g.tick().remove("alice").unwrap();
     assert_eq!((lines(&out), out.console_error.clone()), (vec!["Bobby,Invader"], None));
-}
-
-#[test]
-fn a_market_order_reaches_the_market() {
-    let code = "module.exports.loop = () => console.log(Game.market.createOrder({ type: ORDER_BUY, resourceType: PIXEL, price: 1, totalAmount: 10 }));";
-    let mut g = Game::new(&[("alice", code)]);
-    g.world.users.get_mut("alice").unwrap().money = 1e6;
-    let out = g.tick().remove("alice").unwrap();
-    assert_eq!(lines(&out), ["0"]);
-    assert_eq!(g.world.market.orders.len(), 1);
 }
 
 #[test]

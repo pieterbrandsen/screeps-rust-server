@@ -11,8 +11,8 @@ pub struct UserIntents {
     /// Room-level intents keyed by `room_name -> intent_name -> payloads`; a bot may give the
     /// same order several times in one tick.
     pub rooms: HashMap<String, HashMap<String, Vec<Obj>>>,
-    /// Global intents (market, power creeps, etc.) keyed by `intent_name -> payloads`.
-    pub global: HashMap<String, Vec<Obj>>,
+    /// Global intents (market, power creeps, etc.).
+    pub global: HashMap<String, Obj>,
     /// Notifications requested via `Game.notify`.
     pub notify: Vec<(String, u32)>,
 }
@@ -35,7 +35,7 @@ impl UserIntents {
         for intents in self.rooms.values() {
             count += intents.values().map(Vec::len).sum::<usize>();
         }
-        count += self.global.values().map(Vec::len).sum::<usize>();
+        count += self.global.len();
         count
     }
 

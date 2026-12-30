@@ -1469,7 +1469,8 @@ fn tick_spawn(
             order.set(atom!("directions"), spawning.get("directions").to_val());
             let directions = spawn_directions(&order).ok().flatten().unwrap_or((1..=8).collect());
             let mut dest = None;
-            for dir in directions {
+            let mut enemy = None;
+            for &dir in &directions {
                 let (dx, dy) = offsets_by_direction(dir).unwrap();
                 let nx = sx + dx;
                 let ny = sy + dy;
@@ -1486,6 +1487,29 @@ fn tick_spawn(
                 if !blocked {
                     dest = Some((nx, ny));
                     break;
+                }
+                enemy = enemy.or_else(|| {
+                    let is_enemy = |o: &&Rc<Node>| {
+                        o.get("type").as_str() == Some("creep") && o.get("user").as_str() != spawn.get("user").as_str()
+                    };
+                    room_objects.near(nx, ny).iter().find(is_enemy).map(|o| ((nx, ny), Rc::clone(o)))
+                });
+            }
+            // An enemy that closes in the spawn is crushed, unless the bot itself kept to exits
+            // that are taken while another is open.
+            if let (None, Some((tile, creep))) = (dest, enemy) {
+                let other_exit_open = (1..=8).filter(|d| !directions.contains(d)).any(|dir| {
+                    let (dx, dy) = offsets_by_direction(dir).unwrap();
+                    let (nx, ny) = (sx + dx, sy + dy);
+                    (0..50).contains(&nx)
+                        && (0..50).contains(&ny)
+                        && (terrain.at(nx as usize, ny as usize) & TERRAIN_MASK_WALL) == 0
+                        && !room_objects.near(nx, ny).iter().any(|o| is_obstacle_type(o.get("type").as_str().unwrap_or("")))
+                });
+                if !other_exit_open {
+                    spawn_tombstone(&creep, bulk, game_time);
+                    bulk.remove(Target::Obj(creep));
+                    dest = Some(tile);
                 }
             }
             let Some(dest) = dest else {

@@ -4,6 +4,8 @@
 
 pub mod doc_reuse;
 #[cfg(feature = "v8-runtime")]
+pub mod bot_process;
+#[cfg(feature = "v8-runtime")]
 pub mod js_host;
 pub mod native_starter;
 pub mod sched;
@@ -147,10 +149,8 @@ pub fn read_intents(result: &Json) -> UserIntents {
         let Some(by_name) = by_name.as_obj() else { continue };
         for (name, payload) in by_name {
             if id == "global" {
-                for order in payload.as_arr().into_iter().flatten().filter_map(|item| known_fields(name, item)) {
-                    let order = sanitize_intent(name, &order, &no_custom_orders);
-                    intents.global.entry(name.clone()).or_default().push(order);
-                }
+                // Market and power creep orders. A bot is not shown its own market orders yet, so
+                // it would place, and pay for, the same order every tick.
                 continue;
             }
             if id != "room" {

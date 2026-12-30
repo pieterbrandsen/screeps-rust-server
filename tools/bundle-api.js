@@ -190,7 +190,11 @@ module.exports = {
     constants: C,
     pathFinder,
     getWorldSize() { return __krebs_world_size; },
-    bufferFromBase64(b64) { return __krebs_b64_decode(b64); },
+    bufferFromBase64(b64) {
+        const bytes = new Uint8Array(__krebs_b64_decode(b64));
+        __krebs_b64_decode(b64, bytes);
+        return bytes;
+    },
     evalCode(moduleObject, globals, returnResult) {
         const wrapper = '(function __module(module,exports){ ' + moduleObject.code + '\\n})';
         const fn = __krebs_eval_code(wrapper, moduleObject.name || 'main');
@@ -287,6 +291,9 @@ const LOG_CHARS_LIMIT = 256 * 1024;
 let _savedMemoryStr = _userMemoryStr;
 let _savedSegments = Object.create(null);
 let _activeSegments = [];
+// What the last tick wanted to save; it is saved once the server says that the tick counted.
+let _unsavedMemoryStr;
+let _unsavedSegments;
 let _interShard = '';
 let _shardName = 'shard0';
 let _remoteInterShard = Object.create(null);
@@ -342,7 +349,7 @@ globalThis.__krebs_load_user = function(memoryStr, segments, interShard) {
 // The memory to save, or nothing when it is still what was saved last.
 globalThis.__krebs_changed_memory = function() {
     if (_userMemoryStr === _savedMemoryStr) return undefined;
-    _savedMemoryStr = _userMemoryStr;
+    _unsavedMemoryStr = _userMemoryStr;
     return _userMemoryStr;
 };
 
@@ -380,8 +387,9 @@ function _changedSegments(segments) {
     const changed = Object.create(null);
     for (const key of keys) {
         const id = _segmentId(key);
-        if (segments[key] !== _savedSegments[id]) changed[id] = _savedSegments[id] = segments[key];
+        if (segments[key] !== _savedSegments[id]) changed[id] = segments[key];
     }
+    _unsavedSegments = changed;
     return changed;
 }
 
@@ -405,7 +413,13 @@ globalThis.__krebs_set_code = function(modulesObj, ts) {
     _userCodeTs = ts;
 };
 
-globalThis.__krebs_run_tick = function(dataJson) {
+globalThis.__krebs_run_tick = function(dataJson, lastTickCounted) {
+    if (lastTickCounted) {
+        if (_unsavedMemoryStr !== undefined) _savedMemoryStr = _unsavedMemoryStr;
+        for (const id in _unsavedSegments) _savedSegments[id] = _unsavedSegments[id];
+    }
+    _userMemoryStr = _savedMemoryStr;
+    _unsavedMemoryStr = _unsavedSegments = undefined;
     const t0 = __krebs_cpu_ns();
     const data = _origJsonParse(dataJson);
     const tParse = __krebs_cpu_ns();

@@ -27,6 +27,19 @@ impl Default for V8RuntimeConfig {
     }
 }
 
+/// One tick of a bot as it comes out of V8.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RawRun {
+    /// What `__krebs_run_tick` returned, empty when the run did not get that far.
+    pub result: String,
+    /// `Memory`, only when it changed.
+    pub memory: Option<util::jsstr::JsStr>,
+    pub error: Option<String>,
+    pub terminated: bool,
+    pub out_of_memory: bool,
+    pub ns_billed: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct V8TickStats {
     pub ns_parse: f64,
@@ -56,11 +69,11 @@ pub struct V8TickStats {
 
 #[cfg(feature = "v8-runtime")]
 mod imp {
-    use super::V8TickStats;
+    use super::{RawRun, V8TickStats};
     use engine::intents::UserIntents;
     use engine::doc::Val;
     use engine::runner::CodeModule;
-    use engine::world::{RoomStatus, TerrainStore, World};
+    use engine::world::{RoomStatus, RoomTerrain, TerrainStore, World};
     use pathfinder::{Goal, MapPos, PathFinder, PfTerrain, RoomCbResult, SearchOptions, WorldPos};
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeSet, HashMap};
@@ -84,15 +97,6 @@ mod imp {
     /// Call this on the main thread before it starts others: only threads that come after it may
     /// touch V8's code pages, on processors that guard those.
     pub fn init_v8(platform_threads: u32) {
-        init_v8_with(platform_threads, v8::new_default_platform);
-    }
-
-    /// The same without that guard, for tests, whose threads are not started by one another.
-    pub fn init_v8_unguarded(platform_threads: u32) {
-        init_v8_with(platform_threads, v8::new_unprotected_default_platform);
-    }
-
-    fn init_v8_with(platform_threads: u32, platform: fn(u32, bool) -> v8::UniqueRef<v8::Platform>) {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
             std::env::set_var("TZ", "UTC");
@@ -103,7 +107,7 @@ mod imp {
             // V8 13.0 leaves the stop check out of an endless loop that has a short loop inside it,
             // so such a bot could never be stopped.
             v8::V8::set_flags_from_string("--no-turboshaft-loop-unrolling");
-            let platform = platform(platform_threads, false).make_shared();
+            let platform = v8::new_default_platform(platform_threads, false).make_shared();
             v8::V8::initialize_platform(platform);
             v8::V8::initialize();
         });
@@ -133,13 +137,20 @@ mod imp {
         args: v8::FunctionCallbackArguments,
         mut rv: v8::ReturnValue,
     ) {
-        let s = args.get(0).to_rust_string_lossy(scope);
-        let bytes = util::base64::decode(&s).unwrap_or_default();
-        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-        let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
-        let len = ab.byte_length();
-        let u8arr = v8::Uint8Array::new(scope, ab, 0, len).unwrap();
-        rv.set(u8arr.into());
+        let text = args.get(0).to_rust_string_lossy(scope);
+        let bytes = util::base64::decode(&text).unwrap_or_default();
+        // Without a place to put them, only how many there are: the bot makes that place itself,
+        // so it counts towards its limit.
+        let Ok(target) = v8::Local::<v8::Uint8Array>::try_from(args.get(1)) else {
+            rv.set(v8::Number::new(scope, bytes.len() as f64).into());
+            return;
+        };
+        let start = target.byte_offset();
+        if let Some(store) = target.buffer(scope).map(|b| b.get_backing_store()) {
+            for (cell, byte) in store.iter().skip(start).take(target.byte_length()).zip(&bytes) {
+                cell.set(*byte);
+            }
+        }
     }
 
     fn cb_eval_code(
@@ -325,8 +336,8 @@ mod imp {
 
     /// What every bot is told about the world once, when it starts.
     pub struct WorldFacts {
-        accessible_json: String,
-        terrain_json: String,
+        pub accessible_json: String,
+        pub terrain_json: String,
         pf_terrain: Arc<PfTerrain>,
         source: Arc<TerrainStore>,
     }
@@ -352,6 +363,17 @@ mod imp {
                 pf_terrain: Arc::new(world.terrain.to_pf_terrain()),
                 source: world.terrain.clone(),
             }
+        }
+
+        /// The same facts on the other side of a pipe.
+        pub fn from_json(accessible_json: String, terrain_json: String) -> Option<Self> {
+            let mut store = TerrainStore::new();
+            for (room, digits) in json::parse(&terrain_json).ok()?.as_obj()? {
+                let digits = digits.as_str().filter(|d| d.len() == 2500)?.as_bytes();
+                store.insert(room.clone(), Arc::new(RoomTerrain::from_row_major_digits(digits)));
+            }
+            let pf_terrain = Arc::new(store.to_pf_terrain());
+            Some(Self { accessible_json, terrain_json, pf_terrain, source: Arc::new(store) })
         }
 
         /// Whether these facts are about this world, and not one it has replaced.
@@ -449,11 +471,13 @@ mod imp {
     extern "C" fn on_near_heap_limit(data: *mut std::ffi::c_void, current: usize, _initial: usize) -> usize {
         // SAFETY: `data` is the boxed guard of the runner whose isolate is calling, which owns it.
         let guard = unsafe { &*(data as *const HeapGuard) };
-        guard.hit.store(true, Ordering::Release);
+        if guard.hit.swap(true, Ordering::AcqRel) {
+            // It went on all the same. Without more room V8 now ends this bot's process.
+            return current;
+        }
         guard.isolate.terminate_execution();
-        // The script stops at its next step, and until then V8 ends the process if it cannot have
-        // what it asks for. One step can ask for more than a gigabyte.
-        current + (3 << 30)
+        // The script stops at its next step; this is room to get there.
+        current * 2
     }
 
     pub struct V8BotRunner {
@@ -466,6 +490,8 @@ mod imp {
         shard_name: String,
         heap_guard: Box<HeapGuard>,
         stop_asked: Arc<AtomicBool>,
+        /// Whether the last tick counted, so that what it saved is saved.
+        accepted: bool,
     }
 
     /// Ends the current run of a bot, from any thread.
@@ -623,6 +649,7 @@ mod imp {
                 shard_name: shard_name.to_string(),
                 heap_guard,
                 stop_asked: Arc::default(),
+                accepted: true,
             })
         }
 
@@ -671,7 +698,10 @@ mod imp {
             let t0 = util::sys::thread_cpu_time_ns();
             let data_json = build_runtime_data_json(world, user_id);
             let ns_build_input = (util::sys::thread_cpu_time_ns() - t0) as f64;
-            let (intents, stats) = self.run_json(&data_json);
+            let run = self.run_raw(&data_json);
+            let t0 = util::sys::thread_cpu_time_ns();
+            let (intents, mut stats) = read_run(run);
+            stats.ns_extract = (util::sys::thread_cpu_time_ns() - t0) as f64;
             (intents, V8TickStats { ns_build_input, ..stats })
         }
 
@@ -681,10 +711,11 @@ mod imp {
         }
 
         /// Runs one tick on the output of `build_runtime_data_json`.
-        pub fn run_json(&mut self, data_json: &str) -> (UserIntents, V8TickStats) {
+        pub fn run_raw(&mut self, data_json: &str) -> RawRun {
             TL_TERRAIN.with(|t| *t.borrow_mut() = self.pf_terrain.clone());
 
-            let mut stats = V8TickStats::default();
+            let mut run = RawRun::default();
+            let accepted = std::mem::replace(&mut self.accepted, false);
             // A stop that came just after the previous run ended must not hit this one.
             self.isolate.cancel_terminate_execution();
             self.stop_asked.store(false, Ordering::Relaxed);
@@ -693,7 +724,6 @@ mod imp {
             let run_start = util::sys::thread_cpu_time_ns();
 
             unsafe { self.isolate.enter(); }
-            let mut intents = UserIntents::new();
             'run: {
                 let hs = &mut v8::HandleScope::new(&mut self.isolate);
                 let ctx = v8::Local::new(hs, &self.context);
@@ -703,64 +733,41 @@ mod imp {
                 let g = ctx.global(tc);
                 let run_fn = v8::Local::new(tc, &self.run_fn);
                 let Some(arg) = v8::String::new(tc, data_json) else {
-                    stats.error = Some("the tick data is too long".into());
+                    run.error = Some("the tick data is too long".into());
                     break 'run;
                 };
-                let Some(ret) = run_fn.call(tc, g.into(), &[arg.into()]) else {
-                    stats.terminated = tc.has_terminated();
-                    if !stats.terminated {
-                        stats.error = Some(tc_err(tc, "run_tick"));
+                let accepted = v8::Boolean::new(tc, accepted);
+                let Some(ret) = run_fn.call(tc, g.into(), &[arg.into(), accepted.into()]) else {
+                    run.terminated = tc.has_terminated();
+                    if !run.terminated {
+                        run.error = Some(tc_err(tc, "run_tick"));
                     }
                     break 'run;
                 };
-                let t_ext0 = util::sys::thread_cpu_time_ns();
                 // Promise callbacks are part of the run: they cost time, and may not end either.
                 tc.perform_microtask_checkpoint();
                 if tc.has_terminated() || tc.is_execution_terminating() || stop_asked() {
-                    stats.terminated = true;
+                    run.terminated = true;
                     break 'run;
                 }
                 let limit = super::V8RuntimeConfig::default().max_out_message_bytes;
                 let Some(ret) = v8::Local::<v8::String>::try_from(ret).ok().filter(|s| s.length() <= limit) else {
-                    stats.error = Some("The orders and console output of this tick are too large".into());
+                    run.error = Some("The orders and console output of this tick are too large".into());
                     break 'run;
                 };
-                let out_str = ret.to_rust_string_lossy(tc);
-
-                if let Ok(parsed) = json::parse(&out_str) {
-                    stats.ns_parse = parsed.get("nsParse").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    stats.ns_setup = parsed.get("nsSetup").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    stats.ns_loop = parsed.get("nsLoop").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    stats.ns_mem = parsed.get("nsMem").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    stats.intents_cpu = parsed.get("intentsCpu").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    stats.inter_shard_memory = parsed
-                        .get("interShardMemory")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                    stats.log_count = parsed.get("logCount").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
-                    stats.first_log = parsed.get("firstLog").and_then(|v| v.as_str()).map(String::from);
-                    stats.error = parsed.get("error").and_then(|v| v.as_str()).map(String::from);
-
-                    for line in parsed.get("logs").and_then(|v| v.as_arr()).into_iter().flatten() {
-                        let Some([message, escape]) = line.as_arr() else { continue };
-                        if let Some(message) = message.as_str() {
-                            stats.logs.push((message.to_string(), escape.as_bool() != Some(false)));
-                        }
-                    }
-                    for (id, text) in parsed.get("segments").and_then(|v| v.as_obj()).into_iter().flatten() {
-                        if let (Ok(id @ 0..=99), Some(text)) = (id.parse::<u8>(), text.as_str()) {
-                            stats.segments.push((id, JsStr::from_utf8(text)));
-                        }
-                    }
-                    let memory_fn = v8::Local::new(tc, &self.memory_fn);
-                    let changed = memory_fn.call(tc, g.into(), &[]);
-                    if let Some(Ok(text)) = changed.map(v8::Local::<v8::String>::try_from) {
-                        stats.memory = Some(rust_string(tc, text));
-                    }
-                    intents = crate::read_intents(&parsed);
+                let result = ret.to_rust_string_lossy(tc);
+                let memory_fn = v8::Local::new(tc, &self.memory_fn);
+                let changed = memory_fn.call(tc, g.into(), &[]);
+                // The last look: from here on the tick counts.
+                if stop_asked() || self.heap_guard.hit.load(Ordering::Acquire) {
+                    run.terminated = true;
+                    break 'run;
                 }
-                let t_ext1 = util::sys::thread_cpu_time_ns();
-                stats.ns_extract = (t_ext1 - t_ext0) as f64;
+                if let Some(Ok(text)) = changed.map(v8::Local::<v8::String>::try_from) {
+                    run.memory = Some(rust_string(tc, text));
+                }
+                run.result = result;
+                self.accepted = true;
             }
             unsafe { self.isolate.exit(); }
             // Measured here, because a bot can change every figure that comes out of its own world.
@@ -770,13 +777,54 @@ mod imp {
                 0 => total,
                 start => now.saturating_sub(start),
             };
-            stats.ns_billed = own_part.max(total.saturating_sub(FREE_SETUP_NS)) as f64;
+            run.ns_billed = own_part.max(total.saturating_sub(FREE_SETUP_NS));
             if self.heap_guard.hit.load(Ordering::Acquire) {
-                stats.out_of_memory = true;
-                stats.terminated = true;
+                run.out_of_memory = true;
+                run.terminated = true;
             }
-            (intents, stats)
+            run
         }
+    }
+
+    /// Reads what one tick of a bot came to.
+    pub fn read_run(run: RawRun) -> (UserIntents, V8TickStats) {
+        let mut stats = V8TickStats {
+            memory: run.memory,
+            terminated: run.terminated,
+            out_of_memory: run.out_of_memory,
+            ns_billed: run.ns_billed as f64,
+            ..Default::default()
+        };
+        let mut intents = UserIntents::new();
+        if let Ok(parsed) = json::parse(&run.result) {
+            stats.ns_parse = parsed.get("nsParse").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            stats.ns_setup = parsed.get("nsSetup").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            stats.ns_loop = parsed.get("nsLoop").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            stats.ns_mem = parsed.get("nsMem").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            stats.intents_cpu = parsed.get("intentsCpu").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            stats.inter_shard_memory = parsed
+                .get("interShardMemory")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            stats.log_count = parsed.get("logCount").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+            stats.first_log = parsed.get("firstLog").and_then(|v| v.as_str()).map(String::from);
+            stats.error = parsed.get("error").and_then(|v| v.as_str()).map(String::from);
+
+            for line in parsed.get("logs").and_then(|v| v.as_arr()).into_iter().flatten() {
+                let Some([message, escape]) = line.as_arr() else { continue };
+                if let Some(message) = message.as_str() {
+                    stats.logs.push((message.to_string(), escape.as_bool() != Some(false)));
+                }
+            }
+            for (id, text) in parsed.get("segments").and_then(|v| v.as_obj()).into_iter().flatten() {
+                if let (Ok(id @ 0..=99), Some(text)) = (id.parse::<u8>(), text.as_str()) {
+                    stats.segments.push((id, JsStr::from_utf8(text)));
+                }
+            }
+            intents = crate::read_intents(&parsed);
+        }
+        stats.error = run.error.or(stats.error);
+        (intents, stats)
     }
 
     impl Drop for V8BotRunner {
@@ -976,4 +1024,4 @@ mod imp {
 }
 
 #[cfg(feature = "v8-runtime")]
-pub use imp::{build_runtime_data_json, init_v8, init_v8_unguarded, BotStart, StopHandle, V8BotRunner, WorldFacts};
+pub use imp::{build_runtime_data_json, init_v8, read_run, BotStart, StopHandle, V8BotRunner, WorldFacts};
