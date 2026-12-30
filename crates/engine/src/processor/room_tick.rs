@@ -1,6 +1,6 @@
 // mirror: @screeps/engine/src/processor.js
 // parity: FAITHFUL
-//! One room's tick: the orders of every object, then the movement round, then what each object does
+//! One room's tick: what the game's own creatures want (`npc`, `stronghold`), the orders of every object, then the movement round, then what each object does
 //! by itself. The orders live in `creeps`, `power_creeps`, `structures`, `spawns` and `controllers`;
 //! the rest in `upkeep`. Everything works on `Scope`, and this module reads off what changed.
 
@@ -10,8 +10,10 @@ use crate::doc::{Atom, Doc, DocRef, Obj, Val};
 use crate::hooks::ProcessorHooks;
 use crate::live::{truthy, Node, RoomObjects, V};
 use crate::processor::room_orders::{process_room_orders, PlayerOrders};
-use crate::processor::scope::{is, is_any, num, put, stored, text, Around, Effects, Scope};
-use crate::processor::{creeps, power_creeps, spawns, structures, upkeep, RoomCrash, RoomOutcome};
+use crate::processor::creeps::Orders;
+use crate::processor::npc::{self, Sides, Wishes};
+use crate::processor::scope::{is, is_any, num, put, stored, text, Around, Effects, Scope, Thing, INVADER, KEEPER};
+use crate::processor::{creeps, power_creeps, spawns, stronghold, structures, upkeep, RoomCrash, RoomOutcome};
 use crate::world::{RoomSnapshot, RoomTerrain};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -37,6 +39,8 @@ pub struct P3RoomResult {
     pub unchanged: bool,
     /// The room's event log of this tick, or nothing when nothing happened that belongs in it.
     pub event_log: Option<Arc<str>>,
+    /// Nothing happened: at most the action logs of the tick before were wiped.
+    pub is_quiet: bool,
 }
 
 fn untouched(prev: &RoomSnapshot, crash: Option<String>) -> P3RoomResult {
@@ -54,6 +58,7 @@ fn untouched(prev: &RoomSnapshot, crash: Option<String>) -> P3RoomResult {
         surviving_docs: Vec::new(),
         unchanged: true,
         event_log: None,
+        is_quiet: true,
     }
 }
 
@@ -99,47 +104,55 @@ fn process(
     let mut s = Scope::new(objects, terrain, &prev.name, game_time, around, hooks, effects);
 
     let mut nuke_lands = false;
+    let (mut keepers, mut invaders, mut core) = (Vec::new(), Vec::new(), None);
     for (_, o) in s.objects.iter() {
         if truthy(&o.get("actionLog")) {
             o.set(atom!("actionLog"), V::Null);
         }
         if is(o, "creep") {
             put(o, atom!("_ticksToLive"), num(o, "ageTime") - game_time as f64);
+            match o.get("user").as_str() {
+                Some(KEEPER) => keepers.push(o.clone()),
+                Some(INVADER) if !truthy(&o.get("strongholdId")) => invaders.push(o.clone()),
+                _ => {}
+            }
+        }
+        if is(o, "invaderCore") && truthy(&o.get("user")) {
+            core = Some(o.clone());
         }
         if is(o, "observer") && truthy(&o.get("observeRoom")) {
             o.set(atom!("observeRoom"), V::Null);
         }
         nuke_lands |= is(o, "nuke") && num(o, "landTime") == game_time as f64 + 1.0;
     }
+
+    let mut wishes = Wishes::default();
+    if !invaders.is_empty() {
+        let sides = Sides::of(&s, Some(INVADER.to_string()));
+        invaders.iter().for_each(|i| npc::invader(&s, i, &sides, &mut wishes));
+    }
+    if let Some(core) = core {
+        stronghold::decide(&mut s, &core, &mut wishes);
+    }
+    keepers.iter().for_each(|k| npc::keeper(&s, k, &mut wishes));
     spawns::switch_spawns(&mut s);
 
     process_room_orders(orders, &mut s);
+    // The game's own creatures come first, as in the official engine.
+    for (o, given) in &wishes.0 {
+        carry_out(&mut s, o, given);
+    }
     if !intents.is_empty() {
         for key in s.objects.keys_snapshot() {
             let Some(given) = intents.get(key.as_str()) else { continue };
             let Some(o) = s.objects.get(key.as_str()) else { continue };
             // Nothing may start to grow in a spawn that a nuke is about to empty.
-            let without_spawning;
-            let given = if nuke_lands && given.contains_key("createCreep") {
+            if nuke_lands && given.contains_key("createCreep") {
                 let mut rest = given.clone();
                 rest.remove("createCreep");
-                without_spawning = rest;
-                &without_spawning
+                carry_out(&mut s, &o, &rest);
             } else {
-                given
-            };
-            if is(&o, "creep") {
-                creeps::creep_orders(&mut s, &o, given);
-            } else if is(&o, "powerCreep") {
-                power_creeps::power_creep_orders(&mut s, &o, given);
-            } else {
-                structures::structure_orders(&mut s, &o, given);
-            }
-            if let Some(order) = given.get("notifyWhenAttacked") {
-                if is_any(&o, &["creep", "powerCreep"]) || construction_cost(&text(&o, "type")).is_some() {
-                    let wants = order.get("enabled").and_then(Val::as_bool).unwrap_or(false);
-                    o.set(atom!("notifyWhenAttacked"), V::Bool(wants));
-                }
+                carry_out(&mut s, &o, given);
             }
         }
     }
@@ -161,6 +174,31 @@ fn process(
     result(prev, &s)
 }
 
+fn carry_out(s: &mut Scope, o: &Thing, given: &Orders) {
+    if is(o, "creep") {
+        creeps::creep_orders(s, o, given);
+    } else if is(o, "powerCreep") {
+        power_creeps::power_creep_orders(s, o, given);
+    } else {
+        structures::structure_orders(s, o, given);
+    }
+    if let Some(order) = given.get("notifyWhenAttacked") {
+        if is_any(o, &["creep", "powerCreep"]) || construction_cost(&text(o, "type")).is_some() {
+            let wants = order.get("enabled").and_then(Val::as_bool).unwrap_or(false);
+            o.set(atom!("notifyWhenAttacked"), V::Bool(wants));
+        }
+    }
+}
+
+/// The two differ in nothing but an action log that is gone.
+fn is_wiped(was: &Obj, now: &Obj) -> bool {
+    let (was, now) = (&was.entries, &now.entries);
+    let is_same = |((key, was), (other, now)): (&(Atom, Val), &(Atom, Val))| {
+        key == other && (was == now || key.as_str() == "actionLog" && now.is_null())
+    };
+    was.len() == now.len() && was.iter().zip(now.iter()).all(is_same)
+}
+
 /// Compares every object with what it was. Untouched objects keep their document.
 fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
     let mut res = untouched(prev, None);
@@ -177,6 +215,7 @@ fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
         };
         match now {
             Some(now) => {
+                res.is_quiet &= is_wiped(&doc.obj, &now);
                 let new_doc = Doc::new(doc.seq, now);
                 res.outcome.updated_docs.push(new_doc.clone());
                 res.surviving_docs.push(new_doc);
@@ -191,7 +230,9 @@ fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
     }
     res.event_log = (!s.events.is_empty()).then(|| format!("[{}]", s.events).into());
     // An event log lasts one tick, so a room that had one is changed when it is gone.
-    res.unchanged = res.event_log == prev.event_log
+    res.is_quiet &= res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
+    res.unchanged = res.event_log.is_none()
+        && prev.event_log.is_none()
         && res.outcome.updated_docs.is_empty() && res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
     res
 }

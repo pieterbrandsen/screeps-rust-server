@@ -453,6 +453,7 @@ impl TickEngine {
                 continue;
             }
             let room_name = res.outcome.room;
+            let quiet_room = res.is_quiet.then(|| room_name.clone());
             for rid in &res.outcome.removed_ids {
                 world.index.object_room.remove(rid);
             }
@@ -492,6 +493,9 @@ impl TickEngine {
             snap.last_active = game_time;
             snap.event_log = res.event_log;
             world.install_room(Arc::new(snap));
+            if let Some(room) = quiet_room {
+                world.settle_room(&room);
+            }
             for (room, new) in elsewhere {
                 launched.push((room, new));
             }
@@ -531,7 +535,9 @@ impl TickEngine {
         let t_p6 = util::sys::thread_cpu_time_ns();
         world.policy.vclock.advance();
         let next_tick = world.game_time();
-        crate::cron::cronjobs::run_all(world, next_tick);
+        for (room, id, doc) in crate::cron::cronjobs::run_all(world, next_tick) {
+            self.record_history(world, &room, next_tick, vec![(id, doc)]);
+        }
         if world.access.dirty || next_tick.saturating_sub(world.access.built_at) >= 21 {
             world.access.accessible_rooms.clear();
             for (rname, snap) in &world.rooms {

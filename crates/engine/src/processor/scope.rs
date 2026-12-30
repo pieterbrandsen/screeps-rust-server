@@ -69,6 +69,7 @@ pub struct Scope<'a> {
     /// What happened this tick, as the inside of the JSON list that `Room.getEventLog` reads.
     pub events: String,
     next_key: u64,
+    throws: u64,
     /// Energy in all working spawns and extensions once every order is done.
     pub energy_available: f64,
 }
@@ -299,12 +300,28 @@ impl<'a> Scope<'a> {
             logs: Default::default(),
             events: String::new(),
             next_key: 0,
+            throws: 0,
             energy_available: 0.0,
         }
     }
 
     pub fn now(&self) -> f64 {
         self.time as f64
+    }
+
+    /// A number from 0 up to 1, of the room and tick's own, so that a run can be repeated.
+    pub fn dice(&mut self) -> f64 {
+        self.throws += 1;
+        self.hooks.fixed_dice.unwrap_or_else(|| {
+            let seed = util::hash::fx_hash_str(&format!("{}:{}:{}", self.room, self.time, self.throws));
+            (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) as f64 / (1u64 << 53) as f64
+        })
+    }
+
+    pub fn shuffle<T>(&mut self, all: &mut [T]) {
+        for i in 0..all.len() {
+            all.swap(i, i + (self.dice() * (all.len() - i) as f64) as usize);
+        }
     }
 
     // ---- the action log ----
@@ -637,6 +654,9 @@ impl<'a> Scope<'a> {
             if let Some(unborn) = self.creep_inside(structure) {
                 self.remove(&unborn);
             }
+        }
+        if is(structure, "invaderCore") {
+            super::stronghold::core_falls(self, structure);
         }
         if attack == Some(Attack::Nuke) {
             return;

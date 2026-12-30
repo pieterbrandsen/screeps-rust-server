@@ -307,3 +307,16 @@ fn the_game_port_does_not_answer_the_console() {
     assert!(ask(http).unwrap().contains("not found"));
     assert!(get(http, "/greeting", "").contains("not found"));
 }
+
+#[test]
+fn the_console_places_a_stronghold_that_unfolds() {
+    let (_server, _, cli) = start("stronghold");
+    let count = |kind: &str| say(cli, &format!(r#"storage.db["rooms.objects"].count({{type:"{kind}",strongholdId:{{$ne:null}}}})"#));
+    let rooms = say(cli, r#"storage.db["rooms.objects"].find({type:"source"}).then(s => s.map(o => o.room).join(" "))"#);
+    let answer = say(cli, &format!("strongholds.spawn('{}', {{templateName:'nonsense'}})", rooms.split(' ').next().unwrap()));
+    assert!(answer.contains("invalid template"), "{answer}");
+    let is_placed = |room: &str| !say(cli, &format!("strongholds.spawn('{room}', {{templateName:'bunker1', deployTime:5}})")).contains("rror");
+    assert!(rooms.split(' ').any(is_placed), "{rooms}");
+    assert_eq!(count("invaderCore"), "1");
+    eventually("its towers stand", || count("tower") != "0");
+}

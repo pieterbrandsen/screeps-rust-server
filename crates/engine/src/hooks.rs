@@ -13,6 +13,8 @@ pub struct ProcessorHooks {
     pub actionlog_amounts: Option<Arc<dyn Fn(&str, &str, &str, f64) + Send + Sync>>,
     /// Custom intent handlers registered by mods (`intent_name -> handler`).
     pub custom_intents: HashMap<String, Arc<dyn Fn(&str, &str, &Obj) + Send + Sync>>,
+    /// What every throw of the dice in a room gives, for tests that need to know it.
+    pub fixed_dice: Option<f64>,
 }
 
 /// One room's history of `history_chunk_size` ticks: how it was, and what changed in it.

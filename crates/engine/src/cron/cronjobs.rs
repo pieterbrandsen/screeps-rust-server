@@ -1,12 +1,15 @@
 // mirror: @screeps/backend/lib/cronjobs.js
 // parity: FAITHFUL
-//! Deterministic vanilla cron jobs executed at `vclock(T+1)` with per-unit RNG streams
-//! and `policy.disabled_cronjobs` gating.
+//! Which job runs when, and the jobs about the market and power creeps. The same seed and tick give
+//! the same throws, and `policy.disabled_cronjobs` turns a job off.
 
+use super::{events, is_type, strongholds, Job};
 use crate::constants::{MARKET_TRANSACTIONS_KEPT, POWER_LEVEL_MULTIPLY, POWER_LEVEL_POW};
-use crate::doc::{Obj, Val};
+use crate::doc::{Doc, Obj, Val};
+use crate::processor::global::{num, text, LateChange};
+use crate::processor::npc::fields;
 use crate::world::World;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub const ALL_CRONJOBS: &[&str] = &[
     "roomsForceUpdate",
@@ -21,44 +24,136 @@ pub const ALL_CRONJOBS: &[&str] = &[
     "expandStrongholds",
 ];
 
-/// Runs all enabled vanilla cronjobs deterministically using `world.policy.cron_rng`.
-pub fn run_all(world: &mut World, tick: u64) {
-    if world.policy.cron_enabled("roomsForceUpdate") && tick % 20 == 0 {
-        let mut rng = world.policy.cron_rng("roomsForceUpdate", tick);
-        let _ = rng.next_u64();
+type JobFn = fn(&mut Job);
+
+/// How often a job runs, and what it does. "roomsForceUpdate" does nothing: every room knows when it changes
+/// next (`RoomSnapshot::due`).
+fn job_of(name: &str) -> Option<(u64, JobFn)> {
+    Some(match name {
+        "genPowerBanks" => (300, events::place_power_banks),
+        "genInvaders" => (300, events::send_raids),
+        "purgeTransactions" => (3600, |job| purge_transactions(job.world)),
+        "recreateNpcOrders" => (300, renew_npc_orders),
+        "calcMarketStats" => (3600, |job| calc_market_stats(job.world)),
+        "deletePowerCreeps" => (600, |job| delete_power_creeps(job.world)),
+        "genDeposits" => (300, events::place_deposits),
+        "genStrongholds" => (300, strongholds::generate),
+        "expandStrongholds" => (900, strongholds::expand),
+        _ => return None,
+    })
+}
+
+/// Runs the jobs whose turn it is and returns what they changed in rooms. One second of the official
+/// schedule is one tick here, so that a world runs the same at any speed.
+pub fn run_all(world: &mut World, tick: u64) -> Vec<LateChange> {
+    let mut changes = Vec::new();
+    for name in ALL_CRONJOBS {
+        let Some((every, job)) = job_of(name) else { continue };
+        if tick % every == 0 && world.policy.cron_enabled(name) {
+            let mut run = Job::new(world, name, tick);
+            job(&mut run);
+            changes.extend(run.finish());
+        }
     }
-    if world.policy.cron_enabled("genPowerBanks") && tick % 1000 == 0 {
-        let mut rng = world.policy.cron_rng("genPowerBanks", tick);
-        let _ = rng.next_u64();
+    changes
+}
+
+/// Runs a job at the word of the console, and answers whether it changed any room.
+pub fn run_now<R>(world: &mut World, name: &str, job: impl FnOnce(&mut Job) -> R) -> (R, bool) {
+    let tick = world.game_time();
+    let mut run = Job::new(world, name, tick);
+    let answer = job(&mut run);
+    let changes = run.finish();
+    let is_changed = !changes.is_empty();
+    world.outside_changes.extend(changes);
+    (answer, is_changed)
+}
+
+pub fn run_by_name(world: &mut World, name: &str) {
+    if let Some((_, job)) = job_of(name) {
+        run_now(world, name, job);
     }
-    if world.policy.cron_enabled("genInvaders") && tick % 500 == 0 {
-        let mut rng = world.policy.cron_rng("genInvaders", tick);
-        let _ = rng.next_u64();
+}
+
+/// Terminals that belong to nobody trade: always a mineral for sale, at times energy too, and at
+/// times they buy a mineral.
+fn renew_npc_orders(job: &mut Job) {
+    const MINERALS: [&str; 17] =
+        ["X", "Z", "K", "L", "U", "O", "O", "H", "H", "Z", "K", "L", "U", "O", "O", "H", "H"];
+    const PERIOD: f64 = 5000.0;
+    for name in job.normal_rooms() {
+        let is_npc = |o: &Obj| is_type(o, "terminal") && text(o, "user").is_empty();
+        let has_terminal = job.world.rooms.get(&name).is_some_and(|r| r.objects.iter().any(|o| is_npc(&o.obj)));
+        let Some(i) = job.world.meta.index_of(&name).filter(|_| has_terminal) else { continue };
+        if job.world.meta.plans[i].next_npc_order.is_some_and(|next| next > job.tick) {
+            continue;
+        }
+        let sold = job.pick(&MINERALS).copied().unwrap_or("H");
+        let bought = job.pick(&MINERALS).copied().unwrap_or("H");
+        let price = match sold {
+            "X" => 18_000.0,
+            "H" | "O" => 3000.0,
+            _ => 6000.0,
+        };
+        let mut orders = vec![("sell", sold, 40.0 * PERIOD, price)];
+        if job.dice() < 0.5 {
+            orders.push(("sell", "energy", 40.0 * PERIOD, 1000.0));
+        }
+        if job.dice() < 0.25 {
+            orders.push(("buy", bought, 20.0 * PERIOD, 1000.0));
+        }
+        job.world.market.orders.retain(|o| text(&o.obj, "roomName") != name);
+        for (kind, resource, amount, price) in orders {
+            let amount = Val::Num(amount);
+            let order = fields(&[
+                ("_id", Val::str(job.world.ids.next_id().as_str())),
+                ("created", Val::Num(job.tick as f64)),
+                ("createdTimestamp", Val::Num(job.world.policy.vclock.now_ms() as f64)),
+                ("active", Val::Bool(true)),
+                ("type", Val::str(kind)),
+                ("amount", amount.clone()),
+                ("remainingAmount", amount.clone()),
+                ("totalAmount", amount),
+                ("resourceType", Val::str(resource)),
+                ("price", Val::Num(price)),
+                ("roomName", Val::str(name.as_str())),
+            ]);
+            let doc = Doc::new(job.world.ids.next_seq(), order);
+            job.world.market.orders.push(doc);
+        }
+        let wait = (PERIOD * (0.8 + 0.4 * job.dice())).round() as u64;
+        job.world.meta.plans[i].next_npc_order = Some(job.tick + wait);
     }
-    if world.policy.cron_enabled("purgeTransactions") && tick % 10000 == 0 {
-        purge_transactions(world);
+}
+
+/// What was sold per good and day in the last two weeks, from what players can still see of it.
+fn calc_market_stats(world: &mut World) {
+    const TWO_WEEKS_MS: f64 = 14.0 * 24.0 * 3600.0 * 1000.0;
+    let since = world.policy.vclock.now_ms() as f64 - TWO_WEEKS_MS;
+    let mut days: BTreeMap<(String, String), Vec<(f64, f64, f64)>> = BTreeMap::new();
+    for record in world.market.money_history.values().flatten() {
+        let Some(about) = record.get("market").and_then(Val::as_obj) else { continue };
+        if text(record, "type") == "market.sell" && num(record, "date") > since {
+            let day = util::date::day_of_ms(num(record, "date") as u64);
+            let sale = (num(about, "amount"), num(about, "price"), num(record, "change"));
+            days.entry((text(about, "resourceType").to_string(), day)).or_default().push(sale);
+        }
     }
-    if world.policy.cron_enabled("recreateNpcOrders") && tick % 1000 == 0 {
-        let mut rng = world.policy.cron_rng("recreateNpcOrders", tick);
-        let _ = rng.next_u64();
-    }
-    if world.policy.cron_enabled("calcMarketStats") && tick % 1000 == 0 {
-        let mut rng = world.policy.cron_rng("calcMarketStats", tick);
-        let _ = rng.next_u64();
-    }
-    if world.policy.cron_enabled("deletePowerCreeps") && tick % 1000 == 0 {
-        delete_power_creeps(world);
-    }
-    if world.policy.cron_enabled("genDeposits") && tick % 1000 == 0 {
-        let mut rng = world.policy.cron_rng("genDeposits", tick);
-        let _ = rng.next_u64();
-    }
-    if world.policy.cron_enabled("genStrongholds") && tick % 2000 == 0 {
-        let mut rng = world.policy.cron_rng("genStrongholds", tick);
-        let _ = rng.next_u64();
-    }
-    if world.policy.cron_enabled("expandStrongholds") && tick % 500 == 0 {
-        crate::cron::strongholds::expand_strongholds(world, tick);
+    let rounded = |v: f64| Val::Num((v * 1000.0).round() / 1000.0);
+    world.market.stats.clear();
+    for ((resource, day), sales) in days {
+        let volume: f64 = sales.iter().map(|(amount, ..)| amount).sum();
+        let average = sales.iter().map(|(.., change)| change).sum::<f64>() / volume;
+        let spread: f64 = sales.iter().map(|(amount, price, _)| amount * (price - average).powi(2) / volume).sum();
+        let stats = fields(&[
+            ("resourceType", Val::str(resource.as_str())),
+            ("date", Val::str(day)),
+            ("transactions", Val::Num(sales.len() as f64)),
+            ("volume", Val::Num(volume)),
+            ("avgPrice", rounded(average)),
+            ("stddevPrice", rounded(spread.sqrt())),
+        ]);
+        world.market.stats.entry(resource).or_default().push(stats);
     }
 }
 
@@ -119,5 +214,55 @@ mod tests {
         delete_power_creeps(&mut world);
         assert_eq!(world.users["u1"].power_creeps.len(), 2);
         assert_eq!(world.users["u1"].power, 4000.0);
+    }
+
+    #[test]
+    fn terminals_of_nobody_trade() {
+        let mut world = crate::cron::testing::world();
+        run_all(&mut world, 300);
+        let terminals = crate::cron::testing::all(&world, "terminal").len();
+        let orders = |world: &World| world.market.orders.iter().map(|o| o.obj.clone()).collect::<Vec<_>>();
+        let first = orders(&world);
+        assert!(terminals > 0 && (terminals..=3 * terminals).contains(&first.len()));
+        assert!(first.iter().all(|o| num(o, "amount") >= 100_000.0 && num(o, "price") >= 1000.0));
+        run_all(&mut world, 600);
+        assert_eq!(orders(&world), first);
+        run_all(&mut world, 6600);
+        let renewed = orders(&world);
+        assert!((terminals..=3 * terminals).contains(&renewed.len()));
+        assert!(renewed.iter().all(|o| num(o, "created") == 6600.0));
+    }
+
+    #[test]
+    fn the_market_history_counts_sales_per_day() {
+        let mut world = World::new(Policy::default());
+        let now = world.policy.vclock.now_ms() as f64;
+        let sale = |kind: &str, date: f64, amount: f64, price: f64| {
+            let about = [("resourceType", Val::str("H")), ("amount", Val::Num(amount)), ("price", Val::Num(price))];
+            let change = Val::Num(amount * price);
+            let date = Val::Num(date);
+            fields(&[("date", date), ("type", Val::str(kind)), ("change", change), ("market", Val::Obj(fields(&about)))])
+        };
+        let records = vec![
+            sale("market.sell", now - 15.0 * 86_400_000.0, 9.0, 9.0),
+            sale("market.sell", now, 100.0, 1.0),
+            sale("market.sell", now, 300.0, 2.0),
+            sale("market.buy", now, 300.0, 2.0),
+        ];
+        world.market.money_history.insert("u1".into(), records);
+        calc_market_stats(&mut world);
+        let stats = &world.market.stats["H"];
+        assert_eq!(stats.len(), 1);
+        let of = |key: &str| num(&stats[0], key);
+        assert_eq!((of("transactions"), of("volume"), of("avgPrice"), of("stddevPrice")), (2.0, 400.0, 1.75, 0.433));
+    }
+
+    #[test]
+    fn a_job_that_is_turned_off_does_nothing() {
+        let mut world = crate::cron::testing::world();
+        world.policy.disabled_cronjobs = ALL_CRONJOBS.iter().map(|name| name.to_string()).collect();
+        assert!(run_all(&mut world, 3600).is_empty() && world.market.orders.is_empty());
+        world.policy.disabled_cronjobs.clear();
+        assert!(!run_all(&mut world, 3600).is_empty());
     }
 }

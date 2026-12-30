@@ -95,7 +95,7 @@ impl RoomEdits {
         self.changes.push((room.to_string(), id.to_string(), None));
     }
 
-    fn install(self, world: &mut World) -> Vec<LateChange> {
+    pub fn install(self, world: &mut World) -> Vec<LateChange> {
         let changed: std::collections::HashSet<&String> = self.changes.iter().map(|(room, ..)| room).collect();
         for (room, docs) in self.rooms {
             if !changed.contains(&room) {

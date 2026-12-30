@@ -2,6 +2,7 @@
 //! `AccessSnapshot`, `RoomSnapshot`, `UserState`, `MarketState`, `ActiveSet`,
 //! `WorldIndex`, `Command`, and lock-free `WorldView`.
 
+use crate::constants::{EFFECT_COLLAPSE_TIMER, EFFECT_INVULNERABILITY, INVADER_CORE_CONTROLLER_DOWNGRADE, TOWER_ENERGY_COST};
 use crate::doc::{DocRef, Obj, Val};
 use crate::ids::IdGen;
 use crate::policy::Policy;
@@ -32,7 +33,20 @@ pub struct RoomsMeta {
     pub open_times: Vec<Option<u64>>,
     pub novice: Vec<Option<u64>>,
     pub respawn_area: Vec<Option<u64>>,
+    pub plans: Vec<RoomPlans>,
     by_name: HashMap<String, usize>,
+}
+
+/// What the jobs of `cron` have in mind for a room.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoomPlans {
+    pub is_highway: bool,
+    pub deposit_type: Option<String>,
+    /// How much has to be harvested before a raid comes.
+    pub invader_goal: Option<f64>,
+    /// The ticks of the next power bank and of the next orders of a terminal that is nobody's.
+    pub power_bank_time: Option<u64>,
+    pub next_npc_order: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -60,6 +74,7 @@ impl RoomsMeta {
             open_times: Vec::new(),
             novice: Vec::new(),
             respawn_area: Vec::new(),
+            plans: Vec::new(),
             by_name: HashMap::new(),
         }
     }
@@ -80,6 +95,7 @@ impl RoomsMeta {
         self.open_times.push(None);
         self.novice.push(None);
         self.respawn_area.push(None);
+        self.plans.push(RoomPlans::default());
         idx
     }
 
@@ -272,17 +288,28 @@ fn next_timer(doc: &DocRef) -> u64 {
         _ => u64::MAX,
     };
     let inner = |key: &str, timer: &str| time(doc.get(key).and_then(Val::as_obj).and_then(|o| o.get(timer)));
-    const TIMERS: [&str; 7] =
-        ["ageTime", "nextRegenerationTime", "downgradeTime", "decayTime", "nextDecayTime", "nextSpawnTime", "landTime"];
+    const TIMERS: [&str; 8] = [
+        "ageTime", "nextRegenerationTime", "downgradeTime", "decayTime", "nextDecayTime", "nextSpawnTime", "landTime",
+        "deployTime",
+    ];
     let mut next = TIMERS.iter().map(|key| time(doc.get(key))).min().unwrap_or(u64::MAX);
     next = next.min(inner("spawning", "spawnTime")).min(inner("reservation", "endTime"));
-    // These follow the clock or a period instead of one moment.
-    let has_effects = match doc.get("effects") {
-        Some(Val::Arr(all)) => !all.is_empty(),
-        Some(Val::Obj(all)) => !all.is_empty(),
-        _ => false,
+    let effects: Vec<&Val> = match doc.get("effects") {
+        Some(Val::Arr(all)) => all.iter().collect(),
+        Some(Val::Obj(all)) => all.entries.iter().map(|(_, e)| e).collect(),
+        _ => Vec::new(),
     };
-    if has_effects
+    let mut has_power = false;
+    for e in effects.into_iter().filter_map(Val::as_obj) {
+        match e.get("effect").and_then(Val::as_f64) {
+            Some(EFFECT_COLLAPSE_TIMER) => next = next.min(time(e.get("endTime"))),
+            // Nothing happens when it runs out.
+            Some(EFFECT_INVULNERABILITY) => {}
+            _ => has_power = true,
+        }
+    }
+    // These follow the clock or a period instead of one moment.
+    if has_power
         || matches!(doc.get("observeRoom"), Some(Val::Str(_)))
         || doc.get("unstableDate").and_then(Val::as_f64).is_some()
         || matches!(doc.get("decayTime"), Some(Val::Obj(_)))
@@ -298,7 +325,11 @@ impl RoomSnapshot {
         let mut controller_level = 0u8;
         let mut timer = u64::MAX;
         let mut observed = Vec::new();
+        let mut core = None;
         for d in &objects {
+            if d.get("type").and_then(Val::as_str) == Some("invaderCore") {
+                core = Some(d);
+            }
             if controller_user.is_none() && d.get("type").and_then(Val::as_str) == Some("controller") {
                 controller_user = d.get("user").and_then(Val::as_str).map(String::from);
                 controller_level = d.get("level").and_then(Val::as_f64).unwrap_or(0.0) as u8;
@@ -309,6 +340,9 @@ impl RoomSnapshot {
             {
                 observed.push((user.to_string(), room.to_string()));
             }
+        }
+        if let Some(core) = core {
+            timer = timer.min(core_timer(&objects, core));
         }
         Self {
             name,
@@ -503,6 +537,39 @@ impl ActiveSet {
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
     }
+}
+
+/// When the invader core here has something to do again, after a tick in which it did nothing.
+fn core_timer(objects: &[DocRef], core: &DocRef) -> u64 {
+    let num = |o: &Obj, key: &str| o.get(key).and_then(Val::as_f64).unwrap_or(0.0);
+    let Some(user) = core.get("user").and_then(Val::as_str) else { return u64::MAX };
+    let mut next = u64::MAX;
+    for o in objects {
+        let owner = o.get("user").and_then(Val::as_str);
+        match o.get("type").and_then(Val::as_str) {
+            Some("controller") if owner == Some(user) => {
+                let kept = num(&o.obj, "downgradeTime") - INVADER_CORE_CONTROLLER_DOWNGRADE;
+                next = next.min((kept + 25.0).max(0.0) as u64);
+            }
+            Some("controller") if owner.is_some() => return 0,
+            Some("controller") => {
+                // A room where nothing happens runs once in about a hundred ticks in the official game,
+                // so that is how far the reservation runs down before the core tops it up.
+                let reservation = o.get("reservation").and_then(Val::as_obj);
+                next = next.min(reservation.map_or(0.0, |r| num(r, "endTime") - 4900.0).max(0.0) as u64);
+            }
+            // The core throws the dice to fill this tower.
+            Some("tower") if owner == Some(user) => {
+                let energy = o.get("store").and_then(Val::as_obj).map_or(0.0, |store| num(store, "energy"));
+                if energy <= 2.0 * TOWER_ENERGY_COST {
+                    return 0;
+                }
+            }
+            Some("nuke") => return 0,
+            _ => {}
+        }
+    }
+    next
 }
 
 /// Cached access snapshot rebuilt on a 21-tick cadence when dirty.

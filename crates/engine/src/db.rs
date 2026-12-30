@@ -207,11 +207,7 @@ fn room_doc(world: &World, i: usize) -> Obj {
     let mut put = |key: &str, val: Val| doc.set(Atom::new(key), val);
     put("_id", Val::str(name.as_str()));
     put("status", Val::str(if meta.statuses[i] == RoomStatus::OutOfBorders { "out of borders" } else { "normal" }));
-    for (key, times) in [("openTime", &meta.open_times), ("novice", &meta.novice), ("respawnArea", &meta.respawn_area)] {
-        if let Some(time) = times[i] {
-            put(key, Val::Num(time as f64));
-        }
-    }
+    crate::persist::room_facts(meta, i).entries.into_iter().for_each(|(key, val)| doc.set(key, val));
     with_extra(world, "rooms", name, doc)
 }
 
@@ -219,13 +215,16 @@ pub fn put_room_doc(world: &mut World, name: &str, doc: &Obj) -> Result<(), Stri
     let (x, y) = crate::common::room_name_to_xy(name).ok_or_else(|| format!("{name} is no name of a room"))?;
     let is_normal = doc.get("status").and_then(Val::as_str).is_none_or(|s| s == "normal");
     let i = world.meta.insert(name.to_string(), x, y, if is_normal { RoomStatus::Normal } else { RoomStatus::OutOfBorders });
-    let time = |key: &str| doc.get(key).and_then(Val::as_f64).map(|t| t as u64);
-    (world.meta.open_times[i], world.meta.novice[i], world.meta.respawn_area[i]) =
-        (time("openTime"), time("novice"), time("respawnArea"));
+    let facts = json::parse(&Val::Obj(doc.clone()).to_json_string()).map_err(|e| e.to_string())?;
+    crate::persist::take_room_facts(&mut world.meta, i, &facts);
     let known = |key: &str, val: &Val| match key {
         "_id" => true,
         "status" => matches!(val.as_str(), Some("normal" | "out of borders")),
-        "openTime" | "novice" | "respawnArea" => val.as_f64().is_some(),
+        "bus" => val.as_bool().is_some(),
+        "depositType" => val.as_str().is_some(),
+        "openTime" | "novice" | "respawnArea" | "invaderGoal" | "powerBankTime" | "nextNpcMarketOrder" => {
+            val.as_f64().is_some()
+        }
         _ => false,
     };
     let extra = Obj { entries: doc.entries.iter().filter(|(k, v)| !known(k.as_str(), v)).cloned().collect() };

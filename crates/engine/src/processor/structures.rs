@@ -73,6 +73,7 @@ pub fn structure_orders(s: &mut Scope, o: &Thing, orders: &Orders) {
                 o.set(atom!("observeRoom"), V::str(order_text(order, "roomName")));
             }
         }
+        "invaderCore" => super::stronghold::core_orders(s, o, orders),
         "rampart" => {
             if let Some(order) = order("setPublic") {
                 let is_public = order.get("isPublic").and_then(Val::as_bool).unwrap_or(false);
@@ -113,7 +114,7 @@ fn link_transfer(s: &mut Scope, link: &Thing, order: &Obj) {
 }
 
 /// What a tower does at this distance; nothing when it lacks the energy for a shot.
-fn tower_power(s: &Scope, tower: &Thing, target: &Thing, full: f64) -> f64 {
+pub(super) fn tower_power(s: &Scope, tower: &Thing, target: &Thing, full: f64) -> f64 {
     if stored(tower, "energy") < TOWER_ENERGY_COST {
         return 0.0;
     }

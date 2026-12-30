@@ -112,6 +112,63 @@ pub fn mineral_density(density: f64) -> f64 {
     table("MINERAL_DENSITY").get(&(density as u32).to_string()).and_then(|v| v.as_f64()).unwrap_or(0.0)
 }
 
+/// One object of a stronghold, seen from its core.
+pub struct Part {
+    pub kind: &'static str,
+    pub dx: i32,
+    pub dy: i32,
+}
+
+pub struct Stronghold {
+    pub level: usize,
+    pub behavior: &'static str,
+    pub reward_level: usize,
+    pub structures: Vec<Part>,
+}
+
+pub fn stronghold_names() -> Vec<&'static str> {
+    table("STRONGHOLDS").as_obj().into_iter().flatten().map(|(name, _)| name.as_str()).collect()
+}
+
+pub fn stronghold(name: &str) -> Option<Stronghold> {
+    let plan = table("STRONGHOLDS").get(name)?;
+    let number = |o: &Json, key: &str| o.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let structures = plan.get("structures")?.as_arr()?;
+    let core = structures.iter().find(|o| o.get("level").is_some())?;
+    let part = |o: &'static Json| {
+        Some(Part { kind: o.get("type")?.as_str()?, dx: number(o, "dx") as i32, dy: number(o, "dy") as i32 })
+    };
+    Some(Stronghold {
+        level: number(core, "level") as usize,
+        behavior: core.get("strongholdBehavior")?.as_str()?,
+        reward_level: number(plan, "rewardLevel") as usize,
+        structures: structures.iter().filter_map(part).collect(),
+    })
+}
+
+/// Goods with what one of them counts for, and how much there is to be had of them together.
+pub type Rewards = (Vec<(&'static str, f64)>, f64);
+
+fn numbers(name: &str) -> Vec<f64> {
+    table(name).as_arr().into_iter().flatten().filter_map(|v| v.as_f64()).collect()
+}
+
+pub fn deposit_types() -> Vec<&'static str> {
+    table("STRONGHOLD_CORE_REWARDS").as_obj().into_iter().flatten().map(|(name, _)| name.as_str()).collect()
+}
+
+pub fn core_rewards(deposit_type: &str, level: usize) -> Option<Rewards> {
+    let goods = table("STRONGHOLD_CORE_REWARDS").get(deposit_type)?.as_arr()?;
+    let goods = goods.iter().filter_map(|r| r.as_str()).zip(numbers("STRONGHOLD_CORE_DENSITIES")).take(level + 1);
+    Some((goods.collect(), *numbers("STRONGHOLD_CORE_AMOUNTS").get(level)?))
+}
+
+pub fn container_rewards(level: usize) -> Rewards {
+    let goods = table("STRONGHOLD_CONTAINER_REWARDS").as_obj().into_iter().flatten();
+    let goods = goods.filter_map(|(name, worth)| Some((name.as_str(), worth.as_f64()?))).collect();
+    (goods, numbers("STRONGHOLD_CONTAINER_AMOUNTS").get(level).copied().unwrap_or(0.0))
+}
+
 /// The density for a throw of the dice between 0 and 1.
 pub fn density_for(dice: f64) -> f64 {
     for density in 1..=4u32 {

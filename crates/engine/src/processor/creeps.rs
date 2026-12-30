@@ -150,7 +150,11 @@ pub fn withdraw(s: &mut Scope, creep: &Thing, order: &Obj) {
         return;
     }
     let amount = amount.min(free).min(stored(&target, resource));
-    if amount <= 0.0 {
+    if amount < 0.0 {
+        return;
+    }
+    s.moved_goods(&target, creep, resource, amount);
+    if amount == 0.0 {
         return;
     }
     add_stored(creep, resource, amount);
@@ -159,7 +163,6 @@ pub fn withdraw(s: &mut Scope, creep: &Thing, order: &Obj) {
         free_lab(&target, resource);
     }
     s.log_goods(creep, "withdraw", &target, resource, amount);
-    s.moved_goods(&target, creep, resource, amount);
 }
 
 pub fn pickup(s: &mut Scope, creep: &Thing, order: &Obj) {
@@ -263,6 +266,8 @@ fn dismantle(s: &mut Scope, creep: &Thing, order: &Obj) {
 fn harvest(s: &mut Scope, creep: &Thing, order: &Obj) {
     let Some(target) = s.target_within(creep, order, 1) else { return };
     let power = |per_part| strength(creep, "work", "harvest", per_part);
+    // The event log tells the strength of the blow on a mineral, also when less was left.
+    let mut struck = f64::NAN;
     let (resource, amount) = match target.get("type").as_str() {
         Some("source") => {
             let mine = |holder: V| holder.as_str().is_none_or(|u| Some(u) == owner_of(creep).as_deref());
@@ -281,7 +286,8 @@ fn harvest(s: &mut Scope, creep: &Thing, order: &Obj) {
             let (x, y) = pos(&target);
             let Some(extractor) = s.at(x, y, "extractor") else { return };
             let is_foreign = owner_of(&extractor).is_some() && !same_owner(&extractor, creep);
-            let amount = power(HARVEST_MINERAL_POWER).min(num(&target, "mineralAmount"));
+            struck = power(HARVEST_MINERAL_POWER);
+            let amount = struck.min(num(&target, "mineralAmount"));
             if is_foreign || !s.is_active(&extractor) || num(&extractor, "cooldown") > 0.0 || amount <= 0.0 {
                 return;
             }
@@ -309,7 +315,7 @@ fn harvest(s: &mut Scope, creep: &Thing, order: &Obj) {
     s.drop_excess(creep, &resource);
     s.log_at(creep, "harvest", &target);
     if !is(&target, "deposit") {
-        s.event(EVENT_HARVEST, creep, &[("targetId", V::str(id_of(&target))), ("amount", V::Num(amount))]);
+        s.event(EVENT_HARVEST, creep, &[("targetId", V::str(id_of(&target))), ("amount", V::Num(struck.max(amount)))]);
     }
 }
 

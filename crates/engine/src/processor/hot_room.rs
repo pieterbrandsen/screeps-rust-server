@@ -10,6 +10,7 @@ use crate::constants::{
 };
 use crate::doc::{Doc, DocRef, Id, Obj, Val};
 use crate::intents::TypedIntent;
+use crate::processor::scope::{INVADER, KEEPER};
 use crate::processor::source::{room_capacity, SourceState};
 use crate::world::{RoomSnapshot, RoomTerrain};
 use std::collections::HashMap;
@@ -227,6 +228,7 @@ impl HotRoomState {
                 && !stored.is_some_and(|s| s.entries.iter().any(holds_other))
                 && !c.get("body").and_then(Val::as_arr).is_some_and(|b| b.iter().any(is_boosted))
                 && (owner.is_none() || c.get("user").and_then(Val::as_str) == owner)
+                && !matches!(c.get("user").and_then(Val::as_str), Some(INVADER | KEEPER))
         };
         let is_plain_spawn = |s: &DocRef| {
             is_unset(s, "spawning")

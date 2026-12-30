@@ -5,6 +5,9 @@ use crate::shared::Shared;
 use crate::{lane_rules, AppState};
 use backend::cli::{handle_http_cli, CliConfig};
 use backend::http::read_request;
+use engine::cron::cronjobs::run_now;
+use engine::cron::{strongholds, Job};
+use engine::processor::rules;
 use engine::db::{self, Write};
 use engine::doc::{Obj, Val};
 use engine::world::Command;
@@ -372,7 +375,29 @@ fn server_call(g: &mut AppState, name: &str, args: &str) -> Result<String, Strin
             Json::Null
         }
         "cronjobs" => Json::Arr(engine::cron::cronjobs::ALL_CRONJOBS.iter().map(|j| Json::Str(j.to_string())).collect()),
-        "strongholdTemplates" => Json::Obj(Vec::new()),
+        "runCronjob" => {
+            engine::cron::cronjobs::run_by_name(&mut g.world, &first);
+            Json::Null
+        }
+        "strongholdTemplates" => {
+            let about = |name: &str| {
+                let level = rules::stronghold(name).map_or(0, |plan| plan.level);
+                Json::Obj(vec![("description".into(), Json::Str(format!("Level {level} Stronghold")))])
+            };
+            Json::Obj(rules::stronghold_names().into_iter().map(|name| (name.to_string(), about(name))).collect())
+        }
+        "spawnStronghold" => {
+            let opt = |key: &str| arg(1).and_then(|o| o.get(key));
+            let template = opt("templateName").and_then(Json::as_str);
+            let deploy_in = opt("deployTime").and_then(Json::as_f64).unwrap_or(1.0).max(1.0) as u64;
+            let place = |job: &mut Job| strongholds::place(job, &first, template, deploy_in);
+            run_now(&mut g.world, "spawnStronghold", place).0?;
+            Json::Str("OK".into())
+        }
+        "expandStronghold" => {
+            let room = g.world.index.object_room.get(&first).cloned().ok_or("There is no NPC Stronghold in this room")?;
+            Json::Bool(run_now(&mut g.world, "expandStronghold", |job| strongholds::expand_now(job, &room)).1)
+        }
         "ucs.randomToken" => Json::Str(new_uuid()?),
         "ucs.whitelist" => Json::Arr(lane_rules::whitelist(&g.rules, &g.world).into_iter().map(Json::Str).collect()),
         "ucs.whitelistAdd" => {

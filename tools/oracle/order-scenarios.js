@@ -73,7 +73,7 @@ const cases = [];
 /** `orders` maps an object id to its orders, all given by that object's owner unless `by` says else. */
 function add(name, objects, orders, more = {}) {
     // Owned structures only stand in rooms with a controller.
-    const held = objects.find(o => o.user && o.hits && o.room === HOME && !['creep', 'powerCreep'].includes(o.type));
+    const held = objects.find(o => o.user && o.user !== '2' && o.hits && o.room === HOME && !['creep', 'powerCreep'].includes(o.type));
     if (held && !objects.some(o => o.type === 'controller' && o.room === HOME)) objects = [controller(4, { user: held.user }), ...objects];
     const intents = more.intents || {};
     for (const [id, given] of Object.entries(orders || {})) {
@@ -361,5 +361,94 @@ add('fast contested tile', [controller(3), creep('a', 'owner', [10, 10], 'move 4
 add('fast step to the edge', [controller(3), miner('a', [48, 10])], { a: { move: { direction: 3 } } }, { ticks: 3 });
 add('fast death of age', [controller(3), miner('a', [10, 10], { ageTime: T + 2 })], { a: { move: { direction: 3 } } }, { ticks: 3 });
 add('fast refill', [controller(3), miner('a', [10, 10]), source('o', [30, 30], { energy: 10, nextRegenerationTime: T + 3 })], { a: { move: { direction: 3 } } }, { ticks: 4 });
+
+// ---- what the game's own creatures do ----
+const lair = (id, pos, more) => Object.assign({ _id: id, type: 'keeperLair' }, at(...pos), more);
+const keeper = (id, pos, more) => creep(id, '3', pos, '17tough 13move 10attack 10ranged_attack', Object.assign({ hits: 5000, hitsMax: 5000 }, more));
+const maze = tile([...Array(24)].flatMap((_, i) => [[12 + i, 20, '1'], [20, 21 + i, '2'], [21, 21 + i, i < 20 ? '1' : '0']]));
+const wild = (more = {}) => controller(0, more);
+add('keeper goes to its source', [source('o', [25, 25]), keeper('k', [21, 22]), road('r', [23, 24])], null, { ticks: 6 });
+add('keeper around a wall', [mineral('m', [23, 18]), keeper('k', [22, 22])], null, { ticks: 8, terrain: maze });
+add('keeper far from everything', [source('o', [35, 25]), keeper('k', [21, 22])], null, { ticks: 2 });
+add('keeper hits one', [source('o', [25, 25]), keeper('k', [24, 24]), creep('a', 'owner', [23, 23], '9move 9work'), creep('b', 'owner', [26, 24], '3move')], null, { ticks: 3 });
+add('keeper hits all', [source('o', [25, 25]), keeper('k', [24, 24]), creep('a', 'owner', [23, 23], '9move 9work'), creep('b', 'owner', [25, 24], '3move')], null, { ticks: 3 });
+add('keeper leaves invaders be', [source('o', [25, 25]), keeper('k', [24, 24]), creep('i', '2', [23, 23], '3move 2attack')], null, { ticks: 3 });
+
+const raider = (id, pos, more) => creep(id, '2', pos, '2tough 4move ranged_attack work attack move', more);
+const shooter = (id, pos, more) => creep(id, '2', pos, '2tough 4move 3ranged_attack move', more);
+const healer = (id, pos, more) => creep(id, '2', pos, '4move 5heal move', more);
+const target = (pos, more) => creep('a', 'owner', pos, '20tough 5move', more);
+add('raider walks to a creep', [wild(), raider('i', [30, 30]), target([25, 12])], null, { ticks: 25, terrain: maze });
+add('raider goes round a rampart', [controller(4), raider('i', [30, 30]), target([24, 30]), rampart('w', [27, 30]), rampart('v', [27, 29]), rampart('u', [27, 31])], null, { ticks: 8 });
+const box = [-1, 0, 1].flatMap(dx => [-1, 0, 1].map(dy => [dx, dy])).filter(([dx, dy]) => dx || dy);
+const boxed = (make, more) => box.map(([dx, dy], i) => make('b' + i, [24 + dx, 30 + dy], more));
+add('raider breaks through ramparts', [controller(4), raider('i', [30, 30]), target([24, 30]), ...boxed(rampart, { hits: 400 })], null, { ticks: 15 });
+add('raider breaks through walls', [controller(4), raider('i', [30, 30]), target([24, 30]), ...boxed(wall)], null, { ticks: 10 });
+add('raider with nobody to hit', [controller(4), raider('i', [30, 30]), spawn('p', [24, 30]), ...boxed(rampart)], null, { ticks: 6 });
+add('raider with a spawn in reach', [controller(4), raider('i', [30, 30]), spawn('p', [24, 30])], null, { ticks: 2 });
+add('raider in an empty room', [wild(), raider('i', [30, 30])], null, { ticks: 2 });
+add('shooter keeps away', [wild(), shooter('i', [27, 30]), target([24, 30])], { a: { move: { direction: 3 } } }, { ticks: 6 });
+add('shooter closes in', [wild(), shooter('i', [35, 32]), target([24, 30])], null, { ticks: 9 });
+add('hurt shooter goes to its healer', [wild(), shooter('i', [35, 32], { hits: 300 }), healer('h', [38, 40]), target([24, 30])], null, { ticks: 7 });
+add('healer heals', [wild(), healer('h', [30, 30]), raider('i', [31, 31], { hits: 500 }), shooter('j', [32, 33], { hits: 700 })], null, { ticks: 6 });
+add('healer follows', [wild(), healer('h', [30, 30]), raider('i', [36, 31]), target([25, 38])], null, { ticks: 10 });
+add('hurt healer flees', [wild(), healer('h', [30, 30], { hits: 300 }), healer('g', [40, 30]), target([28, 30])], null, { ticks: 6 });
+add('healer alone', [wild(), healer('h', [30, 30])], null, { ticks: 2 });
+add('raid of three', [controller(4), raider('i', [48, 10]), shooter('j', [48, 11]), healer('h', [48, 12]), spawn('p', [24, 30]), target([26, 28]), creep('d', 'owner', [30, 25], '10ranged_attack 10move')], null, { ticks: 30 });
+
+// ---- invader cores ----
+const invulnerable = ends => ({ effect: 1001, power: 1001, endTime: ends, duration: 5000 });
+const collapse = ends => ({ effect: 1002, power: 1002, endTime: ends, duration: 75000 });
+const core = (level, pos, more) => Object.assign({
+    _id: 'core', type: 'invaderCore', user: '2', level, hits: 100000, hitsMax: 100000, strongholdId: 'E1N1_1',
+    effects: [collapse(T + 50000)],
+}, at(...pos), more);
+const stronghold = (level, more) => core(level, [25, 25], Object.assign({
+    strongholdBehavior: 'bunker' + level, templateName: 'bunker' + level, depositType: 'mist', decayTime: T + 50000,
+}, more));
+const unfolding = level => stronghold(level, { deployTime: T + 1, effects: [invulnerable(T + 1)] });
+const early = pos => rampart('early', pos, { user: '2', hits: 1, hitsMax: 1, isPublic: true, strongholdId: 'E1N1_1' });
+add('small core reserves', [wild(), core(0, [30, 30])], null, { ticks: 3 });
+add('small core keeps its reservation', [wild({ reservation: { user: '2', endTime: T + 90 } }), core(0, [30, 30])], null, { ticks: 3 });
+add('small core with a full reservation', [wild({ reservation: { user: '2', endTime: T + 4999 } }), core(0, [30, 30])], null, { ticks: 1 });
+add('small core takes a reservation down', [wild({ reservation: { user: 'owner', endTime: T + 900 } }), core(0, [30, 30])], null, { ticks: 3 });
+add('small core attacks a controller', [controller(4), core(0, [30, 30])], null, { ticks: 3 });
+add('small core against a safe mode', [controller(4, { safeMode: T + 100 }), core(0, [30, 30])]);
+add('core holds its controller', [controller(8, { user: '2', downgradeTime: T + 100 }), core(1, [30, 30])], null, { ticks: 3 });
+add('core renews its shield', [controller(8, { user: '2', downgradeTime: T + 100, effects: [invulnerable(T + 50)] }), core(1, [30, 30])], null, { ticks: 3 });
+for (const level of [1, 2, 3, 4, 5]) {
+    add(`stronghold ${level} unfolds`, [controller(8, { user: '2', downgradeTime: T + 100, effects: [invulnerable(T + 1)] }),
+        unfolding(level), early([26, 26]), wall('w', [26, 25]), site('s', 'owner', 'road', [24, 24], 100, 300), creep('a', 'owner', [25, 26], '3move')], null, { ticks: 3 });
+    add(`stronghold ${level} waits for an enemy`, [unfolding(level)], null, { ticks: 60 });
+    add(`stronghold ${level} fights`, [unfolding(level), creep('a', 'owner', [29, 25], '40tough:XGHO2 10move', { hits: 5000 }),
+        creep('b', 'owner', [22, 21], '40tough:XGHO2 10move'), creep('c', 'owner', [38, 38], '20move')], null, { ticks: 14 });
+}
+const holds = (more = {}) => ({ strongholdId: 'E1N1_1', effects: [collapse(T + 50000)], decayTime: T + 50000, ...more });
+const ours = (make, id, pos, more) => make(id, pos, Object.assign({ user: '2', nextDecayTime: T + 50000 }, holds(), more));
+const fort = (level, more) => [stronghold(level), ...[-1, 0, 1].flatMap(dx => [-1, 0, 1].map(dy => ours(rampart, `r${dx}${dy}`, [25 + dx, 25 + dy], Object.assign({ hits: 1e6, hitsTarget: 1e6 }, more))))];
+const guard = (n, pos, parts, more) => creep('g' + n, '2', pos, parts, Object.assign({ name: 'defender' + n, strongholdId: 'E1N1_1' }, more));
+const crew = (...members) => ({ population: members.map(([body, behavior]) => ({ body, behavior })) });
+add('core fills its towers', [...fort(4), ours(tower, 't', [26, 26], { store: { energy: 10 } }), ours(tower, 'u', [24, 24], { store: { energy: 0 } })], null, { ticks: 4 });
+add('core throws the dice for a tower', [...fort(1), ours(tower, 't', [26, 26], { store: { energy: 10 } })], null, { ticks: 2 });
+add('fortifier repairs', [stronghold(4, crew(['fortifier', 'fortifier'])), ...fort(4, { hits: 999000 }).slice(1), guard(0, [26, 25], '15work:XLH2O 15carry 15move')], null, { ticks: 6 });
+add('fortifier walks', [stronghold(5, crew(['fortifier', 'fortifier'])), ours(rampart, 'q', [32, 28], { hits: 100, hitsTarget: 2000000 }), guard(0, [26, 25], '15work:XLH2O 15carry 15move', { store: { energy: 600 } })], null, { ticks: 7 });
+add('fortifier stays under cover', [stronghold(5, crew(['fortifier', 'fortifier'])), ...[1, 2, 3, 4, 5, 6].map(i => ours(rampart, 'q' + i, [25 + i, 25], { hits: i === 6 ? 100 : 2e6, hitsTarget: 2e6 })), guard(0, [26, 25], '15work:XLH2O 15carry 15move', { store: { energy: 600 } }), target([40, 40])], null, { ticks: 5 });
+add('defenders take their posts', [stronghold(4, crew(['boostedDefender', 'coordinated'], ['boostedRanger', 'coordinated'], ['boostedDefender', 'coordinated'])), ...fort(4).slice(1),
+    guard(0, [24, 24], '25attack:UH2O 25move'), guard(1, [25, 24], '25ranged_attack:KHO2 25move'), guard(2, [24, 26], '25attack:UH2O 25move'), target([27, 26], { body: body('40tough:XGHO2 10move'), hits: 5000, hitsMax: 5000 })], null, { ticks: 6 });
+add('defenders change places', [stronghold(4, crew(['boostedDefender', 'coordinated'], ['fortifier', 'fortifier'])), ...[0, 1, 2, 3].map(i => ours(rampart, 'q' + i, [26 + i, 25], { hits: 1e6, hitsTarget: 1e6 })),
+    guard(0, [26, 25], '25attack:UH2O 25move'), guard(1, [27, 25], '15work 15carry 15move', { store: { energy: 750 } }), target([30, 25], { body: body('40tough:XGHO2 10move'), hits: 5000, hitsMax: 5000 })], null, { ticks: 6 });
+add('defender chases under cover', [stronghold(2, crew(['weakDefender', 'simple-melee'])), ...fort(2).slice(1), guard(0, [24, 25], '15attack 15move'), target([27, 25], { body: body('40tough 10move'), hits: 5000, hitsMax: 5000 })], null, { ticks: 5 });
+add('defender makes room', [stronghold(4, Object.assign(crew(['boostedDefender', 'coordinated'], ['boostedDefender', 'coordinated']))), ...fort(4).slice(1), guard(0, [24, 24], '25attack:UH2O 25move')], null, { ticks: 4 });
+add('tower heals a defender', [stronghold(4, crew(['boostedDefender', 'coordinated'])), ...fort(4).slice(1), ours(tower, 't', [26, 26]), ours(tower, 'u', [24, 24]), guard(0, [24, 25], '25attack:UH2O 25move', { hits: 2000 }), target([35, 25])], null, { ticks: 3 });
+add('tower repairs a road', [stronghold(5, crew()), ...fort(5).slice(1), ours(tower, 't', [26, 26]), Object.assign(ours(road, 'w', [24, 25], { hits: 4000 }), { user: undefined })], null, { ticks: 3 });
+add('stronghold expects a nuke', [stronghold(5, crew()), ...fort(5).slice(1), { _id: 'n', type: 'nuke', landTime: T + 40000, launchRoomName: NEXT, ...at(24, 24) }], null, { ticks: 2 });
+add('core falls', [controller(8, { user: '2', downgradeTime: T + 4990 }), stronghold(3, { hits: 20 }), creep('a', 'owner', [26, 25], '5attack move')], { a: { attack: { id: 'core' } } }, { ticks: 2 });
+add('small core falls', [wild({ reservation: { user: '2', endTime: T + 90 } }), core(0, [25, 25], { hits: 20 }), creep('a', 'owner', [26, 25], '5attack move')], { a: { attack: { id: 'core' } } }, { ticks: 2 });
+add('stronghold collapses', [controller(8, { user: '2', downgradeTime: T + 4990 }), ...fort(3).map(o => Object.assign(o, { effects: [collapse(T + 2)] }))], null, { ticks: 4 });
+
+// ---- what the event log tells ----
+add('heal without a wound', [creep('a', 'owner', [10, 10], 'heal move')], { a: { heal: { id: 'a' } } }, { ticks: 3 });
+add('harvest the last mineral', [controller(6), creep('a', 'owner', [10, 10], '10work carry move'), mineral('m', [11, 10], { mineralAmount: 3 }), extractor('x', [11, 10])], { a: { harvest: { id: 'm' } } });
+add('withdraw the same energy twice', [controller(3), creep('a', 'owner', [10, 10], 'carry move'), creep('b', 'owner', [12, 10], 'carry move'), container('c', [11, 10], { store: { energy: 50 } })], { a: { withdraw: { id: 'c', resourceType: 'energy', amount: 50 } }, b: { withdraw: { id: 'c', resourceType: 'energy', amount: 50 } } });
 
 module.exports = cases;

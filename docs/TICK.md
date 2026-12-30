@@ -64,9 +64,12 @@ is due (`crates/engine/src/world.rs::due`); all other rooms cost nothing this ti
 
 Each active room is worked out by itself from its own state of the last tick.
 
-- **Normal path**, `crates/engine/src/processor/room_tick.rs::process_room_m1`: room orders, then the orders of every object in
-  the official order, then movement (`crates/engine/src/processor/movement.rs`), then the upkeep of every object
+- **Normal path**, `crates/engine/src/processor/room_tick.rs::process_room_m1`: first the game's own creatures decide what they
+  want, source keepers and raiders in `crates/engine/src/processor/npc.rs`, strongholds in
+  `crates/engine/src/processor/stronghold.rs::decide`; a room without them skips this. Then room orders, then the orders of
+  every object in the official order, then movement (`crates/engine/src/processor/movement.rs`), then the upkeep of every object
   (`crates/engine/src/processor/upkeep.rs::tick_object`). A room that fails keeps its last state.
+  A room in which nothing happened sleeps until something in it is due.
 - **Fast path**, `crates/engine/src/processor/hot_room.rs::process_tick`: plain columns of numbers in place of objects. It needs
   typed orders from a Rust bot, a room with nothing but creeps, sources, a mineral, a controller and one spawn
   (`crates/engine/src/processor/hot_room.rs::is_eligible`), and no view and no history. `serve` always keeps history, so **only
@@ -85,9 +88,13 @@ creeps, and the market.
 
 ## P6: next time
 
-The clock goes up and the repeating jobs run (`crates/engine/src/cron/cronjobs.rs::run_all`). A full piece of history goes to the
-history thread, which writes, compresses and stores it (`crates/modlist/src/builtins.rs::HistoryMod`). When a client follows
-along, the new view of the world is published for it (`crates/engine/src/world.rs::publish_view`).
+The clock goes up and the repeating jobs run (`crates/engine/src/cron/cronjobs.rs::run_all`): raids, power
+banks and deposits (`crates/engine/src/cron/events.rs`), strongholds that appear and spread
+(`crates/engine/src/cron/strongholds.rs`), orders of terminals that belong to nobody, and market history. One second of the
+official schedule is one tick here, and the same seed gives the same events. `disabledCronjobs` turns a job off.
+A full piece of history goes to the history thread, which writes, compresses and stores it
+(`crates/modlist/src/builtins.rs::HistoryMod`). When a client follows along, the new view of the world is published for it
+(`crates/engine/src/world.rs::publish_view`).
 
 ## P7: send and wait
 
@@ -158,10 +165,16 @@ Largest first, for each kind of bot.
 
 These make a tick look cheaper than on the official server, so keep them in mind with every comparison.
 
-- The repeating jobs for invaders, strongholds, power banks, deposits, market prices and the computer players' orders exist
-  by name but do nothing (`crates/engine/src/cron/cronjobs.rs::run_all`).
-- Source keepers are born, but nothing makes them move or fight.
 - The fast path of P3 keeps no event log, so `Room.getEventLog()` is empty there. `serve` does not use that path.
+- An event log is not saved, so a bot misses that of the last tick before a restart. Its lines are in the order of the
+  room's objects, not in the order in which the bot gave its orders.
+
+Three things differ from the official server on purpose:
+
+- A raid can come to any room. The official job passes over rooms that are being worked out at that very moment.
+- Deposits appear. In the open source server a missing backslash keeps its job from ever finding a sector, and it never says
+  which kind belongs to which highway; here each quarter of a new map has one kind (`crates/engine/src/mapgen.rs`).
+- The core of a stronghold tops up its reservation once in about a hundred ticks, also when a player is in the room.
 
 ## Measuring
 
