@@ -11,8 +11,9 @@ use engine::world::{RoomSnapshot, UserState, World};
 use runtime::native_starter::StarterNativeBot;
 use runtime::{BotRunner, NativeBotRunner};
 use std::collections::HashSet;
+use std::io::Write;
 use std::sync::mpsc::channel;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub fn cmd_bench(args: &[String]) {

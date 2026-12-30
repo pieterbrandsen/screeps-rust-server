@@ -2,6 +2,7 @@
 //!
 //! ONLY `runtime` (and transitively `server`) may link `v8`.
 
+pub mod cli_js;
 pub mod doc_reuse;
 pub mod native_starter;
 pub mod sched;
