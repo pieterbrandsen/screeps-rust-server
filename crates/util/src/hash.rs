@@ -1,63 +1,106 @@
-//! FxHash (rustc's hasher): a multiply-rotate over 8-byte words, several times faster than std's SipHash on
-//! short keys. Not DoS-resistant: only for maps whose keys the server makes (object ids, room-local keys).
+//! FxHash fast non-cryptographic hasher (deterministic, zero deps).
 
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
-pub type FxBuild = BuildHasherDefault<Fx>;
-pub type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuild>;
+const K: u64 = 0x517cc1b727220a95;
 
-#[derive(Default, Clone, Copy)]
-pub struct Fx(u64);
+#[derive(Clone, Default)]
+pub struct FxHasher {
+    hash: u64,
+}
 
-const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-
-impl Fx {
+impl FxHasher {
     #[inline]
-    fn add(&mut self, w: u64) {
-        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(SEED);
+    pub const fn new() -> Self {
+        Self { hash: 0 }
+    }
+
+    #[inline]
+    fn add_word(&mut self, i: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+
+    #[inline]
+    pub fn finish_u64(&self) -> u64 {
+        self.hash
     }
 }
 
-impl Hasher for Fx {
+impl Hasher for FxHasher {
     #[inline]
-    fn write(&mut self, mut b: &[u8]) {
-        while b.len() >= 8 {
-            self.add(u64::from_le_bytes(b[..8].try_into().unwrap()));
-            b = &b[8..];
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let v = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.add_word(v);
+            bytes = &bytes[8..];
         }
-        if b.len() >= 4 {
-            self.add(u32::from_le_bytes(b[..4].try_into().unwrap()) as u64);
-            b = &b[4..];
+        if bytes.len() >= 4 {
+            let v = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            self.add_word(v);
+            bytes = &bytes[4..];
         }
-        for &x in b {
-            self.add(x as u64);
+        if bytes.len() >= 2 {
+            let v = u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64;
+            self.add_word(v);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_word(b as u64);
         }
     }
 
     #[inline]
     fn write_u8(&mut self, i: u8) {
-        self.add(i as u64);
+        self.add_word(i as u64);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_word(i as u64);
     }
 
     #[inline]
     fn write_u32(&mut self, i: u32) {
-        self.add(i as u64);
+        self.add_word(i as u64);
     }
 
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.add(i);
+        self.add_word(i);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.add_word(i as u64);
+        self.add_word((i >> 64) as u64);
     }
 
     #[inline]
     fn write_usize(&mut self, i: usize) {
-        self.add(i as u64);
+        self.add_word(i as u64);
     }
 
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        self.hash
     }
+}
+
+pub type FxBuildHasher = BuildHasherDefault<FxHasher>;
+pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub type FxHashSet<V> = HashSet<V, FxBuildHasher>;
+
+#[inline]
+pub fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = FxHasher::new();
+    h.write(bytes);
+    h.finish()
+}
+
+#[inline]
+pub fn fx_hash_str(s: &str) -> u64 {
+    fx_hash_bytes(s.as_bytes())
 }
 
 #[cfg(test)]
@@ -65,15 +108,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn distinct_ids_hash_apart() {
-        let h = |s: &str| {
-            let mut f = Fx::default();
-            f.write(s.as_bytes());
-            f.finish()
-        };
-        assert_ne!(h("5bbcac4b9099fc012e635f6a"), h("5bbcac4b9099fc012e635f6b"));
-        assert_ne!(h("ab"), h("ba"));
-        let m: FxHashMap<&str, u32> = [("a", 1), ("b", 2)].into_iter().collect();
-        assert_eq!(m["b"], 2);
+    fn fxhash_deterministic_and_distinct() {
+        assert_eq!(fx_hash_str("W7N3"), fx_hash_str("W7N3"));
+        assert_ne!(fx_hash_str("W7N3"), fx_hash_str("W7N4"));
+        assert_ne!(fx_hash_bytes(&[1, 2, 3]), fx_hash_bytes(&[1, 2, 4]));
+        let mut m: FxHashMap<&str, u32> = FxHashMap::default();
+        m.insert("a", 1);
+        m.insert("b", 2);
+        assert_eq!(m.get("a"), Some(&1));
+        assert_eq!(m.get("b"), Some(&2));
     }
 }

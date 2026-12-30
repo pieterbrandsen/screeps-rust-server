@@ -1,0 +1,17 @@
+# GN build args for krebs-rs custom V8 (ptrcomp with private 4 GB cage per isolate).
+is_debug = false
+dcheck_always_on = false
+v8_optimized_debug = false
+is_component_build = false
+v8_monolithic = true
+v8_use_external_startup_data = false
+v8_enable_pointer_compression = true
+v8_enable_pointer_compression_shared_cage = false
+v8_enable_sandbox = false
+v8_enable_i18n_support = true
+v8_enable_maglev = true
+v8_enable_turbofan = true
+use_custom_libcxx = true
+target_cpu = "x64"
+# Uncomment after running record-builtins-pgo.sh on matching V8 version:
+# v8_builtins_profiling_log_file = "builtins.pgo"

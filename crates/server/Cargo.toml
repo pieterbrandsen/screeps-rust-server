@@ -1,7 +1,7 @@
 [package]
 name = "server"
-edition.workspace = true
 version.workspace = true
+edition.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -9,14 +9,13 @@ name = "krebs"
 path = "src/main.rs"
 
 [features]
-# Built-in Rust mods (§10.1); each is compiled in only with its feature.
-default = ["history", "devtools"]
-history = []
-devtools = []
+default = []
+v8-runtime = ["runtime/v8-runtime"]
 
 [dependencies]
-util = { path = "../util" }
-engine = { path = "../engine" }
-runtime = { path = "../runtime" }
-backend = { path = "../backend" }
-modlist = { path = "../modlist" }
+util = { workspace = true }
+pathfinder = { workspace = true }
+engine = { workspace = true }
+runtime = { workspace = true }
+backend = { workspace = true }
+modlist = { workspace = true }

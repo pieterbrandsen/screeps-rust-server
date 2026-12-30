@@ -1,9 +1,10 @@
 [package]
 name = "engine"
-edition.workspace = true
 version.workspace = true
+edition.workspace = true
 license.workspace = true
 
 [dependencies]
-util = { path = "../util" }
-pathfinder = { path = "../pathfinder" }
+util = { workspace = true }
+pathfinder = { workspace = true }
+# Zero V8 and zero networking dependencies by architecture rule.

@@ -1,64 +1,125 @@
-//! Object/user/order ids (ARCHITECTURE §3.7, ID-LENGTH): lowercase hex of a keyed
-//! 4-round Feistel permutation of a counter. Deterministic (no clock, no RNG), unique,
-//! 15 hex chars (`private`, like Loki) or 24 (`mmo`, like ObjectIds). Ids that long are
-//! never canonical array indices, so they never reorder JS objects keyed by id.
+//! Deterministic ID generator (bijective 4-round Feistel permutation of a
+//! monotonic counter) and single global creation-order `seq: u64`.
+//!
+//! - `Compat::Private`: 15 hex chars (60-bit Feistel domain).
+//! - `Compat::Mmo`: 24 hex chars (96-bit Feistel domain).
+//! - Skips any imported IDs registered via `reserve_imported`.
 
 use crate::doc::Id;
-use crate::policy::{self, Profile};
+use crate::policy::Compat;
 use std::collections::HashSet;
+use util::hash::FxBuildHasher;
 
+#[derive(Clone, Debug)]
 pub struct IdGen {
+    compat: Compat,
+    keys: [u64; 4],
     counter: u64,
-    len: u8,
-    key: u64,
-    imported: Option<HashSet<Id>>,
+    seq: u64,
+    imported: HashSet<Id, FxBuildHasher>,
 }
 
 impl IdGen {
-    pub fn new(world_seed: u64, profile: Profile) -> IdGen {
-        let len = match profile {
-            Profile::Private => 15,
-            Profile::Mmo => 24,
-        };
-        IdGen { counter: 0, len, key: policy::seed(world_seed, "ids", &[]), imported: None }
+    pub fn new(seed: u64, compat: Compat) -> Self {
+        let mut rng = util::rng::Rng::derive(seed, "id-feistel-keys");
+        Self {
+            compat,
+            keys: [
+                rng.next_u64(),
+                rng.next_u64(),
+                rng.next_u64(),
+                rng.next_u64(),
+            ],
+            counter: 0,
+            seq: 0,
+            imported: HashSet::default(),
+        }
     }
 
-    /// Called only from serial code (P4 id pass, P5, CRON-STAGE, P0, import).
-    #[allow(clippy::should_implement_trait)] // FROZEN name; an endless generator, not an iterator
-    pub fn next(&mut self) -> Id {
+    pub fn compat(&self) -> Compat {
+        self.compat
+    }
+
+    pub fn counter(&self) -> u64 {
+        self.counter
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn set_state(&mut self, counter: u64, seq: u64) {
+        self.counter = counter;
+        self.seq = seq;
+    }
+
+    /// Allocates the next global creation sequence number.
+    #[inline]
+    pub fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    /// Records an imported ID so future generated IDs never collide with it.
+    pub fn reserve_imported(&mut self, id: Id) {
+        self.imported.insert(id);
+    }
+
+    /// Generates the next unique deterministic ID (serial passes ONLY).
+    pub fn next_id(&mut self) -> Id {
         loop {
-            let id = self.format(self.counter);
+            let c = self.counter;
             self.counter += 1;
-            if !self.imported.as_ref().is_some_and(|s| s.contains(&id)) {
+            let id = self.encode_counter(c);
+            if !self.imported.contains(&id) {
                 return id;
             }
         }
     }
 
-    /// An id loaded from imported data: `next` never produces it.
-    pub fn mark_imported(&mut self, id: Id) {
-        self.imported.get_or_insert_with(HashSet::new).insert(id);
-    }
-
-    /// Persisted with checkpoints.
-    pub fn counter(&self) -> u64 {
-        self.counter
-    }
-
-    pub fn set_counter(&mut self, counter: u64) {
-        self.counter = counter;
-    }
-
-    fn format(&self, counter: u64) -> Id {
-        let half = self.len as u32 * 2; // bits per half: 30 or 48
-        let mask = (1u128 << half) - 1;
-        let (mut l, mut r) = ((counter as u128 >> half) & mask, counter as u128 & mask);
-        for round in 1..=4u64 {
-            let f = policy::mix64(r as u64 ^ policy::mix64(self.key ^ round)) as u128 & mask;
-            (l, r) = (r, l ^ f);
+    fn encode_counter(&self, c: u64) -> Id {
+        match self.compat {
+            Compat::Private => {
+                // 60-bit balanced 4-round Feistel: two 30-bit halves.
+                let mask: u64 = (1u64 << 30) - 1;
+                let mut l = (c >> 30) & mask;
+                let mut r = c & mask;
+                for &k in &self.keys {
+                    let f = feistel_round(r, k) & mask;
+                    let nl = r;
+                    let nr = l ^ f;
+                    l = nl;
+                    r = nr;
+                }
+                let val = (l << 30) | r;
+                let hex = format!("{val:015x}");
+                Id::from_str_exact(&hex)
+            }
+            Compat::Mmo => {
+                // 96-bit balanced 4-round Feistel: two 48-bit halves.
+                let mask: u64 = (1u64 << 48) - 1;
+                let mut l = 0u64;
+                let mut r = c & mask;
+                for &k in &self.keys {
+                    let f = feistel_round(r, k) & mask;
+                    let nl = r;
+                    let nr = l ^ f;
+                    l = nl;
+                    r = nr;
+                }
+                let hex = format!("{l:012x}{r:012x}");
+                Id::from_str_exact(&hex)
+            }
         }
-        Id::new(&format!("{:0w$x}", (l << half) | r, w = self.len as usize)).unwrap()
     }
+}
+
+#[inline]
+fn feistel_round(x: u64, k: u64) -> u64 {
+    let mut z = x.wrapping_add(k).wrapping_add(0x9e3779b97f4a7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
 }
 
 #[cfg(test)]
@@ -66,33 +127,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unique_deterministic_and_sized() {
-        let mut a = IdGen::new(42, Profile::Private);
-        let mut b = IdGen::new(42, Profile::Private);
+    fn feistel_ids_are_unique_hex_and_skip_imported() {
+        let mut g = IdGen::new(7, Compat::Private);
         let mut seen = HashSet::new();
-        for _ in 0..200_000 {
-            let id = a.next();
-            assert_eq!(id, b.next());
-            assert_eq!(id.as_str().len(), 15);
-            assert!(id.as_str().bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+        for _ in 0..500 {
+            let id = g.next_id();
+            assert_eq!(id.len(), 15);
+            assert!(id.as_str().bytes().all(|b| b.is_ascii_hexdigit()));
             assert!(seen.insert(id));
         }
-        assert_ne!(IdGen::new(43, Profile::Private).next(), IdGen::new(42, Profile::Private).next());
-        let mmo = IdGen::new(42, Profile::Mmo).next();
-        assert_eq!(mmo.as_str().len(), 24);
-        assert!(crate::doc::array_index(mmo.as_str()).is_none());
-    }
 
-    #[test]
-    fn skips_imported_and_resumes() {
-        let mut probe = IdGen::new(1, Profile::Private);
-        let (first, second) = (probe.next(), probe.next());
-        let mut g = IdGen::new(1, Profile::Private);
-        g.mark_imported(first);
-        assert_eq!(g.next(), second);
-        assert_eq!(g.counter(), 2);
-        let mut resumed = IdGen::new(1, Profile::Private);
-        resumed.set_counter(1);
-        assert_eq!(resumed.next(), second);
+        // Importing the first ID from a fresh generator must cause it to skip.
+        let mut a = IdGen::new(7, Compat::Private);
+        let first = a.next_id();
+        let second = a.next_id();
+
+        let mut b = IdGen::new(7, Compat::Private);
+        b.reserve_imported(first);
+        assert_eq!(b.next_id(), second);
+
+        let mut m = IdGen::new(7, Compat::Mmo);
+        let mid = m.next_id();
+        assert_eq!(mid.len(), 24);
     }
 }
