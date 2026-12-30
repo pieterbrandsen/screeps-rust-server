@@ -308,7 +308,9 @@ mod tests {
         let mut world = small_world(12);
         let mut run = Job::new(&mut world, "test", 100);
         let any = Wanted { template: Some("bunker1"), deploy_in: 5, ..Default::default() };
-        let room = run.normal_rooms().into_iter().find(|room| place(&mut run, room, &any).is_ok()).unwrap();
+        let held = |run: &mut Job, room: &str| run.docs(room).iter().any(|o| is_type(&o.obj, "controller"));
+        let room = run.normal_rooms().into_iter().find(|room| held(&mut run, room) && place(&mut run, room, &any).is_ok());
+        let room = room.expect("a room with a controller that has space for it");
         run.finish();
         let core = &all(&world, "invaderCore")[0];
         let (x, y) = (num(&core.obj, "x") as i32, num(&core.obj, "y") as i32);
@@ -317,17 +319,12 @@ mod tests {
         let mut world = small_world(12);
         let mut run = Job::new(&mut world, "test", 100);
         let docs = run.docs(&room);
-        let controller = docs.iter().find(|o| is_type(&o.obj, "controller"));
-        let has_controller = controller.is_some();
-        if let Some(controller) = controller {
-            run.change(&room, controller, |o| {
-                o.set(atom!("reservation"), Val::Obj(fields(&[("user", Val::str(INVADER)), ("endTime", Val::Num(900.0))])));
-            });
-        }
+        let controller = docs.iter().find(|o| is_type(&o.obj, "controller")).unwrap();
+        run.change(&room, controller, |o| {
+            o.set(atom!("reservation"), Val::Obj(fields(&[("user", Val::str(INVADER)), ("endTime", Val::Num(900.0))])));
+        });
         let there = |user| Wanted { x: Some(x), y: Some(y), user, ..any };
-        if has_controller {
-            assert_eq!(place(&mut run, &room, &there(Some("me"))), Err("room occupied".into()));
-        }
+        assert_eq!(place(&mut run, &room, &there(Some("me"))), Err("room occupied".into()));
         assert_eq!(place(&mut run, &room, &Wanted { x: Some(0), ..any }), Err("No spots".into()));
         assert_eq!(place(&mut run, &room, &there(None)), Ok(()));
         run.finish();
@@ -335,6 +332,15 @@ mod tests {
         assert_eq!((num(&core.obj, "x") as i32, num(&core.obj, "y") as i32), (x, y));
         assert_eq!((text(&core.obj, "user"), text(&core.obj, "templateName")), (INVADER, "bunker1"));
         assert_eq!(num(&core.obj, "deployTime"), 105.0);
+
+        let mut other = small_world(12);
+        let mut run = Job::new(&mut other, "test", 100);
+        assert_eq!(place(&mut run, &room, &there(Some("me"))), Ok(()));
+        run.finish();
+        for kind in ["invaderCore", "rampart", "controller"] {
+            let there = all(&other, kind).into_iter().filter(|o| text(&o.obj, "room") == room).collect::<Vec<_>>();
+            assert!(!there.is_empty() && there.iter().all(|o| text(&o.obj, "user") == "me"), "{kind}");
+        }
 
         let mut run = Job::new(&mut world, "test", 200);
         assert!(expand_now(&mut run, &room));

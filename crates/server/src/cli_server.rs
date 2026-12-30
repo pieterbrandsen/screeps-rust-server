@@ -389,9 +389,12 @@ fn server_call(g: &mut AppState, name: &str, args: &str) -> Result<String, Strin
         "spawnStronghold" => {
             let opt = |key: &str| arg(1).and_then(|o| o.get(key));
             let number = |key: &str| opt(key).and_then(Json::as_f64);
-            let user = opt("user").map(|id| text(Some(id)));
+            let user = opt("user").filter(|id| !matches!(id, Json::Null)).map(|id| text(Some(id))).filter(|id| !id.is_empty());
             if user.as_ref().is_some_and(|id| !g.world.users.contains_key(id.as_str()) && id != engine::processor::scope::INVADER) {
                 return Err(format!("User {} not found", user.unwrap_or_default()));
+            }
+            if ["x", "y"].iter().any(|key| opt(key).is_some_and(|v| v.as_f64().is_none())) {
+                return Err("x and y must be numbers".into());
             }
             let wanted = strongholds::Wanted {
                 template: opt("templateName").and_then(Json::as_str),

@@ -315,7 +315,9 @@ fn the_console_places_a_stronghold_that_unfolds() {
     let rooms = say(cli, r#"storage.db["rooms.objects"].find({type:"source"}).then(s => s.map(o => o.room).join(" "))"#);
     let answer = say(cli, &format!("strongholds.spawn('{}', {{templateName:'nonsense'}})", rooms.split(' ').next().unwrap()));
     assert!(answer.contains("invalid template"), "{answer}");
-    let is_placed = |room: &str| !say(cli, &format!("strongholds.spawn('{room}', {{templateName:'bunker1', deployTime:5}})")).contains("rror");
+    let room = rooms.split(' ').next().unwrap();
+    assert!(say(cli, &format!("strongholds.spawn('{room}', {{x:'20', y:'20'}})")).contains("must be numbers"));
+    let is_placed = |room: &str| !say(cli, &format!("strongholds.spawn('{room}', {{templateName:'bunker1', deployTime:5, user:null}})")).contains("rror");
     assert!(rooms.split(' ').any(is_placed), "{rooms}");
     assert_eq!(count("invaderCore"), "1");
     eventually("its towers stand", || count("tower") != "0");
