@@ -224,7 +224,7 @@ fn flags_survive_a_checkpoint_and_a_db_json_round_trip() {
     let mut w = world(2, &[]);
     tick(&mut w, "owner", &[("createFlag", FLAG)]);
     let dir = std::env::temp_dir().join(format!("krebs-flags-{}", std::process::id()));
-    persist::save_checkpoint(&w, &dir).unwrap();
+    persist::save_checkpoint(&mut w, &dir).unwrap();
     assert_eq!(persist::load_checkpoint(&dir).unwrap().flags, w.flags);
     let db = dir.join("db.json");
     loki::export_db_json(&w, &db).unwrap();

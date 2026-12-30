@@ -5,7 +5,7 @@
 //! the tick thread.
 
 use crate::doc::{Doc, DocRef, Obj, Val};
-use crate::hooks::{EngineHooks, ProcessorHooks};
+use crate::hooks::{EngineHooks, HistoryChunk, ProcessorHooks};
 use crate::intents::TypedIntent;
 use crate::processor::hot_room::{HotRoomResult, HotRoomState};
 use crate::processor::room_orders::PlayerOrders;
@@ -14,7 +14,7 @@ use crate::processor::scope::{Around, Effects};
 use crate::runner::{make, RunJob, RunOutput};
 use crate::system::sanitize_intent;
 use crate::world::{Command, RoomSnapshot, World, WorldView};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -44,7 +44,10 @@ pub struct TickEngine {
     pub drop_tx: Option<Sender<Arc<WorldView>>>,
     pub publish_view: bool,
     pub history_chunk_size: u64,
-    history_buffers: HashMap<String, (u64, Vec<(u64, String)>)>,
+    /// The unfinished history: by room and first tick, as a room can already have some of the next.
+    history_buffers: BTreeMap<(String, u64), HistoryChunk>,
+    /// The first tick of which there is history.
+    history_from: Option<u64>,
 }
 
 impl TickEngine {
@@ -58,61 +61,62 @@ impl TickEngine {
             drop_tx,
             publish_view: true,
             history_chunk_size: 20,
-            history_buffers: HashMap::new(),
+            history_buffers: BTreeMap::new(),
+            history_from: None,
         }
     }
 
-    /// Flushes all buffered room history chunks to `engine_hooks.history_buffered`.
+    /// Hands all buffered room history to `engine_hooks.history_buffered`.
     pub fn flush_history(&mut self, world: &World) {
-        let Some(cb) = self.engine_hooks.history_buffered.clone() else {
-            self.history_buffers.clear();
-            return;
-        };
-        let now_ms = world.policy.vclock.now_ms();
-        let drained: Vec<(String, (u64, Vec<(u64, String)>))> =
-            self.history_buffers.drain().collect();
-        for (room, (base, ticks)) in drained {
-            if ticks.is_empty() {
-                continue;
-            }
-            let chunk = format_history_chunk(now_ms, &room, base, &ticks);
-            cb(world, &room, base, &chunk);
+        let now = world.game_time();
+        if self.history_from.is_some_and(|from| from < now) && now % self.history_chunk_size.max(1) != 0 {
+            self.record_quiet_rooms(world, now - 1);
+        }
+        for (_, chunk) in std::mem::take(&mut self.history_buffers) {
+            self.hand_over(world, chunk);
+        }
+    }
+
+    fn hand_over(&self, world: &World, mut chunk: HistoryChunk) {
+        if let Some(cb) = &self.engine_hooks.history_buffered {
+            chunk.timestamp_ms = world.policy.vclock.now_ms();
+            cb(chunk);
+        }
+    }
+
+    /// The history of this room that `tick` belongs to. A new one starts with the room as it is.
+    fn history_of(&mut self, world: &World, room: &str, tick: u64) -> &mut HistoryChunk {
+        let size = self.history_chunk_size.max(1);
+        let base = (tick / size) * size;
+        let first = base.max(self.history_from.unwrap_or(base));
+        self.history_buffers.entry((room.to_string(), base)).or_insert_with(|| HistoryChunk {
+            room: room.to_string(),
+            base,
+            timestamp_ms: 0,
+            first,
+            start: world.rooms.get(room).map_or_else(Vec::new, |r| r.objects.clone()),
+            ticks: Vec::new(),
+        })
+    }
+
+    /// A room that a player is in has history as well when nothing changed in it.
+    fn record_quiet_rooms(&mut self, world: &World, tick: u64) {
+        let rooms: BTreeSet<&String> = world.index.presence.values().flatten().collect();
+        for room in rooms {
+            self.history_of(world, room, tick);
         }
     }
 
     /// Adds what changed in a room to its history of this tick.
     fn record_history(&mut self, world: &World, room: &str, tick: u64, changes: Vec<(String, Option<DocRef>)>) {
-        let Some(cb) = self.engine_hooks.history_buffered.clone() else { return };
-        if changes.is_empty() {
+        if self.engine_hooks.history_buffered.is_none() || changes.is_empty() {
             return;
         }
-        let size = self.history_chunk_size.max(1);
-        let base = (tick / size) * size;
-        if self.history_buffers.get(room).is_some_and(|(prev_base, _)| *prev_base != base) {
-            flush_one_history(&mut self.history_buffers, &cb, world, room);
+        let chunk = self.history_of(world, room, tick);
+        match chunk.ticks.last_mut() {
+            Some((last, of_tick)) if *last == tick => of_tick.extend(changes),
+            _ => chunk.ticks.push((tick, changes)),
         }
-        let (_, ticks) = self.history_buffers.entry(room.to_string()).or_insert_with(|| (base, Vec::new()));
-        let mut json = match ticks.last_mut() {
-            Some((last, json)) if *last == tick => {
-                let mut open = std::mem::take(json);
-                open.pop();
-                ticks.pop();
-                open.push(',');
-                open
-            }
-            _ => String::from("{"),
-        };
-        for (i, (id, doc)) in changes.iter().enumerate() {
-            if i > 0 {
-                json.push(',');
-            }
-            json.push('"');
-            json.push_str(id);
-            json.push_str("\":");
-            json.push_str(doc.as_ref().map_or("null", |d| d.json()));
-        }
-        json.push('}');
-        ticks.push((tick, json));
     }
 
     /// Executes one full barriered tick: P0 -> P1 -> P2 -> P3 -> P4 -> P5 -> P6.
@@ -145,6 +149,10 @@ impl TickEngine {
                 paused: true,
                 ..Default::default()
             };
+        }
+
+        if self.engine_hooks.history_buffered.is_some() {
+            self.history_from.get_or_insert(game_time);
         }
 
         // P1: Parallel runner execution.
@@ -434,6 +442,7 @@ impl TickEngine {
                 continue;
             }
             let room_name = res.outcome.room;
+            let quiet_room = res.is_quiet.then(|| room_name.clone());
             for rid in &res.outcome.removed_ids {
                 world.index.object_room.remove(rid);
             }
@@ -472,6 +481,9 @@ impl TickEngine {
             let mut snap = RoomSnapshot::new(room_name, docs);
             snap.last_active = game_time;
             world.install_room(Arc::new(snap));
+            if let Some(room) = quiet_room {
+                world.settle_room(&room);
+            }
             for (room, new) in elsewhere {
                 launched.push((room, new));
             }
@@ -494,6 +506,11 @@ impl TickEngine {
 
         // P5: Global phase (inter-room terminal sends, market, power).
         let t_p5 = util::sys::thread_cpu_time_ns();
+        let has_history = self.engine_hooks.history_buffered.is_some();
+        let ends_history = has_history && (game_time + 1) % self.history_chunk_size.max(1) == 0;
+        if ends_history {
+            self.record_quiet_rooms(world, game_time);
+        }
         // The history shows these with the next tick, when players see them too.
         for (room, id, doc) in crate::processor::global::process_global(world, &global_intents, game_time) {
             self.record_history(world, &room, game_time + 1, vec![(id, doc)]);
@@ -505,7 +522,9 @@ impl TickEngine {
         let t_p6 = util::sys::thread_cpu_time_ns();
         world.policy.vclock.advance();
         let next_tick = world.game_time();
-        crate::cron::cronjobs::run_all(world, next_tick);
+        for (room, id, doc) in crate::cron::cronjobs::run_all(world, next_tick) {
+            self.record_history(world, &room, next_tick, vec![(id, doc)]);
+        }
         if world.access.dirty || next_tick.saturating_sub(world.access.built_at) >= 21 {
             world.access.accessible_rooms.clear();
             for (rname, snap) in &world.rooms {
@@ -530,11 +549,14 @@ impl TickEngine {
         }
 
         // Flush completed history chunks on chunk boundaries when history is enabled.
-        if self.engine_hooks.history_buffered.is_some()
-            && !self.history_buffers.is_empty()
-            && next_tick % self.history_chunk_size.max(1) == 0
-        {
-            self.flush_history(world);
+        if ends_history {
+            for (key, chunk) in std::mem::take(&mut self.history_buffers) {
+                if chunk.base < next_tick {
+                    self.hand_over(world, chunk);
+                } else {
+                    self.history_buffers.insert(key, chunk);
+                }
+            }
         }
 
         // Only rebuild and publish immutable `WorldView` when consumers (snapshot-drop/broadcaster) are attached.
@@ -596,47 +618,6 @@ fn merge_typed_into_room_intents(ri: &mut RoomIntents, ti: &TypedIntent) {
             entry.insert("drop".to_string(), payload);
         }
     }
-}
-
-fn flush_one_history(
-    buffers: &mut HashMap<String, (u64, Vec<(u64, String)>)>,
-    cb: &Arc<dyn Fn(&World, &str, u64, &str) + Send + Sync>,
-    world: &World,
-    room: &str,
-) {
-    if let Some((base, ticks)) = buffers.remove(room) {
-        if !ticks.is_empty() {
-            let chunk = format_history_chunk(world.policy.vclock.now_ms(), room, base, &ticks);
-            cb(world, room, base, &chunk);
-        }
-    }
-}
-
-fn format_history_chunk(
-    timestamp_ms: u64,
-    room: &str,
-    base: u64,
-    ticks: &[(u64, String)],
-) -> String {
-    let mut out = String::with_capacity(128 + ticks.iter().map(|(_, s)| s.len() + 12).sum::<usize>());
-    out.push_str("{\"timestamp\":");
-    out.push_str(&timestamp_ms.to_string());
-    out.push_str(",\"room\":\"");
-    out.push_str(room);
-    out.push_str("\",\"base\":");
-    out.push_str(&base.to_string());
-    out.push_str(",\"ticks\":{");
-    for (i, (t, json)) in ticks.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push('"');
-        out.push_str(&t.to_string());
-        out.push_str("\":");
-        out.push_str(json);
-    }
-    out.push_str("}}");
-    out
 }
 
 /// Spawns the dedicated `snapshot-drop` background thread so replaced `WorldView`
@@ -993,8 +974,8 @@ mod tests {
 
         let mut engine = TickEngine::new(1, None);
         engine.history_chunk_size = 5;
-        engine.engine_hooks.history_buffered = Some(Arc::new(move |_w, r, base, json| {
-            chunks_c.lock().unwrap().push((r.to_string(), base, json.to_string()));
+        engine.engine_hooks.history_buffered = Some(Arc::new(move |chunk| {
+            chunks_c.lock().unwrap().push((chunk.room.clone(), chunk.base, chunk.to_json()));
         }));
         engine.processor_hooks.actionlog_amounts = Some(Arc::new(move |_r, id, act, amt| {
             amounts_c.lock().unwrap().push((id.to_string(), act.to_string(), amt));
@@ -1037,6 +1018,10 @@ mod tests {
         let chunk_json = &flushed[0].2;
         assert!(chunk_json.contains(r#""withdraw":{"x":10,"y":11}"#), "chunk={chunk_json}");
         assert!(chunk_json.contains(r#""move":{"x":11,"y":10}"#), "chunk={chunk_json}");
+        // The first tick shows the whole room and the next one only what changed.
+        let ticks = util::json::parse(chunk_json).unwrap().get("ticks").unwrap().clone();
+        assert!(ticks.get("1").unwrap().get(cont_id).unwrap().get("nextDecayTime").is_some(), "chunk={chunk_json}");
+        assert_eq!(ticks.get("2").unwrap().to_json_string(), r#"{"c1":{"actionLog":null}}"#);
 
         let c_after = world
             .rooms

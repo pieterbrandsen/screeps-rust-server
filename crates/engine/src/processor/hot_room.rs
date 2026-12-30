@@ -10,6 +10,7 @@ use crate::constants::{
 };
 use crate::doc::{Doc, DocRef, Id, Obj, Val};
 use crate::intents::TypedIntent;
+use crate::processor::scope::{INVADER, KEEPER};
 use crate::processor::source::{room_capacity, SourceState};
 use crate::world::{RoomSnapshot, RoomTerrain};
 use std::collections::HashMap;
@@ -227,6 +228,7 @@ impl HotRoomState {
                 && !stored.is_some_and(|s| s.entries.iter().any(holds_other))
                 && !c.get("body").and_then(Val::as_arr).is_some_and(|b| b.iter().any(is_boosted))
                 && (owner.is_none() || c.get("user").and_then(Val::as_str) == owner)
+                && !matches!(c.get("user").and_then(Val::as_str), Some(INVADER | KEEPER))
         };
         let is_plain_spawn = |s: &DocRef| {
             is_unset(s, "spawning")
@@ -605,7 +607,7 @@ impl HotRoomState {
             }
             let nux = nx as u8;
             let nuy = ny as u8;
-            if (0..self.spawns.len()).any(|j| self.spawns.x[j] == nux && self.spawns.y[j] == nuy) {
+            if self.is_blocked(nux, nuy) {
                 continue;
             }
             let factor = if t & 2 != 0 { 10.0 } else { 2.0 };
@@ -718,6 +720,19 @@ impl HotRoomState {
             }),
             _ => true,
         }
+    }
+
+    /// Whether something other than a creep stands in the way: every other kind of object that this
+    /// room can have is an obstacle.
+    fn is_blocked(&self, x: u8, y: u8) -> bool {
+        let is_at = |d: &DocRef| {
+            let at = |key| d.get(key).and_then(Val::as_f64);
+            (at("x"), at("y")) == (Some(x as f64), Some(y as f64))
+        };
+        (0..self.spawns.len()).any(|j| (self.spawns.x[j], self.spawns.y[j]) == (x, y))
+            || (0..self.sources.len()).any(|j| (self.sources.x[j], self.sources.y[j]) == (x, y))
+            || self.controller.as_ref().is_some_and(|c| (c.x, c.y) == (x, y))
+            || self.static_docs.iter().any(is_at)
     }
 
     fn step(&self, actor: &Id, direction: u8) -> Option<(i32, i32)> {

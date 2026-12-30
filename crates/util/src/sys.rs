@@ -48,8 +48,13 @@ pub fn thread_cpu_time_ns() -> u64 {
     }
 }
 
-/// Best-effort physical CPU core count (falls back to logical parallelism).
+/// How many workers fit: one for each physical core, and never more than this program may use at once.
 pub fn physical_cores() -> usize {
+    cores_of_computer().min(std::thread::available_parallelism().map_or(usize::MAX, |n| n.get()))
+}
+
+/// Best-effort physical CPU core count (falls back to logical parallelism).
+fn cores_of_computer() -> usize {
     #[cfg(target_os = "linux")]
     {
         if let Ok(s) = std::fs::read_to_string("/sys/devices/system/cpu/online") {

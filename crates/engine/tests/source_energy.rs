@@ -197,3 +197,22 @@ fn leaving_the_hot_path_keeps_the_objects_in_order() {
     assert!(!hot.world.hot_rooms.is_empty(), "the hot path ran");
     assert_eq!(hot.energy(), vanilla.energy());
 }
+
+/// In a generated or edited world these can stand on open ground, so the terrain does not stop a creep.
+#[test]
+fn a_creep_never_walks_onto_a_controller_source_or_mineral() {
+    let mineral = format!(r#"{{"_id":"e1","type":"mineral","room":"{ROOM}","x":12,"y":9,"mineralType":"H","mineralAmount":5000}}"#);
+    let controller = Room::controller(true).replace(r#""x":40,"y":40"#, r#""x":12,"y":11"#);
+    let objects = [controller, source(3000, 3000, "null"), mineral, creep(1, 0)];
+    // North-east to the mineral, south-east to the controller, west to the source, and east to open ground.
+    for (direction, goes_to) in [(2, 11.0), (4, 11.0), (7, 11.0), (3, 12.0)] {
+        for hot in [false, true] {
+            let mut r = Room::new(hot, &objects);
+            r.tick(&[TypedIntent::Move { actor: id("c1"), direction }]);
+            assert_eq!(!r.world.hot_rooms.is_empty(), hot);
+            r.world.flush_all_hot_rooms();
+            let creep = r.world.rooms[ROOM].objects.iter().find(|d| d.id() == Some("c1")).unwrap();
+            assert_eq!(creep.get("x").and_then(Val::as_f64), Some(goes_to), "direction {direction}, hot={hot}");
+        }
+    }
+}

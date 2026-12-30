@@ -1,21 +1,130 @@
-# krebs-rs Architecture
+# krebs-rs architecture
 
-Single-process, in-memory authoritative Screeps private server in Rust + embedded V8.
+Krebs is a Screeps private server in one program: the game rules, the map, the bots, the API and the console. The world
+lives in memory. Bots are JavaScript, which runs in V8, or Rust, which is built into the server.
 
-## Exact Crate Dependency DAG
+`docs/TICK.md` follows one tick through all of this, with measured times. `crates/engine/tests/docs.rs` fails when either
+document names code that is gone.
+
+## The whole picture
 
 ```
-util -> pathfinder -> engine -> {runtime (+v8), backend} -> server (+ modlist)
+ clients: game client, upload tools             console: HTTP and TCP
+              |                                        |
+     crates/server: krebs serve ------ one lock around the world ------+
+        |              |                                               |
+        |        TickEngine::step (crates/engine)                 HTTP, sockets
+        |              |                                          (crates/backend)
+        |     +--------+-----------------+
+        |     |                          |
+        |   P1 bots                    P2..P6 the game itself
+        |     |
+        |     +-- Rust bot: reads the world in place, in the server's own process
+        |     +-- JavaScript bot: a process of its own with V8, reached through two pipes
+        |
+   history thread, snapshot-drop thread
 ```
 
-- `util`: Zero third-party deps. JSON, ECMAScript number formatting, `JsStr`, deflate/zlib/gzip/CRC32, base64, SHA-1, SHA-256, HMAC, PBKDF2, FxHash, seeded PRNG, work-stealing thread pool, OS CPU/sys, PNG.
-- `pathfinder`: Exact weighted JPS/A* port of `@screeps/driver/native/src/pf.cc`.
-- `engine`: Zero V8 and zero networking deps. All determinism (`ORD-POLICY`, `RNG-SEED`, `VClock`, `Compat`) lives strictly in `engine::policy`.
-- `runtime`: Only crate linking `v8` (behind `v8-runtime` feature). Exposes `RunnerMode` (`Strict`, `FastJs`, `Native`), `BotRunner`, and visibility-scoped `BotView`.
-- `backend`: Zero V8 and zero third-party deps. HTTP/1.1, RFC 6455 WS, SockJS 0.3.24, HMAC/PBKDF2 auth, broadcaster, REST routes.
-- `modlist`: Compile-time Rust `Mod`/`Manifest`/`Registry` with deterministic DFS post-order resolution.
-- `server`: `krebs` binary wiring P0-P7 tick barriers and dedicated `snapshot-drop` thread.
+## Crates
 
-## Tick Pipeline (Vanilla Barriers, Parallel Inside Phases)
+```
+util -> pathfinder -> engine -> { runtime, backend } -> modlist -> server
+```
 
-`P0 API/Commands -> P1 Runners (parallel) -> P2 Save/Billing/Route (serial) -> P3 Active Rooms (parallel) -> P4 Install/IDs/Seq (serial) -> P5 Global: Inter-room/Power/Market (serial) -> P6 Time++/Access/Crons/Publish/Checkpoint (serial) -> P7 Pace/Pause`
+A crate only uses what is left of it. `runtime` and `backend` do not know each other, and `modlist` does not use `runtime`.
+
+| Crate | What it is for | Rule |
+|---|---|---|
+| `util` | JSON, JavaScript numbers and strings, compression, hashes, random numbers, thread pool, CPU time | nothing from outside |
+| `pathfinder` | The official path search, with the same answers | |
+| `engine` | The world, the tick and every game rule | no V8, no network |
+| `runtime` | Runs bots, and the JavaScript of the console | the only crate that links V8 (feature `v8-runtime`) |
+| `backend` | HTTP, web sockets, tokens, and who follows which room | no V8, nothing from outside |
+| `modlist` | Extensions that are compiled in, such as room history | |
+| `server` | The `krebs` program: settings, API, console and the loop that runs the ticks | |
+
+## The world
+
+`crates/engine/src/world.rs::World` holds everything: rooms, terrain, players, market, flags, and lookup tables such as
+which player sees which room.
+
+- A room is a `crates/engine/src/world.rs::RoomSnapshot` behind a shared pointer. It never changes; a tick makes a new one
+  and puts it in place of the old. So a client or a bot can read a room while the next tick is worked out.
+- An object is a `crates/engine/src/doc.rs::Doc`: fields in the order that JavaScript would give them, with its JSON text
+  made once and kept. An object that did not change stays the same one, text included.
+- While a room is worked out, its objects are `crates/engine/src/live.rs::Node`: a thin layer of changes over the `Doc`.
+- Field names are `crates/engine/src/doc.rs::Atom`: each name exists once, so comparing two is comparing pointers.
+
+## How a bot runs
+
+A player's `runner_mode` decides. `crates/server/src/bots.rs::run` picks the runner.
+
+### JavaScript bots
+
+- Each bot has a process of its own, started and watched by `crates/runtime/src/js_host.rs::JsHost`. In it,
+  `crates/runtime/src/bot_process.rs::main` runs V8 with the game's own API, made from the official code by
+  `tools/bundle-api.js`.
+- A tick is one message in and one out: everything the player sees as JSON, then the orders, `Memory` and console lines.
+- A bot that loops, crashes or fills its memory costs only its own tick. After a crash it waits 10 ticks, then 20, up to
+  1,280.
+- Mode `strict` is the default. `fast_js` is for trusted code that leaves the objects of JavaScript itself alone.
+
+### Rust bots
+
+- A bot implements `crates/runtime/src/lib.rs::NativeBot`. It gets a `crates/runtime/src/lib.rs::BotView`, which shows only the
+  rooms its player sees, and gives its orders through `crates/runtime/src/lib.rs::IntentEmitter`.
+- It runs in the server's process, on a worker of the tick. There is no text, no copy and no pipe in between. It can also
+  slow down or fill the memory of the whole server, so only run Rust bots you trust.
+- It must be compiled in. `serve` knows one: `crates/runtime/src/native_starter.rs::StarterNativeBot`, as mode
+  `native:starter`. It is made anew for every tick, so it cannot remember anything yet.
+
+## Threads
+
+| Thread | Does |
+|---|---|
+| main | The tick, from start to end, holding the lock on the world |
+| `krebs-w0`, `krebs-w1`, ... | Bots in P1 and rooms in P3. `runner.threads`, or one per core that the server may use |
+| `history` | Writes and compresses finished room history |
+| one per save | Writes the saved world |
+| `snapshot-drop` | Frees views of the world that nobody needs any more |
+| `http-accept`, and one per connection | API and sockets. They wait for the lock, so between ticks |
+
+At full speed there is no time between ticks, and API calls can wait for seconds. Give a server that people use a tick
+rate.
+
+## Rules that keep the game right
+
+- **Same seed, same game.** Chance, time and order come only from `crates/engine/src/policy.rs::Policy`. Rooms are worked out
+  at the same time, but new ids are handed out afterwards, on one thread.
+- **Same as the official game.** `crates/engine/tests/official_orders.rs` runs every order next to recorded results of the
+  official engine, on both the normal and the fast path.
+- **A room that fails** keeps its last state and does not take the others down.
+- **Orders are checked** against the official list of fields (`crates/engine/src/system.rs::sanitize_intent`) before the engine
+  sees them.
+
+## What outlives a restart
+
+All of it is in the `data` folder. Without one, everything is gone when the server stops.
+
+- **The world**, in `world.bin`, with the save before it as `world.bin.prev`. `serve` saves every `engine.saveSeconds` (60),
+  on `system.save()` in the console, and when it stops. The tick only takes a cheap copy
+  (`crates/engine/src/persist.rs::Checkpoint`); another thread writes it. A server that is killed loses what came after its last
+  save. With a saved world, `world.original` is not read again.
+- When neither save can be read the server does not start, so that no new world is written over them.
+- **Room history**, in `room-history/<room>/<first tick>.json.gz` (`crates/modlist/src/builtins.rs::HistoryStore`), until it is
+  `keepTicks` old. The first tick of a file shows the whole room and later ticks show what changed. It is read at
+  `/room-history?room=W1N1&time=100` or `/room-history/shard0/W1N1/100.json` (`crates/server/src/history_api.rs::answer`); the
+  `X-History-Status` header says why there is none.
+
+## Settings
+
+`krebs serve --config krebs.json`, read by `crates/server/src/main.rs::load_krebs_config`: `http`, `cli`, `data`,
+`world.original` (a world from an official private server), `engine` (tick rate, history size, time between saves, jobs to leave out) and
+`runner` (threads, time limit, memory per bot, API bundle). `KREBS_V8_FLAGS` replaces the V8 settings of every bot.
+
+## Not finished
+
+- `krebs import`, `krebs export` and `krebs user` only print a line. More than one shard works only in the benchmark.
+- Written but used nowhere: `crates/runtime/src/typed_view.rs`, `crates/runtime/src/doc_reuse.rs`, `crates/runtime/src/sched.rs`,
+  `crates/engine/src/wire.rs` and `crates/engine/src/bulk.rs`.
+- What the game itself still lacks is at the end of `docs/TICK.md`.

@@ -269,6 +269,8 @@ pub fn socket_line(state: &mut AppState, sub_id: u64, line: &str) {
             state.broadcaster.send_to(sub_id, answer);
         }
         "subscribe" => {
+            // Without followers no tick publishes a view, so the last one may be old.
+            state.world.publish_view();
             let view = state.world.latest_view.clone();
             state.broadcaster.subscribe(sub_id, rest, &view);
         }
@@ -319,6 +321,7 @@ mod tests {
             pending_cmds: Vec::new(),
             tick_rate_ms: 0,
             paused: false,
+            history: Default::default(),
         };
         (Arc::new(Mutex::new(state)), rooms[0].clone())
     }
@@ -448,5 +451,23 @@ mod tests {
             format!(r#"["user:{alice_id}/console",{{"messages":{{"log":["hello &lt;b&gt;"],"results":[]}}}}]"#)
         );
         assert_eq!(rx.try_recv().unwrap(), format!(r#"["user:{alice_id}/console",{{"error":"oops"}}]"#));
+    }
+
+    /// Ticks publish no view while nobody follows along, so the room must come from the world itself.
+    #[test]
+    fn who_starts_to_follow_a_room_gets_it_as_it_is_now() {
+        let (state, room) = server();
+        let mut g = state.lock().unwrap();
+        let mut objects = g.world.rooms[&room].objects.clone();
+        let mut creep = Obj::new();
+        creep.set(atom!("_id"), Val::str("newborn"));
+        creep.set(atom!("type"), Val::str("creep"));
+        objects.push(Doc::new(9_999, creep));
+        g.world.install_room(Arc::new(RoomSnapshot::new(room.clone(), objects)));
+        let (tx, rx) = channel();
+        g.broadcaster.add_subscriber(Subscriber::new(1, tx));
+        g.broadcaster.set_user(1, Some("u1".into()));
+        socket_line(&mut g, 1, &format!("subscribe room:{room}"));
+        assert!(rx.try_recv().expect("the room").contains("newborn"));
     }
 }

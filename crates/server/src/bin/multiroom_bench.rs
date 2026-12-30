@@ -9,8 +9,9 @@ use engine::intents::{TypedIntent, UserIntents};
 use engine::mapgen::{generate_world, MapGenOptions};
 use engine::policy::Policy;
 use engine::runner::RunOutput;
-use engine::tick::TickEngine;
+use engine::tick::{spawn_snapshot_drop_thread, TickEngine};
 use engine::world::{RoomSnapshot, UserState, World};
+use modlist::builtins::{HistoryConfig, HistoryMod, HistoryStore};
 use pathfinder::{Goal, MapPos, PathFinder, PfTerrain, RoomCbResult, SearchOptions, WorldPos};
 use runtime::IntentEmitter;
 use std::collections::HashMap;
@@ -65,7 +66,18 @@ fn step_dir(
     }
 }
 
-fn run_bench(rooms_n: usize, ticks: u64) {
+/// What a run keeps besides the game itself.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Nothing, so eligible rooms take the fast path.
+    Fast,
+    /// Nothing, with every room on the normal path.
+    Normal,
+    /// What `krebs serve` keeps: a published view and the room history.
+    Served,
+}
+
+fn run_bench(rooms_n: usize, ticks: u64, mode: Mode) {
     let side = ((rooms_n as f64).sqrt().ceil() as u32).max(1);
     let mut world = World::new(Policy::new(1, engine::policy::Compat::Private));
     let all_rooms = generate_world(
@@ -127,7 +139,14 @@ fn run_bench(rooms_n: usize, ticks: u64) {
 
     let pf_terrain = world.terrain.to_pf_terrain();
     let mut engine = TickEngine::new(util::sys::physical_cores(), None);
-    engine.publish_view = false;
+    // Without a thread to free old views none is published, but the fast path stays off.
+    engine.publish_view = mode != Mode::Fast;
+    if mode == Mode::Served {
+        let (drop_tx, _) = spawn_snapshot_drop_thread();
+        engine = TickEngine::new(util::sys::physical_cores(), Some(drop_tx));
+        let store = Arc::new(HistoryStore::new(HistoryConfig::default()));
+        modlist::Mod::register(&HistoryMod { store }, &mut engine.engine_hooks, &mut engine.processor_hooks);
+    }
     let bot = Mutex::new(BotState {
         delivering: HashMap::new(),
         pf: PathFinder::new(),
@@ -135,9 +154,10 @@ fn run_bench(rooms_n: usize, ticks: u64) {
     });
     let energy_atom = atom!("energy");
 
+    let mut phases = [0u64; 6];
     let t0 = Instant::now();
     for _ in 0..ticks {
-        let _ = engine.step(&mut world, Vec::new(), |w, job| {
+        let summary = engine.step(&mut world, Vec::new(), |w, job| {
             let mut bs = bot.lock().unwrap();
             let mut intents = UserIntents::new();
             for rname in &chosen {
@@ -317,6 +337,11 @@ fn run_bench(rooms_n: usize, ticks: u64) {
                 ..Default::default()
             }
         });
+        let spent = [summary.p1_ns, summary.p2_ns, summary.p3_ns, summary.p4_ns, summary.p5_ns, summary.p6_ns];
+        phases.iter_mut().zip(spent).for_each(|(sum, ns)| *sum += ns);
+        if std::env::var_os("KREBS_BENCH_TRACE").is_some() {
+            trace(&world, &chosen);
+        }
     }
     let elapsed = t0.elapsed();
     world.flush_all_hot_rooms();
@@ -332,14 +357,43 @@ fn run_bench(rooms_n: usize, ticks: u64) {
     }
     let gcl = world.users.get("u1").map(|u| u.gcl).unwrap_or(0.0) as u64;
     println!(
-        "mode=krebs-multiroom rooms={rooms_n} ticks={ticks} elapsed={:.2}ms ({us_per_tick:.1} us/tick, {tps:.0} ticks/s) creeps={total_creeps} max_rcl={max_rcl} gcl={gcl}",
-        elapsed.as_secs_f64() * 1000.0
+        "mode={} rooms={rooms_n} ticks={ticks} elapsed={:.2}ms ({us_per_tick:.1} us/tick, {tps:.0} ticks/s) creeps={total_creeps} max_rcl={max_rcl} gcl={gcl} main thread us/tick P1..P6: {}",
+        match mode {
+            Mode::Fast => "fast",
+            Mode::Normal => "normal",
+            Mode::Served => "served",
+        },
+        elapsed.as_secs_f64() * 1000.0,
+        phases.map(|ns| format!("{:.1}", ns as f64 / 1000.0 / ticks as f64)).join(" ")
     );
 }
 
+/// Prints where every creep is and what every room holds, to find the first tick two modes differ.
+fn trace(world: &World, rooms: &[String]) {
+    for name in rooms {
+        let mut world_room = world.rooms[name].clone();
+        if let Some(hot) = world.hot_rooms.get(name) {
+            world_room = Arc::new(hot.clone().flush_to_snapshot(name));
+        }
+        for doc in &world_room.objects {
+            let energy = doc.get("store").and_then(Val::as_obj).and_then(|s| s.get("energy")).or(doc.get("energy"));
+            let shown = ["type", "x", "y", "fatigue", "progress", "name"].map(|k| doc.get(k).map(Val::to_json_string));
+            println!("T {} {name} {shown:?} {:?}", world.game_time(), energy.map(Val::to_json_string));
+        }
+    }
+}
+
 fn main() {
-    run_bench(1, 1000);
-    run_bench(4, 1000);
-    run_bench(10, 1000);
-    run_bench(50, 500);
+    // Optionally one mode and one number of rooms: `multiroom_bench served 50 5000`.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_asked = |mode: &str| args.first().is_none_or(|asked| asked == mode);
+    let rooms: Option<usize> = args.get(1).and_then(|n| n.parse().ok());
+    let ticks: Option<u64> = args.get(2).and_then(|n| n.parse().ok());
+    for (name, mode) in [("fast", Mode::Fast), ("normal", Mode::Normal), ("served", Mode::Served)] {
+        for (n, default) in [(1, 1000), (4, 1000), (10, 1000), (50, 500)] {
+            if is_asked(name) && rooms.is_none_or(|asked| asked == n) {
+                run_bench(n, ticks.unwrap_or(default), mode);
+            }
+        }
+    }
 }

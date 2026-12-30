@@ -173,64 +173,9 @@ impl Node {
                 .find(|(k, _)| k.as_str() == key)
                 .map(|(_, v)| v.clone())
                 .unwrap_or(V::Undef),
-            Props::Doc { base, overlay } => {
-                if let Some((_, ov)) = overlay.iter().find(|(k, _)| k.as_str() == key) {
-                    return ov.clone().unwrap_or(V::Undef);
-                }
-                match base.obj.get(key) {
-                    None => V::Undef,
-                    Some(Val::Obj(_)) => {
-                        let sub = Rc::new(Node {
-                            props: RefCell::new(Props::Sub {
-                                base: base.clone(),
-                                path: vec![Atom::new(key)],
-                                overlay: Vec::new(),
-                            }),
-                        });
-                        let v = V::Obj(sub);
-                        overlay.push((Atom::new(key), Some(v.clone())));
-                        v
-                    }
-                    Some(other) => {
-                        let v = V::from_val(other);
-                        if matches!(other, Val::Arr(_)) {
-                            overlay.push((Atom::new(key), Some(v.clone())));
-                        }
-                        v
-                    }
-                }
-            }
+            Props::Doc { base, overlay } => read_through(base, &[], Some(&base.obj), overlay, key),
             Props::Sub { base, path, overlay } => {
-                if let Some((_, ov)) = overlay.iter().find(|(k, _)| k.as_str() == key) {
-                    return ov.clone().unwrap_or(V::Undef);
-                }
-                let Some(sub_obj) = follow_obj_path(&base.obj, path) else {
-                    return V::Undef;
-                };
-                match sub_obj.get(key) {
-                    None => V::Undef,
-                    Some(Val::Obj(_)) => {
-                        let mut next_path = path.clone();
-                        next_path.push(Atom::new(key));
-                        let sub = Rc::new(Node {
-                            props: RefCell::new(Props::Sub {
-                                base: base.clone(),
-                                path: next_path,
-                                overlay: Vec::new(),
-                            }),
-                        });
-                        let v = V::Obj(sub);
-                        overlay.push((Atom::new(key), Some(v.clone())));
-                        v
-                    }
-                    Some(other) => {
-                        let v = V::from_val(other);
-                        if matches!(other, Val::Arr(_)) {
-                            overlay.push((Atom::new(key), Some(v.clone())));
-                        }
-                        v
-                    }
-                }
+                read_through(base, path, follow_obj_path(&base.obj, path), overlay, key)
             }
         }
     }
@@ -295,10 +240,33 @@ impl Node {
     }
 
     pub fn to_obj(&self) -> Obj {
-        let mut obj = Obj::new();
-        for k in self.keys() {
-            let v = self.get(k.as_str());
-            obj.set(k, v.to_val());
+        self.copied(&mut Vec::new())
+    }
+
+    /// The whole object. What was never read or changed is copied from the document as it is.
+    fn copied(&self, seen: &mut Vec<usize>) -> Obj {
+        let p = self.props.borrow();
+        let (base, overlay) = match &*p {
+            Props::Owned(entries) => {
+                // Already in key order, and no key is there twice.
+                return Obj { entries: entries.iter().map(|(k, v)| (k.clone(), v.to_val_inner(seen))).collect() };
+            }
+            Props::Doc { base, overlay } => (Some(&base.obj), overlay),
+            Props::Sub { base, path, overlay } => (follow_obj_path(&base.obj, path), overlay),
+        };
+        let base = base.map_or(&[][..], |o| o.entries.as_slice());
+        let mut obj = Obj::with_capacity(base.len() + overlay.len());
+        for (k, v) in base {
+            match overlay.iter().find(|(ok, _)| ok.ptr_eq(k)) {
+                None => obj.entries.push((k.clone(), v.clone())),
+                Some((_, Some(changed))) => obj.entries.push((k.clone(), changed.to_val_inner(seen))),
+                Some((_, None)) => {}
+            }
+        }
+        for (k, v) in overlay {
+            if let Some(v) = v.as_ref().filter(|_| !base.iter().any(|(bk, _)| bk.ptr_eq(k))) {
+                obj.set(k.clone(), v.to_val_inner(seen));
+            }
         }
         obj
     }
@@ -306,6 +274,36 @@ impl Node {
     pub fn to_doc(&self, seq: u64) -> DocRef {
         Doc::new(seq, self.to_obj())
     }
+}
+
+/// Reads `key` of the document's object at `path`. A nested value goes into `overlay`, so that the
+/// next read gives the same one.
+fn read_through(
+    doc: &DocRef,
+    path: &[Atom],
+    obj: Option<&Obj>,
+    overlay: &mut Vec<(Atom, Option<V>)>,
+    key: &str,
+) -> V {
+    if let Some((_, ov)) = overlay.iter().find(|(k, _)| k.as_str() == key) {
+        return ov.clone().unwrap_or(V::Undef);
+    }
+    let Some((name, val)) = obj.and_then(|o| o.entries.iter().find(|(k, _)| k.as_str() == key)) else {
+        return V::Undef;
+    };
+    let v = match val {
+        Val::Obj(_) => V::Obj(Rc::new(Node {
+            props: RefCell::new(Props::Sub {
+                base: doc.clone(),
+                path: path.iter().chain([name]).cloned().collect(),
+                overlay: Vec::new(),
+            }),
+        })),
+        Val::Arr(_) => V::from_val(val),
+        plain => return V::from_val(plain),
+    };
+    overlay.push((name.clone(), Some(v.clone())));
+    v
 }
 
 fn follow_obj_path<'a>(mut cur: &'a Obj, path: &[Atom]) -> Option<&'a Obj> {
@@ -375,11 +373,7 @@ impl V {
                     return Val::Null;
                 }
                 seen.push(ptr);
-                let mut o = Obj::new();
-                for k in node.keys() {
-                    let child = node.get(k.as_str());
-                    o.set(k, child.to_val_inner(seen));
-                }
+                let o = node.copied(seen);
                 seen.pop();
                 Val::Obj(o)
             }
@@ -1030,6 +1024,28 @@ mod tests {
             doc.get("store").unwrap().as_obj().unwrap().get("energy"),
             Some(&Val::Num(300.0))
         );
+    }
+
+    #[test]
+    fn a_changed_object_is_copied_in_key_order() {
+        let text = r#"{"7":1,"_id":"abc","body":[{"hits":5}],"gone":1,"store":{"energy":3,"H":2},"back":4}"#;
+        let Val::Obj(obj) = Val::from_json(&json::parse(text).unwrap()) else { panic!() };
+        let node = Node::from_doc(Doc::new(1, obj));
+        let store = node.get("store");
+        store.set(atom!("H"), V::Undef);
+        store.set(atom!("O"), V::Num(9.0));
+        node.delete("gone");
+        node.delete("back");
+        node.set(atom!("back"), V::Num(5.0));
+        node.set(atom!("new"), V::Bool(true));
+        node.set(atom!("3"), V::Num(0.0));
+        node.set(atom!("itself"), V::Obj(node.clone()));
+        let copy = node.to_obj();
+        let names: Vec<&str> = copy.keys().map(Atom::as_str).collect();
+        assert_eq!(names, node.keys().iter().map(Atom::as_str).collect::<Vec<_>>());
+        assert!(copy.to_json_string().starts_with(
+            r#"{"3":0,"7":1,"_id":"abc","body":[{"hits":5}],"store":{"energy":3,"O":9},"back":5,"new":true,"itself":{"#
+        ));
     }
 
     #[test]

@@ -90,7 +90,9 @@ pub fn status_reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        410 => "Gone",
         413 => "Payload Too Large",
+        425 => "Too Early",
         500 => "Internal Server Error",
         _ => "OK",
     }

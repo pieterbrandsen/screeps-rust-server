@@ -1,7 +1,8 @@
 //! Official Loki `db.json` import/export and `world.original` support.
 
 use crate::common::room_name_to_xy;
-use crate::doc::{Doc, Id, Val};
+use crate::atom;
+use crate::doc::{Doc, Id, Obj, Val};
 use crate::policy::{Compat, Policy};
 use crate::world::{RoomSnapshot, RoomStatus, RoomTerrain, TerrainStore, UserState, World};
 use std::fs;
@@ -30,7 +31,8 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
                     for rv in data {
                         if let Some(rname) = rv.get("_id").and_then(|v| v.as_str()) {
                             if let Some((rx, ry)) = room_name_to_xy(rname) {
-                                world.meta.insert(rname.to_string(), rx, ry, RoomStatus::Normal);
+                                let i = world.meta.insert(rname.to_string(), rx, ry, RoomStatus::Normal);
+                                crate::persist::take_room_facts(&mut world.meta, i, rv);
                             }
                         }
                     }
@@ -64,14 +66,6 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
                             }
                             if let (Some(id), Some(Val::Obj(_))) = (obj.get("_id").and_then(Val::as_str), obj.get("interRoom")) {
                                 world.index.movers.push(id.to_string());
-                            }
-                            if let Some(u) = crate::world::vision_owner(&obj) {
-                                world
-                                    .index
-                                    .presence
-                                    .entry(u.to_string())
-                                    .or_default()
-                                    .insert(room.clone());
                             }
                             let seq = world.ids.next_seq();
                             room_objs.entry(room).or_default().push(Doc::new(seq, obj));
@@ -121,7 +115,7 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
         }
     }
     for (rname, docs) in room_objs {
-        world.rooms.insert(rname.clone(), Arc::new(RoomSnapshot::new(rname, docs)));
+        world.install_room(Arc::new(RoomSnapshot::new(rname, docs)));
     }
     world.terrain = Arc::new(terrain_store);
     let _ = world.publish_view();
@@ -136,9 +130,13 @@ pub fn export_db_json(world: &World, path: &Path) -> Result<(), String> {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(r#"{"_id":"#);
-        json::write_json_string(&mut out, rname);
-        out.push_str(r#","status":"normal"}"#);
+        let mut room = Obj::new();
+        room.set(atom!("_id"), Val::str(rname.as_str()));
+        room.set(atom!("status"), Val::str("normal"));
+        for (key, value) in crate::persist::room_facts(&world.meta, i).entries.iter() {
+            room.set(key.clone(), value.clone());
+        }
+        room.write_json(&mut out);
     }
     out.push_str(r#"]},{"name":"rooms.terrain","data":["#);
     let mut tnames: Vec<&String> = world.terrain.iter().map(|(k, _)| k).collect();

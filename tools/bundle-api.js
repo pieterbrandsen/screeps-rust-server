@@ -559,12 +559,10 @@ globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
         nsParse: tParse - t0,
         nsSetup: tSetup - tParse,
         nsLoop: tLoop - tSetup,
-        nsMem: 0,
     };
+    // The time this text took goes in at its end, because writing it twice costs as much again.
     const json = _origJsonStringify(out);
-    const tEnd = __krebs_cpu_ns();
-    out.nsMem = tEnd - tLoop;
-    return _origJsonStringify(out);
+    return json.slice(0, -1) + ',"nsMem":' + (__krebs_cpu_ns() - tLoop) + '}';
 };
 })();
 `;

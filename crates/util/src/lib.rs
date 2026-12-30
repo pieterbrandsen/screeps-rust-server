@@ -6,6 +6,7 @@
 //! primitives, and minimal PNG encoding.
 
 pub mod base64;
+pub mod date;
 pub mod deflate;
 pub mod hash;
 pub mod hmac;

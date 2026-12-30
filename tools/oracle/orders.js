@@ -67,6 +67,8 @@ Module._load = function (request, ...rest) {
     return request === '@screeps/common' ? { storage } : load.call(this, request, ...rest);
 };
 const bulk = require(path.join(root, 'driver/lib/bulk.js'));
+const pathFinder = require(path.join(root, 'driver/lib/path-finder.js'));
+const native = require(path.join(root, 'driver/native/build/Release/native.node'));
 
 // ---- the driver the official engine asks for ----
 let waiting = null, finished = null, room = null, intents = null;
@@ -82,7 +84,8 @@ const driver = {
             markDone: () => { finished(); return nothing(); },
         }),
     },
-    pathFinder: { make() {} },
+    pathFinder: pathFinder.create(native),
+    strongholds: require(path.join(root, 'common/lib/strongholds')),
     history: { upload: nothing, saveTick: nothing },
     getRoomStatsUpdater: () => ({ inc() {} }),
     getWorldSize: () => 21,
@@ -162,6 +165,7 @@ function clean(v) {
 async function play(scenario, given) {
     gameTime = scenario.time;
     terrain = scenario.terrain;
+    pathFinder.init(native, Object.entries(terrain).map(([room, digits]) => ({ room, terrain: digits })));
     db = {
         'rooms.objects': clone(scenario.objects), users: clone(scenario.users),
         'market.orders': clone(scenario.orders), 'users.power_creeps': clone(scenario.powerCreeps), transactions: [],
