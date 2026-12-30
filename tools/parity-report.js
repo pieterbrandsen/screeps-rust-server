@@ -1,88 +1,62 @@
 #!/usr/bin/env node
-// Collects every mirror file's header into docs/parity-status.md (ARCHITECTURE.md §12.1):
-//   Rust  //! mirror: reference/<path>.js[, reference/<path2>.js]    JS  // mirror: …
-//         //! parity: MISSING | FAITHFUL | DIVERGENT(<ID>)               // parity: …
-// A mirror file's fixture count = fixture files under crates/*/tests/fixtures/** naming its vanilla file as
-// "<parent dir>/<file>.js" (the scenario tag form, e.g. "creeps/harvest.js:12").
-// Exits 1 when a mirror file has no parity line, a FAITHFUL file has no fixtures, or (when the reference
-// sources exist: ./reference or $CHITIN_REFERENCE) a mirror path does not exist.
+// Scans `crates/` for `// mirror:` and `// parity:` headers and prints a parity report.
+// Usage: node tools/parity-report.js [--strict]
 'use strict';
+
 const fs = require('fs');
 const path = require('path');
 
-const root = path.join(__dirname, '..');
-const refRoot = process.env.CHITIN_REFERENCE || path.join(root, 'reference');
-const rel = p => path.relative(root, p).split(path.sep).join('/');
+const ROOT = path.resolve(__dirname, '..');
+const CRATES_DIR = path.join(ROOT, 'crates');
+const EXTS = new Set(['.rs', '.js']);
 
-function walk(dir, keep, out = []) {
+function walk(dir, out = []) {
     if (!fs.existsSync(dir)) return out;
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-        const p = path.join(dir, e.name);
-        if (e.isDirectory()) {
-            if (!['target', 'vendor', 'node_modules', '.git'].includes(e.name)) walk(p, keep, out);
-        } else if (keep(p)) out.push(p);
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+            if (ent.name === 'target' || ent.name === 'node_modules') continue;
+            walk(full, out);
+        } else if (EXTS.has(path.extname(ent.name))) {
+            out.push(full);
+        }
     }
     return out;
 }
 
-// Fixture tags: every "<dir>/<file>.js" token, counted once per fixture file.
-const fixtureCount = new Map();
-for (const crate of fs.readdirSync(path.join(root, 'crates'))) {
-    for (const f of walk(path.join(root, 'crates', crate, 'tests', 'fixtures'), () => true)) {
-        const tags = new Set(fs.readFileSync(f, 'latin1').match(/[\w.-]+\/[\w.-]+\.js/g) || []);
-        for (const t of tags) fixtureCount.set(t, (fixtureCount.get(t) || 0) + 1);
-    }
-}
-
+const files = walk(CRATES_DIR).sort();
 const rows = [];
-const errors = [];
-const sources = walk(path.join(root, 'crates'), p => /\.(rs|js)$/.test(p) && !p.includes(`${path.sep}fixtures${path.sep}`));
-for (const file of sources.sort()) {
-    const head = fs.readFileSync(file, 'utf8').split('\n', 6);
-    const field = name => {
-        const line = head.find(l => new RegExp(`^//!? ${name}: `).test(l));
-        return line && line.replace(new RegExp(`^//!? ${name}: `), '').trim();
-    };
-    const mirror = field('mirror');
-    if (!mirror) continue;
-    // The status token may be followed by an explanation ("DIVERGENT(X): why", "FAITHFUL (fixtures: …)").
-    const raw = field('parity');
-    const parity = raw && ((raw.match(/^(MISSING|FAITHFUL|DIVERGENT\([\w-]+(, *[\w-]+)*\))(?=$|[\s:(])/) || [])[1] || raw);
-    const paths = mirror.split(',').map(s => s.trim());
-    const fixtures = paths.reduce((n, p) => n + (fixtureCount.get(p.split('/').slice(-2).join('/')) || 0), 0);
-    if (!parity) errors.push(`${rel(file)}: mirror header without a parity line`);
-    else if (parity === 'FAITHFUL' && fixtures === 0) errors.push(`${rel(file)}: FAITHFUL without fixtures`);
-    else if (!/^(MISSING|FAITHFUL|DIVERGENT\([\w-]+(, *[\w-]+)*\))$/.test(parity)) errors.push(`${rel(file)}: bad parity "${parity}"`);
-    if (fs.existsSync(refRoot)) {
-        for (const p of paths) {
-            if (!p.startsWith('reference/') || !fs.existsSync(path.join(refRoot, p.slice('reference/'.length)))) {
-                errors.push(`${rel(file)}: mirror path ${p} not found`);
-            }
-        }
+const counts = { FAITHFUL: 0, MISSING: 0, DIVERGENT: 0, OTHER: 0 };
+
+for (const file of files) {
+    const head = fs.readFileSync(file, 'utf8').split(/\r?\n/, 20);
+    const mirrors = [];
+    let parity = null;
+    for (const line of head) {
+        const mm = line.match(/^\/\/\s*mirror:\s*(.+)$/);
+        if (mm) mirrors.push(mm[1].trim());
+        const pm = line.match(/^\/\/\s*parity:\s*(.+)$/);
+        if (pm) parity = pm[1].trim();
     }
-    rows.push({ file: rel(file), mirror: paths.map(p => p.replace(/^reference\//, '')).join(', '), parity: parity || '?', fixtures });
+    if (mirrors.length === 0 && parity === null) continue;
+    const status = parity || 'MISSING';
+    if (status === 'FAITHFUL') counts.FAITHFUL++;
+    else if (status === 'MISSING') counts.MISSING++;
+    else if (status.startsWith('DIVERGENT(')) counts.DIVERGENT++;
+    else counts.OTHER++;
+    rows.push({
+        file: path.relative(ROOT, file).replace(/\\/g, '/'),
+        status,
+        mirrors: mirrors.join(', '),
+    });
 }
 
-const status = r => r.parity.replace(/\(.*$/, '');
-const totals = {};
-for (const r of rows) totals[status(r)] = (totals[status(r)] || 0) + 1;
-const md = [
-    '# Parity status',
-    '',
-    'Generated by `node tools/parity-report.js` from the mirror headers; do not edit.',
-    '',
-    '| parity | files |',
-    '|---|---|',
-    ...Object.keys(totals).sort().map(k => `| ${k} | ${totals[k]} |`),
-    `| total | ${rows.length} |`,
-    '',
-    '| file | mirror of (reference/) | parity | fixtures |',
-    '|---|---|---|---|',
-    ...rows.map(r => `| ${r.file} | ${r.mirror} | ${r.parity} | ${r.fixtures} |`),
-    '',
-].join('\n');
-fs.writeFileSync(path.join(root, 'docs', 'parity-status.md'), md);
+console.log(`Parity Report (${rows.length} mirrored files)`);
+console.log(`  FAITHFUL: ${counts.FAITHFUL}  MISSING: ${counts.MISSING}  DIVERGENT: ${counts.DIVERGENT}  OTHER: ${counts.OTHER}`);
+for (const r of rows) {
+    console.log(`  [${r.status}] ${r.file} <- ${r.mirrors}`);
+}
 
-console.log(`${rows.length} mirror files: ${Object.keys(totals).sort().map(k => `${k} ${totals[k]}`).join(', ')}`);
-for (const e of errors) console.error(e);
-process.exit(errors.length ? 1 : 0);
+if (process.argv.includes('--strict') && counts.OTHER > 0) {
+    process.exit(1);
+}

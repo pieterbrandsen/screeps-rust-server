@@ -1,0 +1,444 @@
+#!/usr/bin/env node
+// Bundles the official Screeps JS Game API from $SCREEPS_ROOT into a single
+// self-contained file for krebs-rs's embedded V8 runtime.
+// Usage: SCREEPS_ROOT=/path/to/@screeps node tools/bundle-api.js [out.js]
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const screepsRoot = process.env.SCREEPS_ROOT;
+if (!screepsRoot || !fs.existsSync(screepsRoot)) {
+    console.error('ERROR: SCREEPS_ROOT must point to the @screeps directory (containing engine, common, driver, pathfinding).');
+    process.exit(1);
+}
+
+const outFile = process.argv[2] || path.resolve(__dirname, '../crates/runtime/js/api_bundle.js');
+fs.mkdirSync(path.dirname(outFile), { recursive: true });
+
+const mods = {};
+function addMod(id, filePath) {
+    if (!fs.existsSync(filePath)) {
+        throw new Error(`Missing module file for ${id}: ${filePath}`);
+    }
+    mods[id] = fs.readFileSync(filePath, 'utf8');
+}
+
+// 1. lodash 3.10.1 (nested inside @screeps/engine or sibling)
+const nestedLodash = path.join(screepsRoot, 'engine/node_modules/lodash/index.js');
+const siblingLodash = path.join(screepsRoot, '..', 'lodash/index.js');
+addMod('lodash', fs.existsSync(nestedLodash) ? nestedLodash : siblingLodash);
+
+// 2. Constants, utils, heap, pathfinding, mapgrid
+const heapCandidates = [
+    path.join(screepsRoot, 'pathfinding/node_modules/heap/lib/heap.js'),
+    path.join(screepsRoot, '..', 'heap/lib/heap.js'),
+];
+const heapFile = heapCandidates.find(p => fs.existsSync(p));
+if (heapFile) addMod('heap', heapFile);
+addMod('@screeps/common/lib/constants', path.join(screepsRoot, 'common/lib/constants.js'));
+addMod('@screeps/engine/src/utils', path.join(screepsRoot, 'engine/src/utils.js'));
+// J10: memoize roomNameToXY / getRoomNameFromXY without altering observable behavior.
+// FastJs: avoid per-instance Object.defineProperty/eval closures when __krebs_fast_js is enabled.
+mods['@screeps/engine/src/utils'] += `
+(function() {
+    var _origToXY = exports.roomNameToXY;
+    var _xyCache = Object.create(null);
+    exports.roomNameToXY = function(name) {
+        var hit = _xyCache[name];
+        if (hit) return [hit[0], hit[1]];
+        var res = _origToXY(name);
+        _xyCache[name] = res;
+        return [res[0], res[1]];
+    };
+    var _origDefProps = exports.defineGameObjectProperties;
+    exports.defineGameObjectProperties = function(obj, dataFn, properties, opts) {
+        if (!globalThis.__krebs_fast_js || !obj || !obj.id) {
+            return _origDefProps(obj, dataFn, properties, opts);
+        }
+        var raw;
+        try {
+            raw = dataFn(obj.id);
+        } catch (_) {
+            return _origDefProps(obj, dataFn, properties, opts);
+        }
+        if (!raw) {
+            return _origDefProps(obj, dataFn, properties, opts);
+        }
+        for (var name in properties) {
+            obj[name] = properties[name](raw, obj.id);
+        }
+        obj.toJSON = function() {
+            var result = {};
+            for (var i in this) {
+                if (i[0] == '_' || i === 'toJSON' || i === 'toString') continue;
+                result[i] = this[i];
+            }
+            return result;
+        };
+    };
+})();
+`;
+addMod('@screeps/pathfinding', path.join(screepsRoot, 'pathfinding/src/PathFinding.js'));
+function addPfDir(dir, prefix) {
+    if (!fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) addPfDir(full, prefix + '/' + ent.name);
+        else if (ent.name.endsWith('.js')) addMod(prefix + '/' + ent.name.slice(0, -3), full);
+    }
+}
+addPfDir(path.join(screepsRoot, 'pathfinding/src/core'), '@screeps/pathfinding/core');
+addPfDir(path.join(screepsRoot, 'pathfinding/src/finders'), '@screeps/pathfinding/finders');
+addMod('@screeps/driver/lib/runtime/mapgrid', path.join(screepsRoot, 'driver/lib/runtime/mapgrid.js'));
+
+// 3. All @screeps/engine/src/game/*.js files
+const gameDir = path.join(screepsRoot, 'engine/src/game');
+for (const f of fs.readdirSync(gameDir).filter(x => x.endsWith('.js')).sort()) {
+    const id = '@screeps/engine/src/game/' + f.slice(0, -3);
+    addMod(id, path.join(gameDir, f));
+}
+// J9: hoist constants copy out of per-tick makeGameObject (installed once onto globalThis at boot).
+if (mods['@screeps/engine/src/game/game']) {
+    mods['@screeps/engine/src/game/game'] = mods['@screeps/engine/src/game/game']
+        .replace(
+            '_.extend(globals, jsonParse(jsonStringify(C)));',
+            'if (!globals.__krebs_consts_installed) { _.extend(globals, jsonParse(jsonStringify(C))); globals.__krebs_consts_installed = true; }'
+        );
+}
+// J3: keep spatial arrays initialized to preserve vanilla `lookAt`/`lookForAt` safety.
+// (Lazy allocation requires guarding every read site in rooms.js.)
+// Hoist RoomPosition / Room / Creep / etc. class prototypes check for FastJs mode.
+if (mods['@screeps/engine/src/game/console']) {
+    mods['@screeps/engine/src/game/console'] = mods['@screeps/engine/src/game/console'].replace(
+        'addVisual: {\n            value: sandboxedFunctionWrapper(function(roomName, data) {',
+        'addVisual: {\n            value: sandboxedFunctionWrapper(function(roomName, data) {\n                if (globalThis.__krebs_skip_visuals) return;'
+    );
+}
+
+// 4. Minimal host shims for `util` and `~runtime-driver`
+mods['util'] = `
+exports.inspect = function(v) { return String(v); };
+exports.format = function() {
+    var args = Array.prototype.slice.call(arguments);
+    return args.map(function(a) { return a && a.toString ? a.toString() : String(a); }).join(' ');
+};
+`;
+
+mods['~runtime-driver'] = `
+'use strict';
+const C = require('@screeps/common/lib/constants');
+const _ = require('lodash');
+const K_WORLD_SIZE = 255;
+
+function parseRoomName(roomName) {
+    const room = /^([WE])([0-9]+)([NS])([0-9]+)$/.exec(roomName);
+    if (!room) throw new Error('Invalid room name');
+    const rx = (K_WORLD_SIZE >> 1) + (room[1] === 'W' ? -Number(room[2]) : Number(room[2]) + 1);
+    const ry = (K_WORLD_SIZE >> 1) + (room[3] === 'N' ? -Number(room[4]) : Number(room[4]) + 1);
+    if (!(rx >= 0 && rx <= K_WORLD_SIZE && ry >= 0 && ry <= K_WORLD_SIZE)) throw new Error('Invalid room name');
+    return { xx: rx, yy: ry };
+}
+function generateRoomName(xx, yy) {
+    return (xx <= (K_WORLD_SIZE >> 1) ? 'W' + ((K_WORLD_SIZE >> 1) - xx) : 'E' + (xx - (K_WORLD_SIZE >> 1) - 1)) +
+           (yy <= (K_WORLD_SIZE >> 1) ? 'N' + ((K_WORLD_SIZE >> 1) - yy) : 'S' + (yy - (K_WORLD_SIZE >> 1) - 1));
+}
+function toWorldPosition(rp) {
+    const xx = rp.x | 0, yy = rp.y | 0;
+    if (!(xx >= 0 && xx < 50 && yy >= 0 && yy < 50)) throw new Error('Invalid room position');
+    const offset = parseRoomName(rp.roomName);
+    return { xx: xx + offset.xx * 50, yy: yy + offset.yy * 50 };
+}
+
+let pfGlobals = null;
+const pathFinder = {
+    make(globals) { pfGlobals = globals; },
+    search(origin, goal, options) {
+        options = options || {};
+        const plainCost = Math.min(254, Math.max(1, (options.plainCost | 0) || 1));
+        const swampCost = Math.min(254, Math.max(1, (options.swampCost | 0) || 5));
+        const heuristicWeight = Math.min(9, Math.max(1, options.heuristicWeight || 1.2));
+        const maxOps = Math.max(1, (options.maxOps | 0) || 2000);
+        const maxCost = Math.max(1, (options.maxCost | 0) || 0xffffffff);
+        const maxRooms = Math.min(64, Math.max(1, (options.maxRooms | 0) || 16));
+        const flee = !!options.flee;
+        const arr = Array.isArray(goal) ? goal : [goal];
+        const goals = arr.map(g => {
+            if (g.x !== undefined && g.y !== undefined && g.roomName !== undefined) {
+                return { range: 0, pos: toWorldPosition(g) };
+            }
+            return { range: Math.max(0, g.range | 0), pos: toWorldPosition(g.pos) };
+        });
+        const cb = typeof options.roomCallback === 'function'
+            ? function(xx, yy) {
+                const ret = options.roomCallback(generateRoomName(xx, yy));
+                if (ret === false) return false;
+                if (ret && ret._bits) return ret._bits;
+                return undefined;
+            }
+            : undefined;
+        const o = toWorldPosition(origin);
+        const ret = __krebs_pf_search(o.xx, o.yy, goals, cb, plainCost, swampCost, maxRooms, maxOps, maxCost, flee, heuristicWeight);
+        if (ret === undefined) return { path: [], ops: 0, cost: 0, incomplete: false };
+        if (ret === -1) return { path: [], ops: 0, cost: 0, incomplete: true };
+        ret.path = ret.path.map(wp => new pfGlobals.RoomPosition(wp[0] % 50, wp[1] % 50, generateRoomName(Math.floor(wp[0] / 50), Math.floor(wp[1] / 50))));
+        return ret;
+    }
+};
+
+module.exports = {
+    constants: C,
+    pathFinder,
+    getWorldSize() { return __krebs_world_size; },
+    bufferFromBase64(b64) { return __krebs_b64_decode(b64); },
+    evalCode(moduleObject, globals, returnResult) {
+        const wrapper = '(function __module(module,exports){ ' + moduleObject.code + '\\n})';
+        const fn = __krebs_eval_code(wrapper, moduleObject.name || 'main');
+        const res = fn.call(globals, moduleObject, moduleObject.exports);
+        return returnResult ? res : undefined;
+    }
+};
+`;
+
+// 5. Emit self-contained IIFE loader + host bridge
+let out = `// Generated by tools/bundle-api.js from SCREEPS_ROOT — do not edit by hand.\n`;
+out += `(function() {\n`;
+out += `const __modules = Object.create(null);\n`;
+out += `const __cache = Object.create(null);\n`;
+
+function resolveId(fromId, req) {
+    if (req === 'lodash' || req === 'util' || req === '~runtime-driver' || req === '@screeps/pathfinding') return req;
+    if (req === '@screeps/common/lib/constants') return req;
+    if (req === '@screeps/engine/src/utils') return req;
+    if (req.startsWith('./') || req.startsWith('../')) {
+        const base = path.posix.dirname(fromId);
+        let r = path.posix.normalize(path.posix.join(base, req));
+        if (r.endsWith('.js')) r = r.slice(0, -3);
+        if (r === './runtime-driver' || r.endsWith('/runtime-driver')) return '~runtime-driver';
+        return r;
+    }
+    return req;
+}
+
+out += `function __resolve(fromId, req) {\n`;
+out += `  if (req === 'lodash' || req === 'util' || req === 'heap' || req === '~runtime-driver' || req === '@screeps/pathfinding') return req;\n`;
+out += `  if (req === './runtime-driver' || req.endsWith('/runtime-driver')) return '~runtime-driver';\n`;
+out += `  if (req.startsWith('./') || req.startsWith('../')) {\n`;
+out += `    const baseId = fromId === '@screeps/pathfinding' ? '@screeps/pathfinding/index' : fromId;\n`;
+out += `    const parts = baseId.split('/'); parts.pop();\n`;
+out += `    for (const seg of req.split('/')) {\n`;
+out += `      if (seg === '.' || seg === '') continue;\n`;
+out += `      if (seg === '..') parts.pop();\n`;
+out += `      else parts.push(seg);\n`;
+out += `    }\n`;
+out += `    let r = parts.join('/');\n`;
+out += `    if (r.endsWith('.js')) r = r.slice(0, -3);\n`;
+out += `    return r;\n`;
+out += `  }\n`;
+out += `  return req;\n`;
+out += `}\n`;
+out += `function __req(fromId, req) {\n`;
+out += `  const id = __resolve(fromId, req);\n`;
+out += `  if (id in __cache) return __cache[id].exports;\n`;
+out += `  const fn = __modules[id];\n`;
+out += `  if (!fn) throw new Error('API module not found: ' + id + ' (from ' + fromId + ' via ' + req + ')');\n`;
+out += `  const m = { exports: {} };\n`;
+out += `  __cache[id] = m;\n`;
+out += `  fn(m, m.exports, function(r) { return __req(id, r); });\n`;
+out += `  return m.exports;\n`;
+out += `}\n`;
+
+for (const [id, src] of Object.entries(mods)) {
+    out += `__modules[${JSON.stringify(id)}] = function(module, exports, require) {\n${src}\n};\n`;
+}
+
+out += `
+// Fallback only when embedded V8 has no ICU common data loaded.
+try { 'a'.localeCompare('b'); } catch (_) {
+    String.prototype.localeCompare = function(other) {
+        const a = String(this), b = String(other);
+        return a < b ? -1 : a > b ? 1 : 0;
+    };
+}
+const _driver = __req('host', '~runtime-driver');
+const _game = __req('host', '@screeps/engine/src/game/game');
+const _fakeConsole = __req('host', '@screeps/engine/src/game/console');
+const _WorldMapGrid = __req('host', '@screeps/driver/lib/runtime/mapgrid');
+const _ = __req('host', 'lodash');
+const _origJsonParse = JSON.parse;
+const _origJsonStringify = JSON.stringify;
+
+let _staticTerrain = {};
+let _mapGrid = null;
+let _accessibleRoomsJson = '[]';
+let _userCode = {};
+let _userMemoryStr = '{}';
+let _userCodeTs = 1;
+let _userSegments = Object.create(null);
+let _interShard = '';
+let _shardName = 'shard0';
+let _remoteInterShard = Object.create(null);
+const INTER_SHARD_LIMIT = 100 * 1024;
+
+globalThis.__krebs_init_world = function(worldSize, accessibleRoomsJson, terrainMap, shardName) {
+    globalThis.__krebs_world_size = worldSize;
+    _accessibleRoomsJson = accessibleRoomsJson;
+    if (shardName) _shardName = String(shardName);
+    _staticTerrain = {};
+    for (const r in terrainMap) {
+        const str = terrainMap[r];
+        const buf = new Uint8Array(2500);
+        for (let i = 0; i < 2500; i++) buf[i] = str.charCodeAt(i) - 48;
+        _staticTerrain[r] = buf;
+    }
+    _mapGrid = new _WorldMapGrid(_origJsonParse(accessibleRoomsJson), _staticTerrain);
+};
+
+globalThis.__krebs_set_remote_intershard = function(mapObj) {
+    _remoteInterShard = mapObj || Object.create(null);
+};
+
+globalThis.InterShardMemory = Object.freeze({
+    getLocal() {
+        return _interShard;
+    },
+    setLocal(value) {
+        if (typeof value !== 'string') {
+            throw new Error('InterShardMemory value must be a string');
+        }
+        if (value.length > INTER_SHARD_LIMIT) {
+            throw new Error('InterShardMemory size limit exceeded (100 KB)');
+        }
+        _interShard = value;
+    },
+    getRemote(shard) {
+        const k = String(shard);
+        if (k === _shardName) return _interShard;
+        return Object.prototype.hasOwnProperty.call(_remoteInterShard, k)
+            ? String(_remoteInterShard[k])
+            : '';
+    }
+});
+
+globalThis.__krebs_set_code = function(modulesObj, ts) {
+    _userCode = modulesObj;
+    _userCodeTs = ts;
+};
+
+globalThis.__krebs_run_tick = function(dataJson) {
+    const t0 = __krebs_cpu_ns();
+    const data = _origJsonParse(dataJson);
+    const tParse = __krebs_cpu_ns();
+
+    data.userCode = _userCode;
+    data.userCodeTimestamp = _userCodeTs;
+    data.mapGrid = _mapGrid;
+    data.accessibleRooms = _accessibleRoomsJson;
+    data.staticTerrainData = _staticTerrain;
+    data.customObjectPrototypes = [];
+    data.consoleCommands = [];
+    data.userMemory = { data: _userMemoryStr };
+    // Derive userObjects from roomObjects once in JS instead of duplicating JSON on the wire.
+    const uId = data.user._id;
+    const uObjs = Object.create(null);
+    const rObjs = data.roomObjects;
+    for (const id in rObjs) {
+        const o = rObjs[id];
+        if (o && o.user === uId) uObjs[id] = o;
+    }
+    data.userObjects = uObjs;
+
+    const freeMethods = Object.create(null);
+    freeMethods.say = true;
+    freeMethods.pull = true;
+    const intents = {
+        list: Object.create(null),
+        cpu: 0,
+        set(id, name, payload) {
+            if (!this.list[id]) this.list[id] = Object.create(null);
+            if (!freeMethods[name] && !this.list[id][name]) this.cpu += 0.2;
+            this.list[id][name] = payload;
+        },
+        push(name, payload, maxLen) {
+            if (!this.list[name]) this.list[name] = [];
+            if (maxLen && this.list[name].length >= maxLen) return false;
+            this.list[name].push(payload);
+            this.cpu += 0.2;
+            return true;
+        },
+        pushByName(id, name, payload, maxLen) {
+            if (!this.list[id]) this.list[id] = Object.create(null);
+            if (!this.list[id][name]) this.list[id][name] = [];
+            if (maxLen && this.list[id][name].length >= maxLen) return false;
+            this.list[id][name].push(payload);
+            this.cpu += 0.2;
+            return true;
+        },
+        remove(id, name) {
+            if (this.list[id] && this.list[id][name]) {
+                delete this.list[id][name];
+                this.cpu -= 0.2;
+                return true;
+            }
+            return false;
+        }
+    };
+
+    const rawMemory = Object.create(null, {
+        get: { value: () => data.userMemory.data },
+        set: { value: (v) => { if (typeof v !== 'string') throw new Error('Raw memory value is not a string'); if (rawMemory._parsed) delete rawMemory._parsed; data.userMemory.data = v; } },
+        segments: { value: _userSegments },
+        interShardSegment: { value: _interShard, writable: true },
+        setActiveSegments: { value: () => {} },
+        setPublicSegments: { value: () => {} },
+        setDefaultPublicSegment: { value: () => {} },
+        setActiveForeignSegment: { value: () => {} },
+    });
+
+    let startLoopNs = 0;
+    const getUsedCpu = () => ((__krebs_cpu_ns() - startLoopNs) / 1e6) + intents.cpu;
+    const fc = _fakeConsole.makeConsole(data.user._id, fn => fn);
+    _game.init(globalThis, _userCode, data, intents, rawMemory, fc, [], data.cpu, getUsedCpu, () => {}, undefined, () => ({ total_heap_size: 0, used_heap_size: 0, heap_size_limit: 512*1024*1024 }), () => {});
+    if (globalThis.Game && !globalThis.Game.shard) {
+        globalThis.Game.shard = { name: _shardName, type: 'normal', ptr: false };
+    }
+
+    const tSetup = __krebs_cpu_ns();
+    startLoopNs = tSetup;
+    let errStr = null;
+    try {
+        _game.run(data.user._id);
+    } catch (e) {
+        errStr = (e && e.stack) ? String(e.stack) : String(e);
+    }
+    const tLoop = __krebs_cpu_ns();
+
+    if (rawMemory._parsed) {
+        _userMemoryStr = _origJsonStringify(rawMemory._parsed);
+    } else {
+        _userMemoryStr = data.userMemory.data;
+    }
+    _interShard = rawMemory.interShardSegment || _interShard || '';
+    const msgs = _fakeConsole.getMessages(data.user._id) || [];
+    const out = {
+        intents: intents.list,
+        intentsCpu: intents.cpu,
+        interShardMemory: _interShard,
+        error: errStr,
+        logCount: msgs.length,
+        firstLog: msgs.length > 0 ? msgs[0].message : null,
+        nsParse: tParse - t0,
+        nsSetup: tSetup - tParse,
+        nsLoop: tLoop - tSetup,
+        nsMem: 0,
+    };
+    const json = _origJsonStringify(out);
+    const tEnd = __krebs_cpu_ns();
+    out.nsMem = tEnd - tLoop;
+    return _origJsonStringify(out);
+};
+})();
+`;
+
+fs.writeFileSync(outFile, out, 'utf8');
+console.log(`Bundled ${Object.keys(mods).length} modules into ${outFile} (${(out.length / 1024).toFixed(1)} KB)`);

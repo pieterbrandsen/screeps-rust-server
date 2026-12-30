@@ -1,18 +1,9 @@
-/target/
-/reference/
-/data/
-/dist/
-/krebs.json
-/chitin.json
-*.log
-/.claude/
-# Private, and not a submodule. tools\package.bat and tools\dist.bat keep it out of a release.
-/mods/platform/
-# Files that can hold a password or a key.
-.env
-.screepsrc
-screeps.json
-*.pem
-*.key
-# The Steam Web API key lives in data. This catches a copy of it anywhere else.
-steam-api-key.txt
+/target
+**/*.rs.bk
+*.bin
+*.prev
+journal/
+data/
+node_modules/
+crates/runtime/js/api_bundle.js
+.DS_Store

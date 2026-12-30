@@ -1,100 +1,70 @@
-//! Runner-phase data types shared with `runtime` (ARCHITECTURE.md §6.2, FROZEN). No V8 here.
+//! Runner job/input/output types shared between `engine` and `runtime` (P1/P2).
 
 pub mod data;
 pub mod make;
 
-pub use data::build_input;
-
-use crate::doc::Val;
-use crate::intents;
-use crate::world::{RoomBlob, RoomIdx, UserIdx};
+use crate::intents::UserIntents;
+use crate::world::RoomBlob;
+use std::collections::HashMap;
 use std::sync::Arc;
 use util::jsstr::JsStr;
 
-pub struct RunJob {
-    pub user: UserIdx,
-    pub expected_ms: f32,
-    /// Game.cpu.limit
-    pub limit: f64,
-    /// CPU-LIMIT: min(bucket + cpu, cpuMaxPerTick); Infinity for cpu 0.
-    pub tick_limit: f64,
-    pub bucket: f64,
-}
-
-pub struct RunInput {
-    pub user: UserIdx,
-    /// Per-user JSON, §6.6.
-    pub meta: String,
-    /// Parallel to meta.rooms (None for names that are not rooms).
-    pub blobs: Vec<Option<RoomBlob>>,
-    /// Parallel to `blobs`: the room of each blob (None: no doc reuse for it).
-    pub blob_rooms: Vec<Option<RoomIdx>>,
-    /// Parallel to the vision rooms.
-    pub event_logs: Vec<Arc<str>>,
-    /// Sorted; INT-STORE routing.
-    pub visible: Vec<RoomIdx>,
-    pub memory: JsStr,
-    pub memory_version: u64,
-    pub segments: Vec<(u8, JsStr)>,
-    pub foreign_segment: Option<(Box<str>, u8, JsStr)>,
-    /// Shipped only when the VM's code version differs.
-    pub code: Arc<CodeBundle>,
-    pub vnow: i64,
-    pub nominal_tick_ms: u32,
-}
-
+#[derive(Clone, Debug)]
 pub struct CodeBundle {
-    pub version: u64,
-    /// (unescaped name, module)
-    pub modules: Vec<(Box<str>, Module)>,
+    pub branch: String,
+    pub timestamp: u64,
+    pub modules: HashMap<String, String>,
 }
 
-pub enum Module {
-    Text(Arc<str>),
-    Binary(Arc<[u8]>),
+#[derive(Clone, Debug)]
+pub struct RunJob {
+    pub user_id: String,
+    pub game_time: u64,
+    pub cpu_limit: u32,
+    pub cpu_bucket: i64,
+    pub runner_mode: String,
+    pub code: Arc<CodeBundle>,
+    pub input: RunInput,
 }
 
-pub enum RunStatus {
-    Done,
-    /// Saved, billed.
-    PartialError,
-    /// Discarded, unbilled.
-    TotalError,
-    Skipped,
-    Deactivated,
-    /// Discarded.
-    Reset(ResetReason),
+#[derive(Clone, Debug)]
+pub struct RunInput {
+    pub meta_json: Arc<str>,
+    pub room_blobs: Vec<(String, Arc<RoomBlob>)>,
+    pub event_logs: Vec<(String, Arc<str>)>,
+    pub visible_rooms: Vec<String>,
+    pub memory: JsStr,
+    pub segments: HashMap<u8, JsStr>,
+    pub inter_shard_memory: JsStr,
+    pub allow_doc_reuse: bool,
 }
 
-/// Why a run ended in a VM reset with its output discarded (02 VM-RESET-SUMMARY).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ResetReason {
-    /// Game.cpu.halt()
-    Halt,
-    /// VM-HEAP-LIMIT
-    Heap,
-    /// Wall hard timeout.
-    HardTimeout,
-    /// Memory governor (§6.11).
-    Governor,
-}
-
+#[derive(Clone, Debug, Default)]
 pub struct RunOutput {
-    pub user: UserIdx,
-    pub status: RunStatus,
-    pub error: Option<String>,
-    /// None ⇒ discarded.
-    pub intents: Option<intents::UserIntents>,
-    /// Some only if saved and changed.
+    pub user_id: String,
+    pub intents: UserIntents,
     pub memory: Option<JsStr>,
-    pub segments: Vec<(u8, JsStr)>,
-    pub seg_settings: Option<Val>,
-    pub inter_shard: Option<JsStr>,
+    pub memory_segments: HashMap<u8, JsStr>,
+    pub inter_shard_memory: Option<JsStr>,
     pub console_log: Vec<String>,
-    pub console_results: Vec<String>,
-    /// (room | "" | "map", visual)
-    pub visuals: Vec<(Box<str>, Arc<str>)>,
-    pub used_time: u32,
-    pub used_clean_ms: f64,
-    pub used_dirty_ms: u32,
+    pub console_error: Option<String>,
+    pub visuals: HashMap<String, Vec<String>>,
+    pub cpu_used_raw_ms: f64,
+    pub cpu_used_clean_ms: f64,
+    pub timed_out: bool,
+    pub wall_reset: bool,
+    pub total_error: bool,
+    pub fatal_error: Option<String>,
+    pub runner_mode: String,
+}
+
+impl RunOutput {
+    /// Vanilla CPU billing: `ceil(usedClean + 0.2 * billableIntentCount)`.
+    pub fn billed_cpu(&self) -> u32 {
+        if self.total_error || self.wall_reset {
+            return 0;
+        }
+        let billable = self.intents.billable_count() as f64;
+        (self.cpu_used_clean_ms + 0.2 * billable).ceil().max(0.0) as u32
+    }
 }

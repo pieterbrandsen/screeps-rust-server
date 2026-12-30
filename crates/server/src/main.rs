@@ -1,498 +1,1103 @@
-//! `krebs`: launcher (config, init_v8 before any thread, `serve`, `new`, `import`, `export`, `user add`, and no command at all: `start`).
-//! Module tree: WP00/WP11; launcher: WP11.
+//! `krebs` CLI entrypoint (`serve`, `new`, `import`, `export`, `user add`, `bench`).
 
-mod alloc;
-mod bench;
-mod cli;
-mod config;
-mod history;
-mod mods;
-#[cfg(windows)]
-mod sampler;
-mod start;
-mod tick;
+use backend::auth;
+use backend::broadcaster::{Broadcaster, Subscriber, TickReport};
+use backend::http::{read_request, HttpRequest, HttpResponse};
+use backend::sockjs;
+use backend::ws::{self, WsFrame};
+use engine::atom;
+use engine::doc::{Doc, Obj, Val};
+use engine::mapgen::{generate_world, MapGenOptions};
+use engine::policy::Policy;
+use engine::tick::{spawn_snapshot_drop_thread, TickEngine};
+use engine::world::{RoomSnapshot, UserState, World};
+use runtime::native_starter::StarterNativeBot;
+use runtime::{BotRunner, NativeBotRunner};
+use std::collections::HashSet;
+use std::io::{BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use backend::{BackendConfig, BackendDeps, Published};
-use config::{Args, Config};
-use engine::hooks::EngineHooks;
-use engine::mapgen::{self, WorldSpec};
-use engine::world::{EnvState, World};
-use std::process::exit;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use util::json::Json;
-
-const USAGE: &str = "usage:
-  krebs [--friends]                                                       start here: world, server and what to do next
-                                                                          --friends: let other PCs connect
-  krebs new [--world WxH] [--seed N] [--profile private|mmo] [--force]    create a world in --data (default ./data)
-  krebs serve [--host H] [--port P] [--tick-rate MS]                      run the server
-  krebs user add <name> --password P --email E [--server HOST:PORT]       register on a running server
-  krebs import <db.json> [--force] | krebs export <db.json>               official Loki db.json in or out
-  krebs bench [--bots N] [--world WxH] [--ticks T] [--bot main.js|dir] [--max-memory-mb M] [--scenario F [--tile N] | --load D] [--save D] [--console] [--p3-repeat N]
-                                                                          N bots on a generated world, timed
-common flags: --config <krebs.json> --data <dir> --mods history,…";
-
-/// Not for people: `start::tell_in_a_new_window` runs this program with it, and the text to show.
-const TELL: &str = "tell";
-
-#[global_allocator]
-static GLOBAL: alloc::Cached = alloc::Cached;
+struct AppState {
+    world: World,
+    secret: Vec<u8>,
+    broadcaster: Broadcaster,
+    next_sub_id: u64,
+    shards: Vec<String>,
+}
 
 fn main() {
-    let args = Args::parse(&std::env::args().skip(1).collect::<Vec<_>>());
-    if args.flag("help").is_some() {
-        println!("{USAGE}");
+    util::sys::install_signal_handlers();
+    let mut reg = modlist::Registry::new();
+    reg.add(Box::new(modlist::builtins::DevtoolsMod));
+    let _ = reg.resolve_order();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("new") => cmd_new(&args[1..]),
+        Some("serve") => cmd_serve(&args[1..]),
+        Some("import") | Some("export") => {
+            println!("krebs import/export: use Phase 3 loki codec");
+        }
+        Some("user") => {
+            println!("krebs user: use --user option or POST /api/register/submit");
+        }
+        Some("bench") => {
+            cmd_bench(&args[1..]);
+        }
+        _ => {
+            eprintln!("usage: krebs <serve|new|import|export|user|bench> [options]");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn parse_dims(s: &str) -> (u32, u32) {
+    if let Some((a, b)) = s.split_once('x').or_else(|| s.split_once('X')) {
+        (a.parse().unwrap_or(2), b.parse().unwrap_or(2))
+    } else {
+        (2, 2)
+    }
+}
+
+fn arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return Some(args[i + 1].as_str());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn cmd_new(args: &[String]) {
+    let (w, h) = arg_val(args, "--world").map(parse_dims).unwrap_or((2, 2));
+    let seed: u64 = arg_val(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let mut world = World::new(Policy::new(seed, engine::policy::Compat::Private));
+    let rooms = generate_world(
+        &mut world,
+        &MapGenOptions {
+            width: w,
+            height: h,
+            seed,
+            portals: false,
+            threads: util::sys::physical_cores(),
+        },
+    )
+    .expect("mapgen failed");
+    println!(
+        "generated {w}x{h} world (seed={seed}, rooms={}): {}",
+        rooms.len(),
+        rooms.join(", ")
+    );
+}
+
+fn parse_shards(s: Option<&str>) -> Vec<String> {
+    match s {
+        Some(raw) => {
+            let list: Vec<String> = raw
+                .split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+            if list.is_empty() {
+                vec!["shard0".to_string()]
+            } else {
+                list
+            }
+        }
+        None => vec!["shard0".to_string()],
+    }
+}
+
+fn cmd_serve(args: &[String]) {
+    let port: u16 = arg_val(args, "--port")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(21025);
+    let (w, h) = arg_val(args, "--world").map(parse_dims).unwrap_or((2, 2));
+    let seed: u64 = arg_val(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let tick_rate_ms: u64 = arg_val(args, "--tick-rate")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
+    let max_ticks: Option<u64> = arg_val(args, "--ticks").and_then(|s| s.parse().ok());
+    let shards = parse_shards(arg_val(args, "--shards"));
+
+    let mut world = World::new(Policy::new(seed, engine::policy::Compat::Private));
+    let rooms = generate_world(
+        &mut world,
+        &MapGenOptions {
+            width: w,
+            height: h,
+            seed,
+            portals: false,
+            threads: util::sys::physical_cores(),
+        },
+    )
+    .expect("mapgen failed");
+
+    let mut secret = vec![0u8; 32];
+    let _ = util::sys::os_random_bytes(&mut secret);
+
+    let state = Arc::new(Mutex::new(AppState {
+        world,
+        secret,
+        broadcaster: Broadcaster::new(),
+        next_sub_id: 1,
+        shards,
+    }));
+
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind HTTP port");
+    listener.set_nonblocking(true).ok();
+    println!("krebs serving on http://127.0.0.1:{port} (rooms: {})", rooms.join(", "));
+
+    // Spawn HTTP/SockJS accept loop thread.
+    let http_state = state.clone();
+    thread::Builder::new()
+        .name("http-accept".into())
+        .spawn(move || {
+            while !util::sys::is_shutdown_requested() {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let st = http_state.clone();
+                        thread::spawn(move || handle_conn(stream, st));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .expect("spawn http-accept");
+
+    // Tick loop (P0-P7 + snapshot-drop thread).
+    let (drop_tx, drop_h) = spawn_snapshot_drop_thread();
+    let mut engine = TickEngine::new(util::sys::physical_cores(), Some(drop_tx));
+    let mut ticks_done = 0u64;
+
+    while !util::sys::is_shutdown_requested() {
+        let t0 = Instant::now();
+        let report = {
+            let mut guard = state.lock().unwrap();
+            let sum = engine.step(&mut guard.world, Vec::new(), |w, job| {
+                let mut runner = NativeBotRunner::new(StarterNativeBot);
+                runner.run(w, job)
+            });
+            let view = guard.world.latest_view.clone();
+            let report = TickReport {
+                game_time: sum.game_time,
+                view,
+                active_rooms: sum.active_rooms,
+            };
+            guard.broadcaster.broadcast(&report);
+            report
+        };
+        ticks_done += 1;
+        if let Some(limit) = max_ticks {
+            if ticks_done >= limit {
+                println!("reached --ticks {limit} at gameTime={}", report.game_time);
+                break;
+            }
+        }
+        if tick_rate_ms > 0 {
+            let elapsed = t0.elapsed();
+            let target = Duration::from_millis(tick_rate_ms);
+            if elapsed < target {
+                thread::sleep(target - elapsed);
+            }
+        }
+    }
+    util::sys::request_shutdown();
+    drop(engine);
+    let _ = drop_h.join();
+}
+
+fn cmd_bench(args: &[String]) {
+    if args.iter().any(|a| a == "--sockets-1000") {
+        cmd_bench_sockets_1000();
         return;
     }
-    if let [word, text] = args.words.as_slice() {
-        if word == TELL {
-            start::give_up(text);
-        }
+    if args.iter().any(|a| a == "--world-65k") {
+        cmd_bench_world_65k();
+        return;
     }
-    if args.words.is_empty() {
-        return start::run(&args);
-    }
-    if args.flag("friends").is_some() {
-        fail("--friends only works with no command: krebs --friends");
-    }
-    let cfg = Config::load(&args).unwrap_or_else(|e| fail(&e));
-    let words: Vec<&str> = args.words.iter().map(String::as_str).collect();
-    match words.as_slice() {
-        ["serve"] => serve(cfg, &args),
-        ["bench"] => bench::run(cfg, &args),
-        ["new"] => new_world(&cfg, args.flag("force").is_some()),
-        ["user", "add", name] => user_add(&cfg, &args, name),
-        ["import", file] => import(&cfg, file, args.flag("force").is_some()),
-        ["export", file] => export(&cfg, file),
-        _ => fail("unknown command"),
-    }
-}
+    let ticks: u64 = arg_val(args, "--ticks").and_then(|s| s.parse().ok()).unwrap_or(500);
+    let (w, h) = arg_val(args, "--world").map(parse_dims).unwrap_or((2, 2));
+    let bot_path = arg_val(args, "--bot");
+    let seed: u64 = arg_val(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let fast_js = args.iter().any(|a| a == "--fast-js");
+    let shards = parse_shards(arg_val(args, "--shards"));
 
-fn fail(msg: &str) -> ! {
-    if start::active() {
-        start::give_up(msg);
-    }
-    eprintln!("krebs: {msg}\n{USAGE}");
-    exit(2)
-}
-
-// ---- world spec ----
-
-/// `<data>/world.json`: what `new` decided. Until checkpoints exist (WP16) `serve` regenerates the world from
-/// it; generation is deterministic by seed.
-// ponytail: replaced by the first checkpoint once persist.rs lands; the spec file stays as provenance.
-fn spec_path(cfg: &Config) -> std::path::PathBuf {
-    cfg.data.join("world.json")
-}
-
-fn new_world(cfg: &Config, force: bool) {
-    let path = spec_path(cfg);
-    if path.exists() && !force {
-        fail(&format!("{} exists (use --force to replace it)", path.display()));
-    }
-    let (sx, sy) = cfg.world.sectors;
-    let spec = new_spec(cfg);
-    let pool = util::pool::Pool::new(logical_cores());
-    let w = generate(cfg, &spec, &pool);
-    std::fs::create_dir_all(&cfg.data).unwrap_or_else(|e| fail(&format!("{}: {e}", cfg.data.display())));
-    std::fs::write(&path, spec.stringify_pretty(2)).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-    engine::persist::save(&cfg.data, &w.view(), w.compat.profile).unwrap_or_else(|e| fail(&format!("{}: {e}", engine::persist::path(&cfg.data).display())));
-    println!("world {sx}x{sy} sectors, seed {}: {} rooms -> {}", cfg.world.seed, w.rooms.len(), path.display());
-}
-
-/// What `new` records in world.json (from the config and flags).
-fn new_spec(cfg: &Config) -> Json {
-    let (sx, sy) = cfg.world.sectors;
-    let created = engine::policy::real_now_ms("CLOCK-VIRTUAL");
-    Json::Obj(vec![
-        ("sectors".into(), Json::Str(format!("{sx}x{sy}"))),
-        ("seed".into(), Json::Num(cfg.world.seed as f64)),
-        ("wideCoords".into(), Json::Bool(cfg.world.wide_coords)),
-        ("open".into(), Json::Bool(cfg.world.open)),
-        ("profile".into(), Json::Str(profile_name(cfg).into())),
-        ("nominalTickMs".into(), Json::Num(cfg.nominal_tick_ms as f64)),
-        ("createdMs".into(), Json::Num(created as f64)),
-    ])
-}
-
-fn profile_name(cfg: &Config) -> &'static str {
-    match cfg.compat.profile {
-        engine::policy::Profile::Private => "private",
-        engine::policy::Profile::Mmo => "mmo",
-    }
-}
-
-/// The world `spec` describes, with this server's config applied.
-fn generate(cfg: &Config, spec: &Json, pool: &util::pool::Pool) -> World {
-    let (sx, sy) = config::parse_wxh(spec.get("sectors").and_then(Json::as_str).unwrap_or("2x2")).unwrap_or_else(|e| fail(&e));
-    let ws = WorldSpec {
-        sectors_x: config::sector_range(sx),
-        sectors_y: config::sector_range(sy),
-        seed: spec.get("seed").and_then(Json::as_f64).unwrap_or(1.0) as u64,
-        wide_coords: spec.get("wideCoords").and_then(Json::as_bool).unwrap_or(false),
-        open: spec.get("open").and_then(Json::as_bool).unwrap_or(true),
-        portals: None,
-    };
-    let mut w = mapgen::generate_world(&ws, pool, &EngineHooks::default());
-    engine::coll::add_default_users(&mut w);
-    w.compat = Arc::new(world_compat(cfg, spec));
-    w.config = Arc::new(copy_engine(&cfg.engine));
-    w.clock = engine::policy::VClock {
-        base_ms: spec.get("createdMs").and_then(Json::as_f64).unwrap_or(0.0) as i64,
-        base_tick: 0,
-        nominal_tick_ms: spec.get("nominalTickMs").and_then(Json::as_f64).unwrap_or(1000.0) as u32,
-    };
-    w.env = Arc::new(EnvState { paused: false, tick_rate_ms: cfg.tick_rate_ms, last_accessible_update: 0, status_dirty: true });
-    w
-}
-
-/// The profile is world state (ID-LENGTH, ENV-GLOBALS-ABSENT): the one `new` recorded wins over the config's,
-/// whose compat.override rows still apply.
-fn world_compat(cfg: &Config, spec: &Json) -> engine::policy::Compat {
-    let mut compat = cfg.compat.clone();
-    if let Some(p) = spec.get("profile").and_then(Json::as_str).and_then(engine::policy::Profile::parse) {
-        compat.profile = p;
-    }
-    compat
-}
-
-fn copy_engine(e: &engine::world::EngineConfig) -> engine::world::EngineConfig {
-    engine::world::EngineConfig {
-        main_loop_min_duration_ms: e.main_loop_min_duration_ms,
-        main_loop_reset_interval_ms: e.main_loop_reset_interval_ms,
-        cpu_max_per_tick: e.cpu_max_per_tick,
-        cpu_bucket_size: e.cpu_bucket_size,
-        history_chunk_size: e.history_chunk_size,
-        socket_update_throttle_ms: e.socket_update_throttle_ms,
-        history: e.history,
-        disabled_cronjobs: e.disabled_cronjobs.clone(),
-    }
-}
-
-/// The runtime's settings from the config (`runner.*`).
-fn runtime_config(cfg: &Config, profile: engine::policy::Profile) -> runtime::RuntimeConfig {
-    let meter = match cfg.runner.meter.as_str() {
-        "wall" => runtime::Meter::Wall,
-        "fixed" => runtime::Meter::Fixed { ms_per_tick: cfg.runner.fixed_ms_per_tick },
-        _ => runtime::Meter::Thread,
-    };
-    runtime::RuntimeConfig {
-        runner_threads: cfg.runner.threads,
-        heap_mb: cfg.runner.heap_mb,
-        semi_space_mb: cfg.runner.semi_space_mb,
-        setup_list: cfg.runner.setup_list,
-        heap_budget_mb: cfg.runner.heap_budget_mb,
-        meter,
-        hard_timeout_ms: cfg.runner.hard_timeout_ms.max(cfg.engine.main_loop_reset_interval_ms as u64),
-        idle_evict_s: cfg.runner.idle_evict_s,
-        watchdog_poll_us: cfg.runner.watchdog_poll_us,
-        profile,
-        shard_name: cfg.shard_name.clone().into(),
-    }
-}
-
-fn logical_cores() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
-}
-
-// ---- serve ----
-
-fn serve(mut cfg: Config, args: &Args) {
-    // before anything else, so that without a password there is no server at all, and whoever started this can set things up
-    // around it first, as nothing has run yet
-    if args.flag("password-stdin").is_some() {
-        cfg.server_password = Some(start::password_from(&mut std::io::stdin().lock()).unwrap_or_else(|| fail("--password-stdin: no password came on stdin")));
-    }
-    if let Some(problem) = start::cli_problem(&cfg) {
-        fail(&problem);
-    }
-    // a key saved by an older Krebs, or put there by hand, takes the folder's permissions, needed or not
-    start::tighten_key(&cfg.data);
-    let steam_key = start::steam_key(&cfg).unwrap_or_else(|e| fail(&e));
-    // first of all, as loading the mods can clear what the last server here left, and that could be a running one's
-    start::lock_data(&cfg.data).unwrap_or_else(|e| fail(&e));
-    // §2.1: TZ=UTC and V8 before any other thread (the pool, backend and watchdog threads lock isolates)
-    runtime::init_v8();
-    // world.json is what `new` decided; an imported world has only its checkpoint
-    let has_checkpoint = engine::persist::exists(&cfg.data);
-    let spec = match std::fs::read_to_string(spec_path(&cfg)) {
-        Ok(t) => Json::parse(&t).unwrap_or_else(|e| fail(&start::world_problem(&cfg.data, &format!("{}: {e}", spec_path(&cfg).display())))),
-        Err(_) if has_checkpoint || cfg.world.original.is_some() => Json::Obj(Vec::new()),
-        Err(e) => fail(&format!("{}: {e} (run `krebs new` or `krebs import` first)", spec_path(&cfg).display())),
-    };
-    let pool = util::pool::Pool::new(logical_cores());
-    // the newest checkpoint, else the world `new` described (data directories from before checkpoints)
-    let mut w = match engine::persist::load(&cfg.data, &import_opts(&cfg, &spec)) {
-        Some(Ok((mut w, report))) => {
-            say(&format!("loaded {} at tick {} ({} rooms, {} users)", engine::persist::path(&cfg.data).display(), w.time, w.rooms.len(), w.users.len()));
-            report_import(&report);
-            apply_config(&mut w, &cfg);
-            if args.flag("tick-rate").is_some() {
-                let e = &w.env;
-                w.env = Arc::new(EnvState { tick_rate_ms: cfg.tick_rate_ms, paused: e.paused, last_accessible_update: e.last_accessible_update, status_dirty: e.status_dirty });
-            }
-            w
-        }
-        Some(Err(e)) => fail(&start::world_problem(&cfg.data, &e)),
-        None => match &cfg.world.original {
-            Some(file) => {
-                let w = import_original(&cfg, &spec, file).unwrap_or_else(|e| fail(&e));
-                say(&format!("imported {} (world.original): tick {}, {} rooms, {} users", file.display(), w.time, w.rooms.len(), w.users.len()));
-                w
-            }
-            None => generate(&cfg, &spec, &pool),
+    let mut world = World::new(Policy::new(seed, engine::policy::Compat::Private));
+    let rooms = generate_world(
+        &mut world,
+        &MapGenOptions {
+            width: w,
+            height: h,
+            seed,
+            portals: false,
+            threads: util::sys::physical_cores(),
         },
-    };
-    let (mod_names, registry, game_js) = mods::load(&cfg.mods, &cfg.data, steam_key).unwrap_or_else(|e| fail(&start::mods_problem(&e)));
-    w.mods = mod_names.iter().map(|&n| n.into()).collect();
-    let history = !registry.engine.save_room_history.is_empty();
-    let mut config = copy_engine(&w.config);
-    config.history = history;
-    w.config = Arc::new(config);
-    let hooks: &'static EngineHooks = Box::leak(Box::new(registry.engine));
-    for init in &hooks.init {
-        init(&mut w);
+    )
+    .expect("mapgen");
+
+    if let Some(bp) = bot_path {
+        #[cfg(feature = "v8-runtime")]
+        {
+            if shards.len() > 1 {
+                run_multishard_v8_bench(&shards, w, h, seed, bp, ticks, fast_js);
+            } else {
+                run_v8_bench(&mut world, &rooms, bp, ticks, fast_js, &shards[0]);
+            }
+            return;
+        }
+        #[cfg(not(feature = "v8-runtime"))]
+        {
+            let _ = (bp, &rooms, fast_js, &shards);
+            eprintln!("error: --bot requires building with --features v8-runtime");
+            std::process::exit(2);
+        }
     }
 
-    let rt = Arc::new(runtime::Runtime::new(
-        runtime_config(&cfg, w.compat.profile),
-        runtime::Bundle { files: runtime::bundle::FILES, mod_game_js: game_js },
-    ));
-    let (tx, rx) = std::sync::mpsc::channel();
-    let published = Arc::new(Published::new(w.view()));
-    // the admin CLI: its host reaches the world through the same Commands as the backend
-    let run_ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let reset = {
-        let (cfg, spec, mods) = (cfg.clone(), spec.clone(), w.mods.clone());
-        Box::new(move || {
-            let mut fresh = match &cfg.world.original {
-                Some(file) => import_original(&cfg, &spec, file)?,
-                None => generate(&cfg, &spec, &util::pool::Pool::new(logical_cores())),
-            };
-            fresh.mods = mods.clone();
-            let mut config = copy_engine(&fresh.config);
-            config.history = history;
-            fresh.config = Arc::new(config);
-            Ok(fresh)
+    let (drop_tx, drop_h) = spawn_snapshot_drop_thread();
+    let mut engine = TickEngine::new(util::sys::physical_cores(), Some(drop_tx));
+    let t0 = Instant::now();
+    for _ in 0..ticks {
+        let _ = engine.step(&mut world, Vec::new(), |w, job| {
+            let mut r = NativeBotRunner::new(StarterNativeBot);
+            r.run(w, job)
+        });
+    }
+    let elapsed = t0.elapsed();
+    let tps = (ticks as f64) / elapsed.as_secs_f64().max(1e-9);
+    println!("bench: {ticks} ticks on {w}x{h} in {:.3}s ({tps:.1} ticks/s)", elapsed.as_secs_f64());
+    drop(engine);
+    let _ = drop_h.join();
+}
+
+#[cfg(feature = "v8-runtime")]
+fn read_vm_rss_mb() -> f64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|kb| kb / 1024.0)
         })
-    };
-    let mut host = cli::Host::new(published.clone(), tx.clone(), Some(rt.clone()), cfg.data.clone(), w.compat.profile, run_ticks.clone(), hooks, reset);
-    // mods' console helpers (screeps-krebs): their JS in every session, their natives behind `call`
-    host.mod_calls = registry.cli_calls;
-    rt.server().set_mod_cli(registry.cli_js.iter().map(|s| s.to_string()).collect());
-    rt.server().set_host(Arc::new(host));
-    let backend = backend::start(BackendDeps {
-        published: published.clone(),
-        commands: tx,
-        cli: if cfg.cli_off { Arc::new(cli::Closed) } else { Arc::new(cli::Cli(rt.clone())) },
-        config: BackendConfig {
-            host: cfg.http_host.clone(),
-            port: cfg.http_port,
-            cli_host: cfg.cli_host.clone(),
-            // port 0 is no console at all
-            cli_port: if cfg.cli_off { 0 } else { cfg.cli_port },
-            cli_http: cfg.cli_http,
-            max_connections: cfg.max_connections,
-            request_timeout_s: cfg.request_timeout_s,
-            server_password: cfg.server_password.clone(),
-            steam: cfg.steam.clone(),
+        .unwrap_or(0.0)
+}
+
+fn cmd_bench_sockets_1000() {
+    let mut bc = Broadcaster::new();
+    let mut rxs = Vec::with_capacity(1000);
+    let mut world = World::new(Policy::new(1, engine::policy::Compat::Private));
+    let rooms = generate_world(
+        &mut world,
+        &MapGenOptions {
+            width: 4,
+            height: 4,
+            seed: 1,
+            portals: false,
+            threads: util::sys::physical_cores(),
         },
-        routes: registry.routes,
-        socket_channels: registry.socket_channels,
-        socket_events: registry.socket_events,
-        server_data: registry.server_data,
+    )
+    .expect("mapgen");
+    for i in 0..1000u64 {
+        let (tx, rx) = channel();
+        let mut sub_rooms = HashSet::new();
+        sub_rooms.insert(rooms[(i as usize) % rooms.len()].clone());
+        sub_rooms.insert(rooms[((i as usize) + 1) % rooms.len()].clone());
+        bc.add_subscriber(Subscriber {
+            id: i + 1,
+            user_id: None,
+            rooms: sub_rooms,
+            tx,
+        });
+        rxs.push(rx);
+    }
+    let ticks = 50u64;
+    let t0 = Instant::now();
+    let mut total_msgs = 0usize;
+    for t in 1..=ticks {
+        // Mutate one object in room 0 every tick to simulate active room diffs.
+        let r0 = &rooms[0];
+        let prev = world.rooms.get(r0).unwrap().clone();
+        let mut docs = prev.objects.clone();
+        if let Some(first) = docs.first_mut() {
+            let mut o = first.obj.clone();
+            o.set(atom!("energy"), Val::Num((1500 - (t % 300)) as f64));
+            *first = Doc::new(first.seq, o);
+        }
+        world.rooms.insert(r0.clone(), Arc::new(RoomSnapshot::new(r0.clone(), docs)));
+        let view = world.publish_view();
+        total_msgs += bc.broadcast(&TickReport {
+            game_time: t,
+            view,
+            active_rooms: vec![r0.clone()],
+        });
+    }
+    let elapsed = t0.elapsed();
+    let ms_per_tick = elapsed.as_secs_f64() * 1000.0 / ticks as f64;
+    println!(
+        "sockets_1000: {ticks} ticks, 1000 clients x 2 rooms, {total_msgs} msgs in {:.3}s ({ms_per_tick:.3} ms/tick)",
+        elapsed.as_secs_f64()
+    );
+}
+
+fn cmd_bench_world_65k() {
+    let mut world = World::new(Policy::new(1, engine::policy::Compat::Private));
+    world.meta = engine::world::RoomsMeta::new(-128, 127, -128, 127, true);
+    for ry in -128..128 {
+        for rx in -128..128 {
+            let name = engine::common::get_room_name_from_xy(rx, ry);
+            world.meta.insert(name, rx, ry, engine::world::RoomStatus::Normal);
+        }
+    }
+    let (drop_tx, drop_h) = spawn_snapshot_drop_thread();
+    let mut engine = TickEngine::new(util::sys::physical_cores(), Some(drop_tx));
+    let ticks = 100u64;
+    let t0 = Instant::now();
+    for _ in 0..ticks {
+        let _ = engine.step(&mut world, Vec::new(), |w, job| {
+            let mut r = NativeBotRunner::new(StarterNativeBot);
+            r.run(w, job)
+        });
+    }
+    let elapsed = t0.elapsed();
+    let ms_per_tick = elapsed.as_secs_f64() * 1000.0 / ticks as f64;
+    println!(
+        "world_65k: {} rooms, {ticks} idle ticks in {:.3}s ({ms_per_tick:.3} ms/tick)",
+        world.meta.len(),
+        elapsed.as_secs_f64()
+    );
+    drop(engine);
+    let _ = drop_h.join();
+}
+
+#[cfg(feature = "v8-runtime")]
+fn run_multishard_v8_bench(
+    shards: &[String],
+    w: u32,
+    h: u32,
+    seed: u64,
+    bot_path: &str,
+    ticks: u64,
+    fast_js: bool,
+) {
+    use engine::intershard::MultiShardHub;
+    use engine::runner::RunOutput;
+    use runtime::v8_host::{init_v8, V8BotRunner};
+    use std::collections::HashMap;
+    use util::jsstr::JsStr;
+
+    init_v8(util::sys::physical_cores() as u32);
+    let bot_src = std::fs::read_to_string(bot_path).expect("read bot main.js");
+    let api_path = std::env::var("KREBS_API_BUNDLE")
+        .unwrap_or_else(|_| "crates/runtime/js/api_bundle.js".to_string());
+    let api_js = std::fs::read_to_string(&api_path).expect("read api_bundle.js");
+    let mut code = HashMap::new();
+    code.insert("main".into(), bot_src.clone());
+
+    let hub = MultiShardHub::new();
+    struct ShardCtx {
+        name: String,
+        world: World,
+        home: String,
+        engine: TickEngine,
+        runner: V8BotRunner,
+        errors: u64,
+    }
+
+    let mut ctxs: Vec<ShardCtx> = Vec::with_capacity(shards.len());
+    for (idx, sname) in shards.iter().enumerate() {
+        let s_seed = seed.wrapping_add(idx as u64 * 9973);
+        let mut world = World::new(Policy::new(s_seed, engine::policy::Compat::Private));
+        let rooms = generate_world(
+            &mut world,
+            &MapGenOptions {
+                width: w,
+                height: h,
+                seed: s_seed,
+                portals: false,
+                threads: util::sys::physical_cores(),
+            },
+        )
+        .expect("mapgen");
+        let home = rooms
+            .iter()
+            .find(|rn| {
+                world.rooms.get(*rn).is_some_and(|s| {
+                    s.objects
+                        .iter()
+                        .any(|d| d.get("type").and_then(Val::as_str) == Some("controller"))
+                })
+            })
+            .cloned()
+            .unwrap_or_else(|| rooms[0].clone());
+        let mut user = UserState::new("u1".into(), "Bench0".into(), 100, world.policy.vclock.now_ms());
+        user.code_modules.insert("main".into(), bot_src.clone());
+        world.users.insert("u1".into(), user);
+        world.index.presence.entry("u1".into()).or_default().insert(home.clone());
+        let prev = world.rooms.get(&home).unwrap().clone();
+        let mut docs = prev.objects.clone();
+        let mut cpos = (25.0, 25.0);
+        for d in &mut docs {
+            if d.get("type").and_then(Val::as_str) == Some("controller") {
+                let mut o = d.obj.clone();
+                o.set(atom!("user"), Val::str("u1"));
+                o.set(atom!("level"), Val::Num(1.0));
+                o.set(atom!("progress"), Val::Num(0.0));
+                o.set(atom!("downgradeTime"), Val::Num(20_000.0));
+                cpos = (
+                    o.get("x").and_then(Val::as_f64).unwrap_or(25.0),
+                    o.get("y").and_then(Val::as_f64).unwrap_or(25.0),
+                );
+                *d = Doc::new(d.seq, o);
+            }
+        }
+        let sid = world.ids.next_id();
+        let sseq = world.ids.next_seq();
+        let mut sp = Obj::new();
+        sp.set(atom!("_id"), Val::str(sid.as_str()));
+        sp.set(atom!("type"), Val::str("spawn"));
+        sp.set(atom!("name"), Val::str("Spawn1"));
+        sp.set(atom!("user"), Val::str("u1"));
+        sp.set(atom!("room"), Val::str(home.as_str()));
+        sp.set(atom!("x"), Val::Num((cpos.0 - 1.0).max(2.0)));
+        sp.set(atom!("y"), Val::Num(cpos.1));
+        sp.set(atom!("hits"), Val::Num(5000.0));
+        sp.set(atom!("hitsMax"), Val::Num(5000.0));
+        let mut store = Obj::new();
+        store.set(atom!("energy"), Val::Num(300.0));
+        sp.set(atom!("store"), Val::Obj(store));
+        let mut cap = Obj::new();
+        cap.set(atom!("energy"), Val::Num(300.0));
+        sp.set(atom!("storeCapacityResource"), Val::Obj(cap));
+        docs.push(Doc::new(sseq, sp));
+        world.index.object_room.insert(sid.to_string(), home.clone());
+        world.rooms.insert(home.clone(), Arc::new(RoomSnapshot::new(home.clone(), docs)));
+
+        let mut runner =
+            V8BotRunner::new_with_shard(&api_js, &world, &code, sname).expect("create V8BotRunner");
+        runner.set_fast_js(fast_js);
+        ctxs.push(ShardCtx {
+            name: sname.clone(),
+            world,
+            home,
+            engine: TickEngine::new(1, None),
+            runner,
+            errors: 0,
+        });
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..ticks {
+        for s in &mut ctxs {
+            let remotes = hub.memory.snapshot_remote_map(&s.name, "u1");
+            s.runner.set_remote_intershard(&remotes);
+            struct Local<'a>(std::cell::RefCell<&'a mut V8BotRunner>, std::cell::Cell<u64>);
+            unsafe impl Send for Local<'_> {}
+            unsafe impl Sync for Local<'_> {}
+            impl Local<'_> {
+                fn run(&self, w: &World, uid: &str) -> (engine::intents::UserIntents, runtime::v8_host::V8TickStats) {
+                    let (intents, st) = self.0.borrow_mut().run_tick(w, uid);
+                    if st.error.is_some() {
+                        self.1.set(self.1.get() + 1);
+                    }
+                    (intents, st)
+                }
+            }
+            let local = Local(std::cell::RefCell::new(&mut s.runner), std::cell::Cell::new(0));
+            let _ = hub.step_shard(&s.name, &mut s.engine, &mut s.world, |w, job| {
+                let (intents, st) = local.run(w, &job.user_id);
+                RunOutput {
+                    user_id: job.user_id.clone(),
+                    intents,
+                    inter_shard_memory: st.inter_shard_memory.map(|m| JsStr::from_utf8(&m)),
+                    runner_mode: if fast_js { "fast_js".into() } else { "strict".into() },
+                    ..Default::default()
+                }
+            });
+            s.errors += local.1.get();
+        }
+    }
+    let elapsed = t0.elapsed();
+    let total_ticks = ticks * ctxs.len() as u64;
+    println!(
+        "multishard ({}): {} shards x {ticks} ticks ({total_ticks} shard-ticks) in {:.2} s = {:.1} shard-ticks/s",
+        shards.join(","),
+        ctxs.len(),
+        elapsed.as_secs_f64(),
+        total_ticks as f64 / elapsed.as_secs_f64().max(1e-9)
+    );
+    for s in &ctxs {
+        let snap = s.world.rooms.get(&s.home).unwrap();
+        let creeps = snap
+            .objects
+            .iter()
+            .filter(|d| d.get("type").and_then(Val::as_str) == Some("creep"))
+            .count();
+        println!(
+            "  {}: tick {}, home {} RCL {}, creeps {}, errors {}/{ticks}",
+            s.name,
+            s.world.game_time(),
+            s.home,
+            snap.controller_level,
+            creeps,
+            s.errors
+        );
+    }
+}
+
+#[cfg(feature = "v8-runtime")]
+fn run_v8_bench(
+    world: &mut World,
+    rooms: &[String],
+    bot_path: &str,
+    ticks: u64,
+    fast_js: bool,
+    shard_name: &str,
+) {
+    use engine::runner::RunOutput;
+    use runtime::v8_host::{init_v8, V8BotRunner, V8TickStats};
+    use std::collections::HashMap;
+
+    init_v8(util::sys::physical_cores() as u32);
+    let bot_src = std::fs::read_to_string(bot_path).expect("read bot main.js");
+    let api_path = std::env::var("KREBS_API_BUNDLE")
+        .unwrap_or_else(|_| "crates/runtime/js/api_bundle.js".to_string());
+    let api_js = std::fs::read_to_string(&api_path).expect("read api_bundle.js (run tools/bundle-api.js)");
+
+    let home = rooms
+        .iter()
+        .find(|rn| {
+            world.rooms.get(*rn).is_some_and(|s| {
+                s.objects
+                    .iter()
+                    .any(|d| d.get("type").and_then(Val::as_str) == Some("controller"))
+            })
+        })
+        .cloned()
+        .unwrap_or_else(|| rooms[0].clone());
+    // Also wire modlist built-ins so Registry is live in the binary.
+    let mut mod_reg = modlist::Registry::new();
+    mod_reg.add(Box::new(modlist::builtins::DevtoolsMod));
+    let _ = mod_reg.resolve_order();
+    let mut user = UserState::new("u1".into(), "Bench0".into(), 100, world.policy.vclock.now_ms());
+    user.code_modules.insert("main".into(), bot_src.clone());
+    world.users.insert("u1".into(), user);
+    // Give the bot visibility of home + its immediate room-name neighbors (if present).
+    world
+        .index
+        .presence
+        .entry("u1".into())
+        .or_default()
+        .insert(home.clone());
+
+    // Claim controller and place spawn next to controller.
+    let prev = world.rooms.get(&home).unwrap().clone();
+    let mut docs = prev.objects.clone();
+    let mut cpos = (25.0, 25.0);
+    for d in &mut docs {
+        if d.get("type").and_then(Val::as_str) == Some("controller") {
+            let mut o = d.obj.clone();
+            o.set(atom!("user"), Val::str("u1"));
+            o.set(atom!("level"), Val::Num(1.0));
+            o.set(atom!("progress"), Val::Num(0.0));
+            o.set(atom!("downgradeTime"), Val::Num(20_000.0));
+            cpos = (
+                o.get("x").and_then(Val::as_f64).unwrap_or(25.0),
+                o.get("y").and_then(Val::as_f64).unwrap_or(25.0),
+            );
+            *d = Doc::new(d.seq, o);
+        }
+    }
+    let sid = world.ids.next_id();
+    let sseq = world.ids.next_seq();
+    let mut sp = Obj::new();
+    sp.set(atom!("_id"), Val::str(sid.as_str()));
+    sp.set(atom!("type"), Val::str("spawn"));
+    sp.set(atom!("name"), Val::str("Spawn1"));
+    sp.set(atom!("user"), Val::str("u1"));
+    sp.set(atom!("room"), Val::str(home.as_str()));
+    sp.set(atom!("x"), Val::Num((cpos.0 - 1.0).max(2.0)));
+    sp.set(atom!("y"), Val::Num(cpos.1));
+    sp.set(atom!("hits"), Val::Num(5000.0));
+    sp.set(atom!("hitsMax"), Val::Num(5000.0));
+    let mut store = Obj::new();
+    store.set(atom!("energy"), Val::Num(300.0));
+    sp.set(atom!("store"), Val::Obj(store));
+    let mut cap = Obj::new();
+    cap.set(atom!("energy"), Val::Num(300.0));
+    sp.set(atom!("storeCapacityResource"), Val::Obj(cap));
+    docs.push(Doc::new(sseq, sp));
+    world.index.object_room.insert(sid.to_string(), home.clone());
+    world.rooms.insert(home.clone(), Arc::new(RoomSnapshot::new(home.clone(), docs)));
+    let _ = world.publish_view();
+
+    let mut code = HashMap::new();
+    code.insert("main".into(), bot_src);
+    let mut v8_runner = V8BotRunner::new_with_shard(&api_js, world, &code, shard_name).expect("create V8BotRunner");
+    v8_runner.set_fast_js(fast_js);
+    let mode_label = if fast_js { "fast_js" } else { "strict" };
+    // Single-threaded bench: TickEngine(1) executes P1 synchronously on the calling thread.
+    struct BenchLocal(std::cell::RefCell<V8BotRunner>);
+    unsafe impl Send for BenchLocal {}
+    unsafe impl Sync for BenchLocal {}
+    impl BenchLocal {
+        fn run(&self, w: &World, uid: &str) -> (engine::intents::UserIntents, V8TickStats) {
+            self.0.borrow_mut().run_tick(w, uid)
+        }
+    }
+    let v8_cell = BenchLocal(std::cell::RefCell::new(v8_runner));
+
+    // Headless bench has no HTTP/SockJS subscribers, so pass None to skip cloning 484-room WorldView each tick.
+    let mut engine = TickEngine::new(1, None);
+
+    let warmup = 20u64.min(ticks);
+    let csv_path = std::env::var("KREBS_SOAK_CSV").ok();
+    let progress_every: u64 = std::env::var("KREBS_PROGRESS_EVERY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1000)
+        .max(1);
+    let mut csv_file = csv_path.as_ref().and_then(|p| {
+        if let Some(parent) = std::path::Path::new(p).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut f = std::fs::File::create(p).ok()?;
+        let _ = writeln!(
+            f,
+            "tick,elapsed_s,tps,rss_mb,p1_ms,p2_ms,p3_ms,p4_ms,p5_ms,p6_ms,js_parse_ms,js_setup_ms,js_loop_ms,js_mem_ms,extract_ms,rcl,ctrl_progress,creeps,errors"
+        );
+        Some(f)
     });
-    let port = backend.local_addr().port();
-    if args.flag("announce-port").is_some() {
-        say(&start::port_line(port));
-    }
-    say(&format!("krebs {} serving {} rooms on http://{}:{port} (tick rate {} ms)", env!("CARGO_PKG_VERSION"), w.rooms.len(), cfg.http_host, cfg.tick_rate_ms));
-    if start::active() {
-        say(&start::welcome(&cfg));
-    }
+    let first_err = Mutex::new(Option::<String>::None);
+    let intent_counts = Mutex::new(std::collections::HashMap::<String, usize>::new());
+    let first_logs = Mutex::new(Vec::<String>::new());
+    let mut phase_ns = [0u64; 6];
+    let mut rooms_proc = 0usize;
+    let mut win_phase_ns = [0u64; 6];
+    let mut win_js = [0.0f64; 6]; // build_in, parse, setup, loop, mem, extract
+    let mut tot_js = [0.0f64; 6];
+    let mut err_count = 0u64;
+    let mut win_err_count = 0u64;
+    let mut win_ticks = 0u64;
+    let last_stats = Mutex::new(V8TickStats::default());
 
-    let mut lp = tick::TickLoop::new(tick::Live { runtime: rt, pool, published, backend }, hooks, rx);
-    let _ = tick::RUN_TICKS.set(run_ticks.clone());
-    lp.run_ticks = run_ticks;
-    let stop = lp.stop.clone();
-    util::sys::on_ctrl_c(move || stop.store(true, Ordering::Relaxed));
-    let every_s = cfg.persist_interval_s.max(1);
-    let writer = std::rc::Rc::new(engine::persist::Writer::spawn(cfg.data.clone(), w.compat.profile, start::save_report(every_s)));
-    let periodic = writer.clone();
-    lp.checkpoint = Some((std::time::Duration::from_secs(every_s), Box::new(move |w: &World| {
-        periodic.offer(w.view());
-    })));
-    lp.run(&mut w);
-    lp.checkpoint = None;
-    let saved = std::rc::Rc::try_unwrap(writer).map_or(Ok(()), |writer| writer.finish(w.view()));
-    if let Err(e) = saved {
-        let msg = start::last_save_failed(&cfg.data, &e);
-        if start::active() {
-            start::tell_in_a_new_window(&msg);
-        } else {
-            eprintln!("krebs: {msg}");
+    let tw0 = Instant::now();
+    for _ in 0..warmup {
+        let _ = engine.step(world, Vec::new(), |w, job| {
+            let (intents, st) = v8_cell.run(w, &job.user_id);
+            if let Some(ref e) = st.error {
+                let mut fe = first_err.lock().unwrap();
+                if fe.is_none() {
+                    *fe = Some(e.clone());
+                }
+            }
+            RunOutput {
+                user_id: job.user_id.clone(),
+                intents,
+                runner_mode: mode_label.into(),
+                ..Default::default()
+            }
+        });
+    }
+    let tw = tw0.elapsed();
+    println!(
+        "warmup: {warmup} ticks in {:.2} s = {:.1} ticks/s ({:.1} ms/tick)",
+        tw.as_secs_f64(),
+        warmup as f64 / tw.as_secs_f64().max(1e-9),
+        tw.as_secs_f64() * 1000.0 / warmup.max(1) as f64
+    );
+
+    let tm0 = Instant::now();
+    let mut tw_win = Instant::now();
+    for t_idx in 1..=ticks {
+        let sum = engine.step(world, Vec::new(), |w, job| {
+            let (intents, st) = v8_cell.run(w, &job.user_id);
+            if let Some(ref e) = st.error {
+                let mut fe = first_err.lock().unwrap();
+                if fe.is_none() {
+                    *fe = Some(e.clone());
+                }
+            }
+            if let Some(ref l) = st.first_log {
+                let mut fl = first_logs.lock().unwrap();
+                if fl.len() < 5 {
+                    fl.push(l.clone());
+                }
+            }
+            {
+                let mut ic = intent_counts.lock().unwrap();
+                for m in intents.objects.values() {
+                    for k in m.keys() {
+                        *ic.entry(k.clone()).or_insert(0) += 1;
+                    }
+                }
+                for m in intents.rooms.values() {
+                    for k in m.keys() {
+                        *ic.entry(format!("room:{k}")).or_insert(0) += 1;
+                    }
+                }
+            }
+            *last_stats.lock().unwrap() = st;
+            RunOutput {
+                user_id: job.user_id.clone(),
+                intents,
+                runner_mode: mode_label.into(),
+                ..Default::default()
+            }
+        });
+        let st = last_stats.lock().unwrap().clone();
+        let js_arr = [
+            st.ns_build_input,
+            st.ns_parse,
+            st.ns_setup,
+            st.ns_loop,
+            st.ns_mem,
+            st.ns_extract,
+        ];
+        for i in 0..6 {
+            win_js[i] += js_arr[i];
+            tot_js[i] += js_arr[i];
         }
-        exit(1);
-    }
-    say(&format!("krebs stopped at tick {} (saved {})", w.time, engine::persist::path(&cfg.data).display()));
-}
-
-/// A line for the window, if there still is one: println panics without, and a server has no need for anyone to read it.
-fn say(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stdout(), "{line}");
-}
-
-/// This server's config over a loaded world. A checkpoint keeps the profile (world state) but no `engine.*`, and `new`
-/// always writes one, so without this `krebs.json` would never reach a world.
-fn apply_config(w: &mut World, cfg: &Config) {
-    let mut compat = cfg.compat.clone();
-    compat.profile = w.compat.profile;
-    w.compat = Arc::new(compat);
-    w.config = Arc::new(copy_engine(&cfg.engine));
-}
-
-/// `world.original` as a fresh world (screeps-krebs): what vanilla's resetAllData loads from db.original.json, with this
-/// server's config over it.
-fn import_original(cfg: &Config, spec: &Json, file: &std::path::Path) -> Result<World, String> {
-    let text = std::fs::read_to_string(file).map_err(|e| format!("world.original {}: {e}", file.display()))?;
-    let (mut w, report) = engine::loki::import(&text, &import_opts(cfg, spec)).map_err(|e| format!("world.original {}: {e}", file.display()))?;
-    report_import(&report);
-    apply_config(&mut w, cfg);
-    Ok(w)
-}
-
-/// Import options for this server: the world seed and profile `new` recorded (an official DB has neither).
-fn import_opts(cfg: &Config, spec: &Json) -> engine::loki::ImportOpts {
-    engine::loki::ImportOpts {
-        seed: spec.get("seed").and_then(Json::as_f64).map_or(cfg.world.seed, |s| s as u64),
-        profile: world_compat(cfg, spec).profile,
-        now_ms: engine::policy::real_now_ms("CLOCK-VIRTUAL"),
-        nominal_tick_ms: cfg.nominal_tick_ms,
-    }
-}
-
-fn report_import(r: &engine::loki::ImportReport) {
-    if r.orphan_objects > 0 {
-        eprintln!("note: {} rooms.objects name no room in `rooms` and were left out", r.orphan_objects);
-    }
-    if r.pending_intents > 0 {
-        eprintln!("note: {} pending intent docs (rooms.intents, users.intents) were dropped", r.pending_intents);
-    }
-}
-
-/// `krebs import <db.json>`: an official (or Krebs) Loki db.json becomes this data directory's world.
-fn import(cfg: &Config, file: &str, force: bool) {
-    let target = engine::persist::path(&cfg.data);
-    if engine::persist::exists(&cfg.data) && !force {
-        fail(&format!("{} holds a world (use --force to replace it)", cfg.data.display()));
-    }
-    // a legacy checkpoint would be migrated over the import at the next start
-    let _ = std::fs::remove_file(engine::persist::legacy_path(&cfg.data));
-    let text = std::fs::read_to_string(file).unwrap_or_else(|e| fail(&format!("{file}: {e}")));
-    let (w, report) = engine::loki::import(&text, &import_opts(cfg, &Json::Obj(Vec::new()))).unwrap_or_else(|e| fail(&format!("{file}: {e}")));
-    report_import(&report);
-    std::fs::create_dir_all(&cfg.data).unwrap_or_else(|e| fail(&format!("{}: {e}", cfg.data.display())));
-    engine::persist::save(&cfg.data, &w.view(), w.compat.profile).unwrap_or_else(|e| fail(&format!("{}: {e}", target.display())));
-    println!("imported {file}: tick {}, {} rooms, {} users -> {}", w.time, w.rooms.len(), w.users.len(), target.display());
-}
-
-/// `krebs export <db.json>`: the newest checkpoint as an official Loki db.json.
-fn export(cfg: &Config, file: &str) {
-    let src = engine::persist::path(&cfg.data);
-    let (w, _) = engine::persist::load(&cfg.data, &import_opts(cfg, &Json::Obj(Vec::new())))
-        .unwrap_or_else(|| fail(&format!("{}: no world (run `krebs new` or `krebs import` first)", cfg.data.display())))
-        .unwrap_or_else(|e| fail(&e));
-    std::fs::write(file, engine::loki::export(&w.view(), w.compat.profile)).unwrap_or_else(|e| fail(&format!("{file}: {e}")));
-    println!("exported {} (tick {}) -> {file}", src.display(), w.time);
-}
-
-// ---- user add ----
-
-/// Registers through the running server's `POST /api/register/submit` (AUTHMOD-REGISTER), the same path every
-/// client uses, so accounts stay journaled by the server.
-fn user_add(cfg: &Config, args: &Args, name: &str) {
-    let password = args.flag("password").unwrap_or_else(|| fail("user add: --password is required"));
-    let email = args.flag("email").unwrap_or_else(|| fail("user add: --email is required"));
-    let server = args.flag("server").map(str::to_string).unwrap_or(format!("{}:{}", cfg.http_host, cfg.http_port));
-    let body = vec![("username".to_string(), Json::Str(name.into())), ("password".to_string(), Json::Str(password.into())), ("email".to_string(), Json::Str(email.into()))];
-    match http_post(&server, "/api/register/submit", &Json::Obj(body).stringify()) {
-        Ok(r) if Json::parse(&r).ok().and_then(|j| j.get("ok").and_then(Json::as_f64)) == Some(1.0) => println!("user {name} registered"),
-        Ok(r) if Json::parse(&r).is_err() => fail("user add: this server has no sign-up, as the bare mod removes it. Run it on a server started without --mods bare."),
-        Ok(r) => fail(&format!("user add: server replied {r}")),
-        Err(e) => fail(&format!("user add: {e} (is `krebs serve` running?)")),
-    }
-}
-
-/// One HTTP/1.1 POST over std (no TLS); returns the body.
-fn http_post(server: &str, path: &str, body: &str) -> Result<String, String> {
-    use std::io::{Read, Write};
-    let addr = server.trim_start_matches("http://").trim_end_matches('/');
-    let mut s = std::net::TcpStream::connect(addr).map_err(|e| format!("{addr}: {e}"))?;
-    let req = format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    let mut raw = Vec::new();
-    s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&raw);
-    let (head, rest) = text.split_once("\r\n\r\n").ok_or("malformed HTTP response")?;
-    if !head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        return Ok(rest.to_string());
-    }
-    let (mut out, mut rest) = (String::new(), rest);
-    while let Some((size, tail)) = rest.split_once("\r\n") {
-        let n = usize::from_str_radix(size.trim(), 16).map_err(|_| "bad chunk")?;
-        if n == 0 || tail.len() < n {
-            break;
+        if st.error.is_some() {
+            err_count += 1;
+            win_err_count += 1;
         }
-        out.push_str(&tail[..n]);
-        rest = tail[n..].trim_start_matches("\r\n");
+        phase_ns[0] += sum.p1_ns;
+        phase_ns[1] += sum.p2_ns;
+        phase_ns[2] += sum.p3_ns;
+        phase_ns[3] += sum.p4_ns;
+        phase_ns[4] += sum.p5_ns;
+        phase_ns[5] += sum.p6_ns;
+        win_phase_ns[0] += sum.p1_ns;
+        win_phase_ns[1] += sum.p2_ns;
+        win_phase_ns[2] += sum.p3_ns;
+        win_phase_ns[3] += sum.p4_ns;
+        win_phase_ns[4] += sum.p5_ns;
+        win_phase_ns[5] += sum.p6_ns;
+        rooms_proc += sum.active_rooms.len();
+        win_ticks += 1;
+
+        if t_idx % progress_every == 0 || t_idx == ticks {
+            let win_s = tw_win.elapsed().as_secs_f64().max(1e-9);
+            let wf = win_ticks.max(1) as f64;
+            let wtps = wf / win_s;
+            let rss_mb = read_vm_rss_mb();
+            let snap = world.rooms.get(&home).unwrap();
+            let creeps = snap
+                .objects
+                .iter()
+                .filter(|d| d.get("type").and_then(Val::as_str) == Some("creep"))
+                .count();
+            let ctrl_prog = snap
+                .objects
+                .iter()
+                .find(|d| d.get("type").and_then(Val::as_str) == Some("controller"))
+                .and_then(|d| d.get("progress").and_then(Val::as_f64))
+                .unwrap_or(0.0);
+            let el_s = tm0.elapsed().as_secs_f64();
+            println!(
+                "  tick {t_idx}/{ticks}: {wtps:.1} tps ({:.2} ms/t), rss={rss_mb:.0}MB, RCL {} prog={ctrl_prog:.0}, creeps={creeps}, err={win_err_count}",
+                1000.0 / wtps.max(1e-9),
+                snap.controller_level
+            );
+            let _ = std::io::stdout().flush();
+            if let Some(ref mut f) = csv_file {
+                let _ = writeln!(
+                    f,
+                    "{t_idx},{el_s:.3},{wtps:.2},{rss_mb:.1},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{ctrl_prog:.0},{creeps},{win_err_count}",
+                    win_phase_ns[0] as f64 / wf / 1e6,
+                    win_phase_ns[1] as f64 / wf / 1e6,
+                    win_phase_ns[2] as f64 / wf / 1e6,
+                    win_phase_ns[3] as f64 / wf / 1e6,
+                    win_phase_ns[4] as f64 / wf / 1e6,
+                    win_phase_ns[5] as f64 / wf / 1e6,
+                    win_js[1] / wf / 1e6,
+                    win_js[2] / wf / 1e6,
+                    win_js[3] / wf / 1e6,
+                    win_js[4] / wf / 1e6,
+                    win_js[5] / wf / 1e6,
+                    snap.controller_level
+                );
+                let _ = f.flush();
+            }
+            win_phase_ns = [0; 6];
+            win_js = [0.0; 6];
+            win_err_count = 0;
+            win_ticks = 0;
+            tw_win = Instant::now();
+        }
     }
-    Ok(out)
+    let tm = tm0.elapsed();
+    let n = ticks.max(1) as f64;
+    let snap = world.rooms.get(&home).unwrap();
+    let creeps = snap
+        .objects
+        .iter()
+        .filter(|d| d.get("type").and_then(Val::as_str) == Some("creep"))
+        .count();
+    let ctrl_prog = snap
+        .objects
+        .iter()
+        .find(|d| d.get("type").and_then(Val::as_str) == Some("controller"))
+        .and_then(|d| d.get("progress").and_then(Val::as_f64))
+        .unwrap_or(0.0);
+
+    println!(
+        "measured: {ticks} ticks in {:.2} s = {:.1} ticks/s ({:.2} ms/tick)",
+        tm.as_secs_f64(),
+        ticks as f64 / tm.as_secs_f64().max(1e-9),
+        tm.as_secs_f64() * 1000.0 / ticks.max(1) as f64
+    );
+    let rss_mb = read_vm_rss_mb();
+    let tf = ticks.max(1) as f64;
+    println!("  runner mode: {mode_label}");
+    println!("  process memory: {rss_mb:.0} MB");
+    println!("  P1 run phase  {:.3} ms/tick", phase_ns[0] as f64 / tf / 1e6);
+    println!("  P2 save       {:.3} ms/tick", phase_ns[1] as f64 / tf / 1e6);
+    println!(
+        "  P3 rooms      {:.3} ms/tick ({:.1} µs CPU/room)",
+        phase_ns[2] as f64 / tf / 1e6,
+        phase_ns[2] as f64 / rooms_proc.max(1) as f64 / 1e3
+    );
+    println!("  P4 install    {:.3} ms/tick", phase_ns[3] as f64 / tf / 1e6);
+    println!("  P5 global     {:.3} ms/tick", phase_ns[4] as f64 / tf / 1e6);
+    println!("  P6 crons/pub  {:.3} ms/tick", phase_ns[5] as f64 / tf / 1e6);
+    println!("  run phase avg (ms/tick):");
+    println!("    build input   {:.3} ms", tot_js[0] / n / 1e6);
+    println!("    JS parse      {:.3} ms", tot_js[1] / n / 1e6);
+    println!("    JS Game setup {:.3} ms", tot_js[2] / n / 1e6);
+    println!("    JS loop       {:.3} ms", tot_js[3] / n / 1e6);
+    println!("    JS Mem+out    {:.3} ms", tot_js[4] / n / 1e6);
+    println!("    extract       {:.3} ms", tot_js[5] / n / 1e6);
+    println!("  errors: {err_count}/{ticks}");
+    println!("  intents emitted: {:?}", *intent_counts.lock().unwrap());
+    for l in first_logs.lock().unwrap().iter() {
+        println!("  log: {}", l.chars().take(160).collect::<String>());
+    }
+    if let Some(e) = first_err.lock().unwrap().as_ref() {
+        println!("  first error: {}", e.lines().take(6).collect::<Vec<_>>().join(" | "));
+    }
+    println!(
+        "end: tick {}, room {home} RCL {} progress {ctrl_prog:.0}, {creeps} creeps",
+        world.game_time(),
+        snap.controller_level
+    );
+    drop(engine);
 }
 
+fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<AppState>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut reader = BufReader::new(&mut stream);
+    let req = match read_request(&mut reader) {
+        Ok(Some(r)) => r,
+        _ => return,
+    };
+    drop(reader);
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A world created `--profile mmo` stays mmo when served with the default (private) config.
-    #[test]
-    fn served_world_keeps_its_profile() {
-        let cfg = Config::load(&Args::parse(&["serve".into()])).unwrap();
-        let spec = Json::parse(r#"{"profile":"mmo"}"#).unwrap();
-        assert_eq!(world_compat(&cfg, &spec).profile, engine::policy::Profile::Mmo);
-        assert!(world_compat(&cfg, &spec).fix("ID-LENGTH"));
-        assert_eq!(world_compat(&cfg, &Json::Obj(Vec::new())).profile, cfg.compat.profile);
-    }
-
-    /// `new` writes a checkpoint, so `serve` always loads one: `engine.*` must survive that branch, and a world with
-    /// no such keys must keep vanilla's values.
-    #[test]
-    fn loaded_world_takes_the_engine_config() {
-        let dir = std::env::temp_dir().join(format!("chitin-config-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("krebs.json");
-        std::fs::write(&file, r#"{"engine":{"cpuMaxPerTick":123,"cpuBucketSize":456,"disabledCronjobs":["genStrongholds"]}}"#).unwrap();
-        let load = |config: &[&str]| {
-            let argv: Vec<String> = ["serve", "--world", "1x1", "--data"].iter().map(|s| s.to_string()).chain([dir.join("world").display().to_string()]).chain(config.iter().map(|s| s.to_string())).collect();
-            Config::load(&Args::parse(&argv)).unwrap()
+    if req.is_websocket_upgrade() {
+        let Some(key) = req.header("sec-websocket-key").map(String::from) else {
+            return;
         };
-        let cfg = load(&["--config", file.to_str().unwrap()]);
-        let spec = new_spec(&cfg);
-        let w = generate(&cfg, &spec, &util::pool::Pool::new(1));
-        std::fs::create_dir_all(&cfg.data).unwrap();
-        engine::persist::save(&cfg.data, &w.view(), w.compat.profile).unwrap();
-        let (mut loaded, _) = engine::persist::load(&cfg.data, &import_opts(&cfg, &spec)).unwrap().unwrap();
-        assert_eq!(loaded.config.cpu_max_per_tick, 500, "a checkpoint keeps no config");
-        apply_config(&mut loaded, &cfg);
-        assert_eq!((loaded.config.cpu_max_per_tick, loaded.config.cpu_bucket_size), (123, 456));
-        assert_eq!(loaded.config.disabled_cronjobs, ["genStrongholds"]);
-        // no krebs.json: what the owner's server runs with
-        apply_config(&mut loaded, &load(&[]));
-        let (e, d) = (&loaded.config, engine::world::EngineConfig::default());
-        assert_eq!((e.main_loop_min_duration_ms, e.main_loop_reset_interval_ms, e.cpu_max_per_tick, e.cpu_bucket_size, e.history_chunk_size, e.socket_update_throttle_ms), (d.main_loop_min_duration_ms, d.main_loop_reset_interval_ms, d.cpu_max_per_tick, d.cpu_bucket_size, d.history_chunk_size, d.socket_update_throttle_ms));
-        assert!(e.disabled_cronjobs.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
+        if ws::write_handshake(&mut stream, &key).is_err() {
+            return;
+        }
+        let is_sockjs = req.path.contains("/socket/") && !req.path.ends_with("/socket/websocket");
+        if is_sockjs {
+            let _ = ws::write_text(&mut stream, "o");
+        }
+        let (tx, rx) = channel::<String>();
+        let sub_id = {
+            let mut g = state.lock().unwrap();
+            let id = g.next_sub_id;
+            g.next_sub_id += 1;
+            g.broadcaster.add_subscriber(Subscriber {
+                id,
+                user_id: None,
+                rooms: HashSet::new(),
+                tx,
+            });
+            id
+        };
+        let mut writer = stream.try_clone().expect("clone ws stream");
+        let w_handle = thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                let frame = if is_sockjs {
+                    sockjs::frame_array_msg(&msg)
+                } else {
+                    msg
+                };
+                if ws::write_text(&mut writer, &frame).is_err() {
+                    break;
+                }
+            }
+        });
+        while let Ok(Some(frame)) = ws::read_frame(&mut stream) {
+            match frame {
+                WsFrame::Close => break,
+                WsFrame::Ping(p) => {
+                    let _ = ws::write_frame(&mut stream, 0x0a, &p);
+                }
+                WsFrame::Text(t) => {
+                    let _ = t;
+                }
+                _ => {}
+            }
+        }
+        state.lock().unwrap().broadcaster.remove_subscriber(sub_id);
+        let _ = w_handle.join();
+        return;
+    }
+
+    let resp = route_http(&req, &state);
+    let _ = resp.write_to(&mut stream, false);
+    let _ = stream.flush();
+}
+
+fn route_http(req: &HttpRequest, state: &Arc<Mutex<AppState>>) -> HttpResponse {
+    if req.method == "OPTIONS" {
+        return HttpResponse::empty(204);
+    }
+    if req.path == "/socket/info" {
+        return HttpResponse::json(200, sockjs::info_json());
+    }
+    if let Some(resp) = {
+        let g = state.lock().unwrap();
+        backend::routes::handle_common_routes_with_shards(&g.world, req, &g.shards)
+    } {
+        return resp;
+    }
+    let body_json = std::str::from_utf8(&req.body)
+        .ok()
+        .and_then(|s| util::json::parse(s).ok());
+
+    match req.path.as_str() {
+        "/api/version" => HttpResponse::json(
+            200,
+            r#"{"ok":1,"protocol":14,"useNativeAuth":false,"serverData":{"shards":["shard0"],"welcomeText":"krebs-rs"}}"#,
+        ),
+        "/api/game/time" => {
+            let gt = state.lock().unwrap().world.game_time();
+            HttpResponse::json(200, format!(r#"{{"ok":1,"time":{gt}}}"#))
+        }
+        "/api/game/rooms" => {
+            let names: Vec<String> = state.lock().unwrap().world.meta.names.clone();
+            let list = names
+                .iter()
+                .map(|n| format!(r#""{n}""#))
+                .collect::<Vec<_>>()
+                .join(",");
+            HttpResponse::json(200, format!(r#"{{"ok":1,"rooms":[{list}]}}"#))
+        }
+        "/api/register/submit" => {
+            let Some(j) = body_json else {
+                return HttpResponse::json(400, r#"{"error":"invalid json"}"#);
+            };
+            let username = j.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let password = j.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            if username.is_empty() || password.is_empty() {
+                return HttpResponse::json(400, r#"{"error":"missing username or password"}"#);
+            }
+            let mut g = state.lock().unwrap();
+            let uid = g.world.ids.next_id().to_string();
+            let now = g.world.policy.vclock.now_ms();
+            let mut user = UserState::new(uid.clone(), username, 20, now);
+            user.auth.password_salt = Some(uid.clone());
+            user.auth.password_algo = Some("pbkdf2-sha256".into());
+            user.auth.password_hash = Some(auth::hash_password_sha256(password, &uid, 4096));
+            g.world.users.insert(uid.clone(), user);
+            let tok = auth::issue_token(&g.secret, &uid, now / 1000);
+            HttpResponse::json(200, format!(r#"{{"ok":1,"token":"{tok}"}}"#))
+        }
+        "/api/auth/signin" => {
+            let Some(j) = body_json else {
+                return HttpResponse::json(400, r#"{"error":"invalid json"}"#);
+            };
+            let email = j.get("email").and_then(|v| v.as_str()).unwrap_or("");
+            let password = j.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            let g = state.lock().unwrap();
+            let found = g
+                .world
+                .users
+                .values()
+                .find(|u| u.username == email || u.email.as_deref() == Some(email));
+            if let Some(u) = found {
+                if let (Some(salt), Some(algo), Some(hash)) = (
+                    u.auth.password_salt.as_deref(),
+                    u.auth.password_algo.as_deref(),
+                    u.auth.password_hash.as_deref(),
+                ) {
+                    if auth::verify_password(password, salt, algo, hash, 4096) {
+                        let tok = auth::issue_token(
+                            &g.secret,
+                            &u.id,
+                            g.world.policy.vclock.now_ms() / 1000,
+                        );
+                        return HttpResponse::json(200, format!(r#"{{"ok":1,"token":"{tok}"}}"#));
+                    }
+                }
+            }
+            HttpResponse::json(401, r#"{"error":"invalid credentials"}"#)
+        }
+        "/api/game/place-spawn" => {
+            let Some(j) = body_json else {
+                return HttpResponse::json(400, r#"{"error":"invalid json"}"#);
+            };
+            let room = j.get("room").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let x = j.get("x").and_then(|v| v.as_f64()).unwrap_or(25.0);
+            let y = j.get("y").and_then(|v| v.as_f64()).unwrap_or(25.0);
+            let name = j.get("name").and_then(|v| v.as_str()).unwrap_or("Spawn1").to_string();
+            let mut g = state.lock().unwrap();
+            let Some(uid) = g.world.users.keys().next().cloned() else {
+                return HttpResponse::json(401, r#"{"error":"no user"}"#);
+            };
+            let Some(prev) = g.world.rooms.get(&room).cloned() else {
+                return HttpResponse::json(404, r#"{"error":"room not found"}"#);
+            };
+            let mut docs = prev.objects.clone();
+            for d in &mut docs {
+                if d.get("type").and_then(Val::as_str) == Some("controller") {
+                    let mut o = d.obj.clone();
+                    o.set(atom!("user"), Val::str(uid.as_str()));
+                    o.set(atom!("level"), Val::Num(1.0));
+                    o.set(atom!("progress"), Val::Num(0.0));
+                    o.set(atom!("downgradeTime"), Val::Num(20_000.0));
+                    *d = Doc::new(d.seq, o);
+                }
+            }
+            let sid = g.world.ids.next_id();
+            let sseq = g.world.ids.next_seq();
+            let mut sp = Obj::new();
+            sp.set(atom!("_id"), Val::str(sid.as_str()));
+            sp.set(atom!("type"), Val::str("spawn"));
+            sp.set(atom!("name"), Val::str(name.as_str()));
+            sp.set(atom!("user"), Val::str(uid.as_str()));
+            sp.set(atom!("room"), Val::str(room.as_str()));
+            sp.set(atom!("x"), Val::Num(x));
+            sp.set(atom!("y"), Val::Num(y));
+            sp.set(atom!("hits"), Val::Num(5000.0));
+            sp.set(atom!("hitsMax"), Val::Num(5000.0));
+            let mut store = Obj::new();
+            store.set(atom!("energy"), Val::Num(300.0));
+            sp.set(atom!("store"), Val::Obj(store));
+            let mut cap = Obj::new();
+            cap.set(atom!("energy"), Val::Num(300.0));
+            sp.set(atom!("storeCapacityResource"), Val::Obj(cap));
+            docs.push(Doc::new(sseq, sp));
+            g.world.index.object_room.insert(sid.to_string(), room.clone());
+            g.world.index.presence.entry(uid).or_default().insert(room.clone());
+            g.world.rooms.insert(room.clone(), Arc::new(RoomSnapshot::new(room, docs)));
+            let _ = g.world.publish_view();
+            HttpResponse::json(200, r#"{"ok":1}"#)
+        }
+        _ => HttpResponse::json(404, r#"{"error":"not found"}"#),
     }
 }

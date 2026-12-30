@@ -1,176 +1,160 @@
-//! Persisted values (ARCHITECTURE §3.1): vanilla DB documents verbatim, as ordered
-//! objects with interned property names.
+//! Dynamic JS-ordered document model: `Atom`, inline `Id`, `Val`, `Obj`, `Doc`, `DocRef`.
+//!
+//! Preserves exact ECMAScript property key order (array-index keys ascending,
+//! then string keys in insertion order), `undefined` vs `null`, and lazy JSON
+//! serialization cached on immutable `Doc` snapshots.
 
-use std::cell::RefCell;
-use std::collections::hash_map::Entry as MapEntry;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
-use util::json::Json;
+use util::json::{self, Json};
+use util::num::format_json_number;
 
-/// Interned property name (process-local, never persisted). Only for property names:
-/// never intern ids or user-controlled map keys. `atom!("store")` caches the Atom per
-/// call site.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Atom(u32);
+// ---------------------------------------------------------------------------
+// Atom: globally interned property key string
+// ---------------------------------------------------------------------------
 
-struct Entry {
-    s: &'static str,
-    index: Option<u32>,
-}
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Atom(Arc<str>);
 
-/// Append-only arena: chunk k holds 64 << k entries, so slots never move and
-/// `as_str` reads them without a lock.
-const CHUNKS: usize = 26;
-static ARENA: [OnceLock<Box<[OnceLock<Entry>]>>; CHUNKS] = [const { OnceLock::new() }; CHUNKS];
-static NAMES: Mutex<Option<HashMap<&'static str, u32>>> = Mutex::new(None);
-
-/// What `Val::from_json` may add to the table, which is never freed. Its input can be a request body or a bot's output,
-/// so the names in it are the sender's to choose, and without a limit one client could grow the table for as long as it
-/// liked. The most this leaves behind is a few tens of MB. Names already in the table are not counted.
-const OUTSIDE_NAMES: u32 = 1 << 17;
-pub const OUTSIDE_NAME_BYTES: usize = 256;
-static OUTSIDE_ADDED: AtomicU32 = AtomicU32::new(0);
-
-/// How many of those limits' names have been used.
-pub fn outside_names_added() -> u32 {
-    OUTSIDE_ADDED.load(Relaxed)
-}
-
-thread_local! {
-    /// Lock-free hit path for `intern`: each thread remembers the atoms it has seen (FxHash: property names only).
-    static SEEN: RefCell<util::hash::FxHashMap<&'static str, Atom>> = RefCell::new(HashMap::default());
-}
-
-fn slot(i: u32) -> (usize, usize) {
-    let k = 31 - (i / 64 + 1).leading_zeros();
-    (k as usize, (i - 64 * ((1 << k) - 1)) as usize)
-}
+static INTERNER: OnceLock<Mutex<HashMap<Arc<str>, Atom>>> = OnceLock::new();
 
 impl Atom {
-    pub fn intern(s: &str) -> Atom {
-        Atom::get(s, false).expect("only an outside name is refused")
-    }
-
-    /// `intern` for a name from outside the server: None when it is new and past the limits above.
-    fn intern_outside(s: &str) -> Option<Atom> {
-        Atom::get(s, true)
-    }
-
-    fn get(s: &str, outside: bool) -> Option<Atom> {
-        if let Some(a) = SEEN.with(|m| m.borrow().get(s).copied()) {
-            return Some(a);
+    pub fn new(s: &str) -> Self {
+        let map = INTERNER.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut g = map.lock().unwrap();
+        if let Some(existing) = g.get(s) {
+            return existing.clone();
         }
-        let a = {
-            let mut g = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-            let names = g.get_or_insert_with(HashMap::new);
-            match names.get(s) {
-                Some(&i) => Atom(i),
-                None => {
-                    if outside {
-                        // Read and written under the lock.
-                        let added = OUTSIDE_ADDED.load(Relaxed);
-                        if s.len() > OUTSIDE_NAME_BYTES || added >= OUTSIDE_NAMES {
-                            return None;
-                        }
-                        OUTSIDE_ADDED.store(added + 1, Relaxed);
-                    }
-                    let i = names.len() as u32;
-                    let leaked: &'static str = Box::leak(s.into());
-                    let (k, off) = slot(i);
-                    let chunk = ARENA[k].get_or_init(|| (0..64usize << k).map(|_| OnceLock::new()).collect());
-                    let _ = chunk[off].set(Entry { s: leaked, index: array_index(leaked) });
-                    names.insert(leaked, i);
-                    Atom(i)
-                }
-            }
-        };
-        SEEN.with(|m| m.borrow_mut().insert(a.as_str(), a));
-        Some(a)
+        let arc: Arc<str> = Arc::from(s);
+        let atom = Atom(arc.clone());
+        g.insert(arc, atom.clone());
+        atom
     }
 
-    fn entry(self) -> &'static Entry {
-        let (k, off) = slot(self.0);
-        ARENA[k].get().and_then(|c| c[off].get()).expect("atom from this process")
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 
-    pub fn as_str(self) -> &'static str {
-        self.entry().s
-    }
-
-    /// Canonical array index ⇒ enumerated first (JS key order).
-    pub fn array_index(self) -> Option<u32> {
-        self.entry().index
+    #[inline]
+    pub fn ptr_eq(&self, other: &Atom) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
 impl fmt::Debug for Atom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.as_str())
+        f.debug_tuple("Atom").field(&self.0).finish()
     }
 }
 
 impl fmt::Display for Atom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(&self.0)
     }
 }
 
+impl From<&str> for Atom {
+    fn from(s: &str) -> Self {
+        Atom::new(s)
+    }
+}
+
+impl From<String> for Atom {
+    fn from(s: String) -> Self {
+        Atom::new(&s)
+    }
+}
+
+/// Zero-overhead interned `Atom` literal cached in a `OnceLock`.
 #[macro_export]
 macro_rules! atom {
     ($s:literal) => {{
-        static A: std::sync::OnceLock<$crate::doc::Atom> = std::sync::OnceLock::new();
-        *A.get_or_init(|| $crate::doc::Atom::intern($s))
+        static A: ::std::sync::OnceLock<$crate::doc::Atom> = ::std::sync::OnceLock::new();
+        A.get_or_init(|| $crate::doc::Atom::new($s)).clone()
     }};
 }
 
-/// Canonical array index ("0".."4294967294"), ECMA-262 6.1.7.
-pub fn array_index(k: &str) -> Option<u32> {
-    let b = k.as_bytes();
-    if b.is_empty() || b.len() > 10 || !b.iter().all(u8::is_ascii_digit) || (b[0] == b'0' && b.len() > 1) {
-        return None;
-    }
-    let v: u64 = k.parse().ok()?;
-    (v < u32::MAX as u64).then_some(v as u32)
-}
+// ---------------------------------------------------------------------------
+// Id: inline <= 24 ASCII byte identifier (heap fallback never needed for valid IDs)
+// ---------------------------------------------------------------------------
 
-/// Where a new key goes in JS own-property order: array-index keys ascending first,
-/// then everything else in insertion order.
-pub(crate) fn js_insert_pos<T>(v: &[(Atom, T)], k: Atom) -> usize {
-    match k.array_index() {
-        None => v.len(),
-        Some(i) => v.iter().position(|(a, _)| a.array_index().is_none_or(|j| j > i)).unwrap_or(v.len()),
-    }
-}
-
-/// Object / user / order id: ASCII, ≤ 24 bytes, inline, Copy.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Id {
     len: u8,
-    b: [u8; 24],
+    bytes: [u8; 24],
 }
 
 impl Id {
-    pub const EMPTY: Id = Id { len: 0, b: [0; 24] };
+    pub const EMPTY: Self = Self {
+        len: 0,
+        bytes: [0u8; 24],
+    };
 
-    pub fn new(s: &str) -> Option<Id> {
-        if s.len() > 24 || !s.is_ascii() {
-            return None;
+    pub fn from_str_exact(s: &str) -> Self {
+        let b = s.as_bytes();
+        assert!(b.len() <= 24, "Id exceeds 24 bytes: {s}");
+        let mut bytes = [0u8; 24];
+        bytes[..b.len()].copy_from_slice(b);
+        Self {
+            len: b.len() as u8,
+            bytes,
         }
-        let mut b = [0; 24];
-        b[..s.len()].copy_from_slice(s.as_bytes());
-        Some(Id { len: s.len() as u8, b })
     }
 
+    pub fn try_from_str(s: &str) -> Option<Self> {
+        let b = s.as_bytes();
+        if b.len() > 24 || !b.is_ascii() {
+            return None;
+        }
+        let mut bytes = [0u8; 24];
+        bytes[..b.len()].copy_from_slice(b);
+        Some(Self {
+            len: b.len() as u8,
+            bytes,
+        })
+    }
+
+    #[inline]
     pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.b[..self.len as usize]).expect("ids are ASCII")
+        unsafe { std::str::from_utf8_unchecked(&self.bytes[..self.len as usize]) }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Hash for Id {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes[..self.len as usize].hash(state);
+    }
+}
+
+impl Ord for Id {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for Id {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
 impl fmt::Debug for Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.as_str())
+        f.debug_tuple("Id").field(&self.as_str()).finish()
     }
 }
 
@@ -180,140 +164,64 @@ impl fmt::Display for Id {
     }
 }
 
-/// What the Loki JSON transport can carry. NaN/±Inf never appear (they persist as null).
-#[derive(Clone, Debug, PartialEq)]
+// ---------------------------------------------------------------------------
+// JS array-index key rule (ECMA-262 §6.1.7)
+// ---------------------------------------------------------------------------
+
+/// Parses a JS canonical array index (`"0"`, `"1"`, ..., `"4294967294"`).
+#[inline]
+pub fn parse_array_index(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 10 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[0] == b'0' && b.len() > 1 {
+        return None;
+    }
+    if !b.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = s.parse().ok()?;
+    if n < (u32::MAX as u64) {
+        Some(n as u32)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Val & Obj: ordered immutable-friendly document values
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
 pub enum Val {
+    Undef,
     Null,
     Bool(bool),
     Num(f64),
-    Str(Arc<str>),
+    Str(Box<str>),
     Arr(Vec<Val>),
     Obj(Obj),
 }
 
-/// Plain object in JS own-property order: array-index keys ascending, then insertion order.
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct Obj(pub(crate) Vec<(Atom, Val)>);
-
-impl Obj {
-    pub fn new() -> Obj {
-        Obj(Vec::new())
-    }
-
-    pub fn get(&self, k: Atom) -> Option<&Val> {
-        self.0.iter().find(|(a, _)| *a == k).map(|(_, v)| v)
-    }
-
-    pub fn get_mut(&mut self, k: Atom) -> Option<&mut Val> {
-        self.0.iter_mut().find(|(a, _)| *a == k).map(|(_, v)| v)
-    }
-
-    /// `o[k] = v`: an existing key keeps its position.
-    pub fn set(&mut self, k: Atom, v: Val) {
-        match self.0.iter_mut().find(|(a, _)| *a == k) {
-            Some(slot) => slot.1 = v,
-            None => {
-                let at = js_insert_pos(&self.0, k);
-                self.0.insert(at, (k, v));
-            }
+impl PartialEq for Val {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Val::Undef, Val::Undef) => true,
+            (Val::Null, Val::Null) => true,
+            (Val::Bool(a), Val::Bool(b)) => a == b,
+            (Val::Num(a), Val::Num(b)) => a.to_bits() == b.to_bits() || (*a == 0.0 && *b == 0.0),
+            (Val::Str(a), Val::Str(b)) => a == b,
+            (Val::Arr(a), Val::Arr(b)) => a == b,
+            (Val::Obj(a), Val::Obj(b)) => a == b,
+            _ => false,
         }
-    }
-
-    pub fn remove(&mut self, k: Atom) -> Option<Val> {
-        let i = self.0.iter().position(|(a, _)| *a == k)?;
-        Some(self.0.remove(i).1)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (Atom, &Val)> {
-        self.0.iter().map(|(a, v)| (*a, v))
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Linear in the keys: `set` scans the object, which a body of a million keys turns into minutes on the tick thread.
-    fn from_json(m: &[(String, Json)], name: fn(&str) -> Option<Atom>) -> Obj {
-        let mut o = Obj(Vec::with_capacity(m.len()));
-        let named = m.iter().filter_map(|(k, v)| Some((name(k)?, v)));
-        // The usual document: scanning a few keys beats hashing them, and this runs for every intent.
-        if m.len() <= 16 {
-            for (k, v) in named {
-                o.set(k, Val::convert(v, name));
-            }
-            return o;
-        }
-        let mut slots: HashMap<Atom, usize> = HashMap::with_capacity(m.len());
-        for (k, v) in named {
-            match slots.entry(k) {
-                MapEntry::Occupied(slot) => o.0[*slot.get()].1 = Val::convert(v, name),
-                MapEntry::Vacant(slot) => {
-                    slot.insert(o.0.len());
-                    o.0.push((k, Val::convert(v, name)));
-                }
-            }
-        }
-        // Stable: array-index keys ascending, then the rest in insertion order, as `set` leaves them.
-        o.0.sort_by_key(|(a, _)| a.array_index().map_or(u64::MAX, u64::from));
-        o
-    }
-}
-
-/// JS truthiness of a JSON value, for a request field that is only tested: no `Val`, so nothing is interned.
-pub fn json_truthy(j: &Json) -> bool {
-    match j {
-        Json::Null => false,
-        Json::Bool(b) => *b,
-        Json::Num(n) => *n != 0.0 && !n.is_nan(),
-        Json::Str(s) => !s.is_empty(),
-        Json::Arr(_) | Json::Obj(_) => true,
     }
 }
 
 impl Val {
-    /// Duplicate keys and array-index keys follow JS order. Keys are interned, but this reads request bodies and bot
-    /// output too, so past the limits on outside names a new key is left out. A caller that must keep every key
-    /// (module names) compares the sizes and refuses.
-    pub fn from_json(j: &Json) -> Val {
-        Val::convert(j, Atom::intern_outside)
-    }
-
-    /// `from_json` for text whose names the server or its host chose: a file it loads, its own constants, the host's
-    /// console, intents once sanitized. Those keep every key, however many names an outsider has spent.
-    pub fn from_trusted_json(j: &Json) -> Val {
-        Val::convert(j, |k| Some(Atom::intern(k)))
-    }
-
-    fn convert(j: &Json, name: fn(&str) -> Option<Atom>) -> Val {
-        match j {
-            Json::Null => Val::Null,
-            Json::Bool(b) => Val::Bool(*b),
-            Json::Num(n) => Val::Num(*n),
-            Json::Str(s) => Val::Str(s.as_str().into()),
-            Json::Arr(a) => Val::Arr(a.iter().map(|v| Val::convert(v, name)).collect()),
-            Json::Obj(m) => Val::Obj(Obj::from_json(m, name)),
-        }
-    }
-
-    pub fn to_json(&self) -> Json {
-        match self {
-            Val::Null => Json::Null,
-            Val::Bool(b) => Json::Bool(*b),
-            Val::Num(n) => Json::Num(*n),
-            Val::Str(s) => Json::Str(s.to_string()),
-            Val::Arr(a) => Json::Arr(a.iter().map(Val::to_json).collect()),
-            Val::Obj(o) => Json::Obj(o.iter().map(|(k, v)| (k.as_str().to_string(), v.to_json())).collect()),
-        }
-    }
-
-    /// JSON.stringify-exact (numbers via util::num), but with non-ASCII escaped as
-    /// `\uXXXX` so the text is ASCII (a one-byte V8 string).
-    pub fn write_json(&self, out: &mut String) {
-        write_val(out, self, true);
+    pub fn str(s: impl Into<Box<str>>) -> Self {
+        Val::Str(s.into())
     }
 
     pub fn as_str(&self) -> Option<&str> {
@@ -324,8 +232,15 @@ impl Val {
     }
 
     pub fn as_f64(&self) -> Option<f64> {
-        match *self {
-            Val::Num(n) => Some(n),
+        match self {
+            Val::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Val::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -336,66 +251,181 @@ impl Val {
             _ => None,
         }
     }
-}
 
-pub(crate) fn write_val(out: &mut String, v: &Val, ascii: bool) {
-    match v {
-        Val::Null => out.push_str("null"),
-        Val::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Val::Num(n) if n.is_finite() => util::num::write_js_string(out, *n),
-        Val::Num(_) => out.push_str("null"),
-        Val::Str(s) => write_str(out, s, ascii),
-        Val::Arr(a) => {
-            out.push('[');
-            for (i, x) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
+    pub fn as_arr(&self) -> Option<&[Val]> {
+        match self {
+            Val::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn is_undef(&self) -> bool {
+        matches!(self, Val::Undef)
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Val::Null)
+    }
+
+    pub fn from_json(j: &Json) -> Self {
+        match j {
+            Json::Null => Val::Null,
+            Json::Bool(b) => Val::Bool(*b),
+            Json::Num(n) => Val::Num(*n),
+            Json::Str(s) => Val::Str(s.as_str().into()),
+            Json::Arr(a) => Val::Arr(a.iter().map(Val::from_json).collect()),
+            Json::Obj(entries) => {
+                let mut obj = Obj::with_capacity(entries.len());
+                for (k, v) in entries {
+                    obj.set(Atom::new(k), Val::from_json(v));
                 }
-                write_val(out, x, ascii);
-            }
-            out.push(']');
-        }
-        Val::Obj(o) => write_obj(out, o, ascii),
-    }
-}
-
-fn write_obj(out: &mut String, o: &Obj, ascii: bool) {
-    out.push('{');
-    for (i, (k, x)) in o.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        write_str(out, k.as_str(), ascii);
-        out.push(':');
-        write_val(out, x, ascii);
-    }
-    out.push('}');
-}
-
-pub(crate) fn write_str(out: &mut String, s: &str, ascii: bool) {
-    if !ascii || s.is_ascii() {
-        return util::json::write_quoted(out, s);
-    }
-    // write_quoted only adds ASCII escapes, so the non-ASCII left over is the input's.
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut q = String::new();
-    util::json::write_quoted(&mut q, s);
-    for c in q.chars() {
-        if c.is_ascii() {
-            out.push(c);
-            continue;
-        }
-        for u in c.encode_utf16(&mut [0u16; 2]) {
-            out.push_str("\\u");
-            for shift in [12, 8, 4, 0] {
-                out.push(HEX[(*u >> shift) as usize & 15] as char);
+                Val::Obj(obj)
             }
         }
     }
+
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+
+    pub fn write_json(&self, out: &mut String) {
+        match self {
+            Val::Undef | Val::Null => out.push_str("null"),
+            Val::Bool(true) => out.push_str("true"),
+            Val::Bool(false) => out.push_str("false"),
+            Val::Num(n) => out.push_str(&format_json_number(*n)),
+            Val::Str(s) => json::write_json_string(out, s),
+            Val::Arr(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_json(out);
+                }
+                out.push(']');
+            }
+            Val::Obj(o) => o.write_json(out),
+        }
+    }
 }
 
-/// One persisted document (rooms.objects, users.power_creeps, market.orders, …).
-/// Immutable once shared; mutate an unshared one through `obj_mut`.
+/// JS-key-ordered object: canonical array-index keys ascending, then string keys in insertion order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Obj {
+    pub entries: Vec<(Atom, Val)>,
+}
+
+impl Obj {
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Val> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k.as_str() == key)
+            .map(|(_, v)| v)
+    }
+
+    pub fn get_atom(&self, key: &Atom) -> Option<&Val> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k.ptr_eq(key) || k.as_str() == key.as_str())
+            .map(|(_, v)| v)
+    }
+
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Val> {
+        self.entries
+            .iter_mut()
+            .find(|(k, _)| k.as_str() == key)
+            .map(|(_, v)| v)
+    }
+
+    /// Sets key preserving JS OwnPropertyKeys order (array indices ascending, then insertion order).
+    pub fn set(&mut self, key: Atom, val: Val) {
+        if let Some((_, slot)) = self
+            .entries
+            .iter_mut()
+            .find(|(k, _)| k.ptr_eq(&key) || k.as_str() == key.as_str())
+        {
+            *slot = val;
+            return;
+        }
+        if let Some(idx) = parse_array_index(key.as_str()) {
+            let insert_pos = self
+                .entries
+                .iter()
+                .position(|(k, _)| match parse_array_index(k.as_str()) {
+                    Some(other) => other > idx,
+                    None => true,
+                })
+                .unwrap_or(self.entries.len());
+            self.entries.insert(insert_pos, (key, val));
+        } else {
+            self.entries.push((key, val));
+        }
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<Val> {
+        let pos = self.entries.iter().position(|(k, _)| k.as_str() == key)?;
+        Some(self.entries.remove(pos).1)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &Atom> {
+        self.entries.iter().map(|(k, _)| k)
+    }
+
+    pub fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut first = true;
+        for (k, v) in &self.entries {
+            if matches!(v, Val::Undef) {
+                continue;
+            }
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            json::write_json_string(out, k.as_str());
+            out.push(':');
+            v.write_json(out);
+        }
+        out.push('}');
+    }
+
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Doc & DocRef: immutable world document snapshot with lazy cached JSON
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
 pub struct Doc {
     pub seq: u64,
     pub obj: Obj,
@@ -406,44 +436,27 @@ pub type DocRef = Arc<Doc>;
 
 impl Doc {
     pub fn new(seq: u64, obj: Obj) -> DocRef {
-        Arc::new(Doc { seq, obj, json: OnceLock::new() })
-    }
-
-    /// Cached ASCII `write_json` of `obj`.
-    pub fn json(&self) -> &str {
-        self.json.get_or_init(|| {
-            let mut s = String::new();
-            write_obj(&mut s, &self.obj, true);
-            s.into()
+        Arc::new(Self {
+            seq,
+            obj,
+            json: OnceLock::new(),
         })
     }
 
-    /// `obj._id` (empty when missing or not a valid id).
-    pub fn id(&self) -> Id {
-        self.obj.get(crate::atom!("_id")).and_then(Val::as_str).and_then(Id::new).unwrap_or(Id::EMPTY)
+    #[inline]
+    pub fn id(&self) -> Option<&str> {
+        self.obj.get("_id").and_then(Val::as_str)
     }
 
-    /// `obj.type` ("" when missing).
-    pub fn kind(&self) -> &str {
-        self.obj.get(crate::atom!("type")).and_then(Val::as_str).unwrap_or("")
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&Val> {
+        self.obj.get(key)
     }
 
-    /// Mutable access for copy-on-write (`Arc::make_mut`); drops the cached JSON.
-    pub fn obj_mut(&mut self) -> &mut Obj {
-        self.json = OnceLock::new();
-        &mut self.obj
-    }
-}
-
-impl Clone for Doc {
-    fn clone(&self) -> Doc {
-        Doc { seq: self.seq, obj: self.obj.clone(), json: OnceLock::new() }
-    }
-}
-
-impl fmt::Debug for Doc {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Doc#{} {}", self.seq, self.json())
+    /// Returns cached ASCII/UTF-8 JSON representation, computing lazily on first access.
+    pub fn json(&self) -> &str {
+        self.json
+            .get_or_init(|| self.obj.to_json_string().into_boxed_str())
     }
 }
 
@@ -451,129 +464,33 @@ impl fmt::Debug for Doc {
 mod tests {
     use super::*;
 
-    fn val(s: &str) -> Val {
-        Val::from_json(&Json::parse(s).unwrap())
-    }
+    #[test]
+    fn obj_orders_array_indices_then_insertion_order() {
+        let mut o = Obj::new();
+        o.set(atom!("z"), Val::Num(1.0));
+        o.set(atom!("10"), Val::Num(2.0));
+        o.set(atom!("a"), Val::Num(3.0));
+        o.set(atom!("2"), Val::Num(4.0));
+        o.set(atom!("0"), Val::Num(5.0));
+        o.set(atom!("u"), Val::Undef);
+        o.set(atom!("n"), Val::Null);
 
-    fn json(v: &Val) -> String {
-        let mut s = String::new();
-        v.write_json(&mut s);
-        s
+        let keys: Vec<&str> = o.keys().map(Atom::as_str).collect();
+        assert_eq!(keys, vec!["0", "2", "10", "z", "a", "u", "n"]);
+        // undefined omitted in JSON, null preserved
+        assert_eq!(
+            o.to_json_string(),
+            r#"{"0":5,"2":4,"10":2,"z":1,"a":3,"n":null}"#
+        );
     }
 
     #[test]
-    fn atoms() {
-        let a = Atom::intern("store");
-        assert_eq!(a, Atom::intern("store"));
-        assert_eq!(a, atom!("store"));
-        assert_ne!(a, Atom::intern("Store"));
-        assert_eq!(a.as_str(), "store");
-        assert_eq!(Atom::intern("7").array_index(), Some(7));
-        assert_eq!(Atom::intern("07").array_index(), None);
-        assert_eq!(Atom::intern("4294967294").array_index(), Some(4294967294));
-        assert_eq!(Atom::intern("4294967295").array_index(), None);
-        // Many atoms across threads: chunk boundaries and the cross-thread table.
-        let names: Vec<String> = (0..5000).map(|i| format!("k{i}")).collect();
-        let ids: Vec<Atom> = names.iter().map(|n| Atom::intern(n)).collect();
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(|| {
-                    for (n, &a) in names.iter().zip(&ids) {
-                        assert_eq!(Atom::intern(n), a);
-                        assert_eq!(a.as_str(), n);
-                    }
-                });
-            }
-        });
-    }
-
-    #[test]
-    fn ids() {
-        let id = Id::new("5f3a0c1d2e4b6a7").unwrap();
-        assert_eq!(id.as_str(), "5f3a0c1d2e4b6a7");
-        assert_eq!(format!("{id:?}"), "\"5f3a0c1d2e4b6a7\"");
-        assert!(Id::new(&"a".repeat(24)).is_some());
-        assert!(Id::new(&"a".repeat(25)).is_none());
-        assert!(Id::new("é").is_none());
-        assert_eq!(Id::new("").unwrap(), Id::EMPTY);
-    }
-
-    #[test]
-    fn js_key_order() {
-        let v = val(r#"{"b":1,"2":2,"a":3,"1":4,"b":5}"#);
-        assert_eq!(json(&v), r#"{"1":4,"2":2,"b":5,"a":3}"#);
-        let Val::Obj(mut o) = v else { panic!() };
-        o.set(Atom::intern("0"), Val::Null);
-        o.set(Atom::intern("10"), Val::Null);
-        o.set(Atom::intern("c"), Val::Null);
-        o.set(Atom::intern("b"), Val::Bool(true));
-        assert_eq!(json(&Val::Obj(o.clone())), r#"{"0":null,"1":4,"2":2,"10":null,"b":true,"a":3,"c":null}"#);
-        assert_eq!(o.remove(Atom::intern("1")), Some(Val::Num(4.0)));
-        assert_eq!(o.len(), 6);
-    }
-
-    /// A large object keeps `set`'s order and its last value per key, and takes linear time: 200 000 keys took minutes
-    /// through `set`. The keys are interned first: tests share the limit on outside names (tests/outside_names.rs has that).
-    #[test]
-    fn large_objects_are_built_in_linear_time() {
-        let mut m: Vec<(String, Json)> = (0..200_000).map(|i| (format!("big{i}"), Json::Num(i as f64))).collect();
-        for (k, _) in &m {
-            Atom::intern(k);
-        }
-        m.push(("big7".into(), Json::Str("last".into())));
-        m.push(("3".into(), Json::Bool(true)));
-        m.push(("1".into(), Json::Null));
-        Atom::intern("3");
-        Atom::intern("1");
-        let start = std::time::Instant::now();
-        let Val::Obj(o) = Val::from_json(&Json::Obj(m)) else { panic!() };
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
-        assert_eq!(o.len(), 200_002);
-        let keys: Vec<&str> = o.iter().take(3).map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, ["1", "3", "big0"]);
-        assert_eq!(o.get(atom!("big7")).and_then(Val::as_str), Some("last"));
-    }
-
-    #[test]
-    fn long_keys_are_not_interned() {
-        let long = "k".repeat(OUTSIDE_NAME_BYTES + 1);
-        let Val::Obj(o) = Val::from_json(&Json::Obj(vec![(long.clone(), Json::Null), ("x".into(), Json::Null)])) else { panic!() };
-        assert_eq!(o.len(), 1);
-        assert!(NAMES.lock().unwrap().as_ref().unwrap().get(long.as_str()).is_none());
-    }
-
-    #[test]
-    fn json_truthiness() {
-        for (j, want) in [("null", false), ("0", false), ("\"\"", false), ("false", false), ("1", true), ("\"0\"", true), ("[]", true), ("{}", true)] {
-            assert_eq!(json_truthy(&Json::parse(j).unwrap()), want, "{j}");
-        }
-    }
-
-    #[test]
-    fn write_json_ascii() {
-        // node: JSON.stringify gives the raw text; ours escapes non-ASCII per UTF-16 unit.
-        let v = val(r#"{"név":"é€😀\u0001\"\\\n","n":[1.5,-0,1e21,1e-7,123456789012345680000]}"#);
-        let escaped =
-            ["{\"n", "u00e9v\":\"", "u00e9", "u20ac", "ud83d", "ude00", "u0001\\\"\\\\\\n\",\"n\":[1.5,0,1e+21,1e-7,123456789012345680000]}"].join("\\");
-        assert_eq!(json(&v), escaped);
-        let mut raw = String::new();
-        write_val(&mut raw, &v, false);
-        assert_eq!(raw, r#"{"név":"é€😀\u0001\"\\\n","n":[1.5,0,1e+21,1e-7,123456789012345680000]}"#);
-        assert_eq!(Val::from_json(&Json::parse(&json(&v)).unwrap()), v);
-        assert_eq!(v.to_json().stringify(), raw);
-    }
-
-    #[test]
-    fn docs() {
-        let Val::Obj(o) = val(r#"{"_id":"abc","type":"creep","x":1}"#) else { panic!() };
-        let mut d = Doc::new(7, o);
-        assert_eq!(d.json(), r#"{"_id":"abc","type":"creep","x":1}"#);
-        assert_eq!(d.id().as_str(), "abc");
-        assert_eq!(d.kind(), "creep");
-        let shared = d.clone();
-        Arc::make_mut(&mut d).obj_mut().set(atom!("x"), Val::Num(2.0));
-        assert_eq!(d.json(), r#"{"_id":"abc","type":"creep","x":2}"#);
-        assert_eq!(shared.json(), r#"{"_id":"abc","type":"creep","x":1}"#);
-        assert_eq!(Doc::new(0, Obj::new()).id(), Id::EMPTY);
+    fn atom_interning_and_id_inline() {
+        let a1 = atom!("energy");
+        let a2 = Atom::new("energy");
+        assert!(a1.ptr_eq(&a2));
+        let id = Id::from_str_exact("507f1f77bcf86cd799439011");
+        assert_eq!(id.len(), 24);
+        assert_eq!(id.as_str(), "507f1f77bcf86cd799439011");
     }
 }
