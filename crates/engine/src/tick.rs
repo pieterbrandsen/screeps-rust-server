@@ -4,8 +4,10 @@
 //! and optionally a `snapshot-drop` sender so old `WorldView` snapshots drop off
 //! the tick thread.
 
-use crate::doc::{Doc, DocRef, Val};
+use crate::doc::{Doc, DocRef, Obj, Val};
 use crate::hooks::{EngineHooks, ProcessorHooks};
+use crate::intents::TypedIntent;
+use crate::processor::hot_room::{HotRoomResult, HotRoomState};
 use crate::processor::room_orders::PlayerOrders;
 use crate::processor::room_tick::{process_room_m1, RoomIntents};
 use crate::runner::{make, RunJob, RunOutput};
@@ -138,9 +140,16 @@ impl TickEngine {
         };
         let p1_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p1);
 
+        // If subscribers or history are active, materialize any resident hot rooms back to snapshots.
+        let hot_enabled = !self.publish_view && self.engine_hooks.history_buffered.is_none();
+        if !hot_enabled && !world.hot_rooms.is_empty() {
+            world.flush_all_hot_rooms();
+        }
+
         // P2: Serial save, billing, and intent routing.
         let t_p2 = util::sys::thread_cpu_time_ns();
         let mut room_intents: HashMap<String, RoomIntents> = HashMap::new();
+        let mut typed_room_intents: HashMap<String, Vec<TypedIntent>> = HashMap::new();
         let mut room_orders: HashMap<String, Vec<(String, PlayerOrders)>> = HashMap::new();
         let custom_intents = HashMap::new();
         let mut global_intents: Vec<(String, crate::intents::UserIntents)> = Vec::new();
@@ -151,6 +160,18 @@ impl TickEngine {
             }
             if !out.intents.global.is_empty() {
                 global_intents.push((out.user_id.clone(), out.intents.clone()));
+            }
+            // Route typed intents (used by zero-alloc native runners).
+            for ti in &out.intents.typed {
+                if let Some(room_name) = world.index.object_room.get(ti.actor_id().as_str()) {
+                    typed_room_intents
+                        .entry(room_name.clone())
+                        .or_default()
+                        .push(ti.clone());
+                    if let Some(ridx) = world.meta.index_of(room_name) {
+                        world.active.insert(ridx);
+                    }
+                }
             }
             // Route object intents to their owning room. A player's code can hand in any order it
             // likes, so an order for another player's object is dropped here.
@@ -211,7 +232,10 @@ impl TickEngine {
         // Mark rooms with player presence as active only when they have intents or a due timer (O(1)).
         for rooms_set in world.index.presence.values() {
             for name in rooms_set {
-                if !room_intents.contains_key(name) {
+                if !room_intents.contains_key(name)
+                    && !typed_room_intents.contains_key(name)
+                    && !world.hot_rooms.contains_key(name)
+                {
                     if let Some(snap) = world.rooms.get(name) {
                         if game_time < snap.next_wake_tick {
                             continue;
@@ -246,8 +270,55 @@ impl TickEngine {
 
         let p2_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p2);
 
-        // P3: Parallel active room processing.
+        // P3: Active room processing — typed SoA fast-path for eligible native-only rooms,
+        // parallel vanilla `process_room_m1` for everything else.
         let t_p3 = util::sys::thread_cpu_time_ns();
+        let mut fallback_rooms: Vec<String> = Vec::new();
+        let empty_typed: Vec<TypedIntent> = Vec::new();
+        let mut hot_gcl_deltas: Vec<(String, f64)> = Vec::new();
+        for rname in &active_rooms {
+            let has_dynamic = room_intents.contains_key(rname) || room_orders.contains_key(rname);
+            let typed_slice = typed_room_intents.get(rname).map_or(empty_typed.as_slice(), Vec::as_slice);
+            let try_hot = hot_enabled
+                && !has_dynamic
+                && (world.hot_rooms.contains_key(rname)
+                    || (!typed_slice.is_empty()
+                        && world.rooms.get(rname).is_some_and(|s| HotRoomState::is_eligible(s))));
+            if try_hot {
+                if !world.hot_rooms.contains_key(rname) {
+                    if let Some(snap) = world.rooms.get(rname) {
+                        let mut hot = HotRoomState::new();
+                        hot.load_from_snapshot(snap);
+                        world.hot_rooms.insert(rname.clone(), hot);
+                    }
+                }
+                if let (Some(hot), Some(terrain)) =
+                    (world.hot_rooms.get_mut(rname), world.terrain.get(rname))
+                {
+                    match hot.process_tick(terrain, typed_slice, game_time) {
+                        HotRoomResult::Processed { gcl_delta, .. } => {
+                            if let Some((owner_id, amt)) = gcl_delta {
+                                hot_gcl_deltas.push((owner_id.as_str().to_string(), amt));
+                            }
+                            continue;
+                        }
+                        HotRoomResult::Fallback => {
+                            world.flush_hot_room(rname);
+                        }
+                    }
+                }
+            } else if world.hot_rooms.contains_key(rname) {
+                world.flush_hot_room(rname);
+            }
+            if !typed_slice.is_empty() {
+                let ri = room_intents.entry(rname.clone()).or_default();
+                for ti in typed_slice {
+                    merge_typed_into_room_intents(ri, ti);
+                }
+            }
+            fallback_rooms.push(rname.clone());
+        }
+
         let rooms_ref = &world.rooms;
         let terrain_ref = &world.terrain;
         let intents_ref = &room_intents;
@@ -271,16 +342,21 @@ impl TickEngine {
             );
             (res, gcl_delta)
         };
-        let p3_results = if active_rooms.len() <= 2 {
-            active_rooms.iter().map(run_p3_room).collect()
+        let p3_results = if fallback_rooms.len() <= 2 {
+            fallback_rooms.iter().map(run_p3_room).collect()
         } else {
-            self.pool.map_dyn(active_rooms.len(), |i| run_p3_room(&active_rooms[i]))
+            self.pool.map_dyn(fallback_rooms.len(), |i| run_p3_room(&fallback_rooms[i]))
         };
 
         let p3_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p3);
 
         // P4: Serial install, Feistel ID & global `seq` assignment, and index deltas.
         let t_p4 = util::sys::thread_cpu_time_ns();
+        for (owner, amt) in hot_gcl_deltas {
+            if let Some(u) = world.users.get_mut(&owner) {
+                u.gcl += amt;
+            }
+        }
         let mut crashed_rooms = Vec::new();
         for (res, gcl_delta) in p3_results {
             if let Some(crash) = res.outcome.crash {
@@ -457,6 +533,42 @@ impl TickEngine {
             p4_ns,
             p5_ns,
             p6_ns,
+        }
+    }
+}
+
+fn merge_typed_into_room_intents(ri: &mut RoomIntents, ti: &TypedIntent) {
+    let actor = ti.actor_id().as_str().to_string();
+    let entry = ri.entry(actor).or_default();
+    let mut payload = Obj::new();
+    match ti {
+        TypedIntent::Move { direction, .. } => {
+            payload.set(crate::atom!("direction"), Val::Num(*direction as f64));
+            entry.insert("move".to_string(), payload);
+        }
+        TypedIntent::Harvest { target, .. }
+        | TypedIntent::UpgradeController { target, .. }
+        | TypedIntent::Build { target, .. }
+        | TypedIntent::Repair { target, .. }
+        | TypedIntent::Pickup { target, .. }
+        | TypedIntent::Attack { target, .. }
+        | TypedIntent::RangedAttack { target, .. }
+        | TypedIntent::Heal { target, .. }
+        | TypedIntent::RangedHeal { target, .. } => {
+            payload.set(crate::atom!("id"), Val::str(target.as_str()));
+            entry.insert(ti.intent_name().to_string(), payload);
+        }
+        TypedIntent::Transfer { target, resource, amount, .. }
+        | TypedIntent::Withdraw { target, resource, amount, .. } => {
+            payload.set(crate::atom!("id"), Val::str(target.as_str()));
+            payload.set(crate::atom!("resourceType"), Val::str(resource.as_str()));
+            payload.set(crate::atom!("amount"), Val::Num(*amount));
+            entry.insert(ti.intent_name().to_string(), payload);
+        }
+        TypedIntent::Drop { resource, amount, .. } => {
+            payload.set(crate::atom!("resourceType"), Val::str(resource.as_str()));
+            payload.set(crate::atom!("amount"), Val::Num(*amount));
+            entry.insert("drop".to_string(), payload);
         }
     }
 }

@@ -636,6 +636,8 @@ pub struct World {
     pub meta: RoomsMeta,
     pub terrain: Arc<TerrainStore>,
     pub rooms: HashMap<String, Arc<RoomSnapshot>>,
+    /// Optional cache of typed SoA hot-room state for native-only rooms without subscribers/history.
+    pub hot_rooms: HashMap<String, crate::processor::hot_room::HotRoomState>,
     pub users: HashMap<String, UserState>,
     pub market: MarketState,
     pub flags: crate::flags::PlayerFlags,
@@ -664,6 +666,7 @@ impl World {
             meta,
             terrain: Arc::new(TerrainStore::new()),
             rooms: HashMap::new(),
+            hot_rooms: HashMap::new(),
             users: HashMap::new(),
             market: MarketState::default(),
             flags: crate::flags::PlayerFlags::default(),
@@ -679,6 +682,35 @@ impl World {
 
     pub fn game_time(&self) -> u64 {
         self.policy.vclock.game_time
+    }
+
+    /// Materializes one room's resident `HotRoomState` back into `self.rooms`.
+    pub fn flush_hot_room(&mut self, room_name: &str) {
+        if let Some(mut hot) = self.hot_rooms.remove(room_name) {
+            if hot.dirty {
+                let snap = hot.flush_to_snapshot(room_name);
+                self.rooms.insert(room_name.to_string(), Arc::new(snap));
+                self.rooms_dirty = true;
+                self.access.dirty = true;
+            }
+        }
+    }
+
+    /// Materializes all resident `HotRoomState` entries back into `self.rooms`.
+    pub fn flush_all_hot_rooms(&mut self) {
+        if self.hot_rooms.is_empty() {
+            return;
+        }
+        let drained: Vec<(String, crate::processor::hot_room::HotRoomState)> =
+            self.hot_rooms.drain().collect();
+        for (room_name, mut hot) in drained {
+            if hot.dirty {
+                let snap = hot.flush_to_snapshot(&room_name);
+                self.rooms.insert(room_name, Arc::new(snap));
+                self.rooms_dirty = true;
+                self.access.dirty = true;
+            }
+        }
     }
 
     pub fn publish_view(&mut self) -> Arc<WorldView> {
