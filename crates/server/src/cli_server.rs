@@ -493,6 +493,7 @@ mod tests {
             pending_cmds: Vec::new(),
             tick_rate_ms: 0,
             paused: false,
+            history: Default::default(),
         }));
         let cfg = state.lock().unwrap().cli_cfg.clone();
 

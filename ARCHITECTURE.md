@@ -85,6 +85,7 @@ A player's `runner_mode` decides. `crates/server/src/bots.rs::run` picks the run
 | main | The tick, from start to end, holding the lock on the world |
 | `krebs-w0`, `krebs-w1`, ... | Bots in P1 and rooms in P3. `runner.threads`, or one per core that the server may use |
 | `history` | Writes and compresses finished room history |
+| one per save | Writes the saved world |
 | `snapshot-drop` | Frees views of the world that nobody needs any more |
 | `http-accept`, and one per connection | API and sockets. They wait for the lock, so between ticks |
 
@@ -101,17 +102,28 @@ rate.
 - **Orders are checked** against the official list of fields (`crates/engine/src/system.rs::sanitize_intent`) before the engine
   sees them.
 
+## What outlives a restart
+
+All of it is in the `data` folder. Without one, everything is gone when the server stops.
+
+- **The world**, in `world.bin`, with the save before it as `world.bin.prev`. `serve` saves every `engine.saveSeconds` (60),
+  on `system.save()` in the console, and when it stops. The tick only takes a cheap copy
+  (`crates/engine/src/persist.rs::Checkpoint`); another thread writes it. A server that is killed loses what came after its last
+  save. With a saved world, `world.original` is not read again.
+- When neither save can be read the server does not start, so that no new world is written over them.
+- **Room history**, in `room-history/<room>/<first tick>.json.gz` (`crates/modlist/src/builtins.rs::HistoryStore`), until it is
+  `keepTicks` old. The first tick of a file shows the whole room and later ticks show what changed. It is read at
+  `/room-history?room=W1N1&time=100` or `/room-history/shard0/W1N1/100.json` (`crates/server/src/history_api.rs::answer`); the
+  `X-History-Status` header says why there is none.
+
 ## Settings
 
 `krebs serve --config krebs.json`, read by `crates/server/src/main.rs::load_krebs_config`: `http`, `cli`, `data`,
-`world.original` (a world from an official private server), `engine` (tick rate, history size, jobs to leave out) and
+`world.original` (a world from an official private server), `engine` (tick rate, history size, time between saves, jobs to leave out) and
 `runner` (threads, time limit, memory per bot, API bundle). `KREBS_V8_FLAGS` replaces the V8 settings of every bot.
 
 ## Not finished
 
-- **The world is not saved.** `crates/engine/src/persist.rs::save_checkpoint` works and is tested, but `serve` never calls it:
-  when the server stops, the game is gone.
-- **Room history cannot be read.** `serve` makes and keeps it in memory, but no address of the API gives it out.
 - `krebs import`, `krebs export` and `krebs user` only print a line. More than one shard works only in the benchmark.
 - Written but used nowhere: `crates/runtime/src/typed_view.rs`, `crates/runtime/src/doc_reuse.rs`, `crates/runtime/src/sched.rs`,
   `crates/engine/src/wire.rs` and `crates/engine/src/bulk.rs`.

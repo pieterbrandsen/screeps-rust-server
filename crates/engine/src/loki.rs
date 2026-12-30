@@ -65,14 +65,6 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
                             if let (Some(id), Some(Val::Obj(_))) = (obj.get("_id").and_then(Val::as_str), obj.get("interRoom")) {
                                 world.index.movers.push(id.to_string());
                             }
-                            if let Some(u) = crate::world::vision_owner(&obj) {
-                                world
-                                    .index
-                                    .presence
-                                    .entry(u.to_string())
-                                    .or_default()
-                                    .insert(room.clone());
-                            }
                             let seq = world.ids.next_seq();
                             room_objs.entry(room).or_default().push(Doc::new(seq, obj));
                         }
@@ -121,7 +113,7 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
         }
     }
     for (rname, docs) in room_objs {
-        world.rooms.insert(rname.clone(), Arc::new(RoomSnapshot::new(rname, docs)));
+        world.install_room(Arc::new(RoomSnapshot::new(rname, docs)));
     }
     world.terrain = Arc::new(terrain_store);
     let _ = world.publish_view();

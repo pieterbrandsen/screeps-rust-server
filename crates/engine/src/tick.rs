@@ -14,7 +14,7 @@ use crate::processor::scope::{Around, Effects};
 use crate::runner::{make, RunJob, RunOutput};
 use crate::system::sanitize_intent;
 use crate::world::{Command, RoomSnapshot, World, WorldView};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -44,7 +44,10 @@ pub struct TickEngine {
     pub drop_tx: Option<Sender<Arc<WorldView>>>,
     pub publish_view: bool,
     pub history_chunk_size: u64,
-    history_buffers: HashMap<String, HistoryChunk>,
+    /// The unfinished history: by room and first tick, as a room can already have some of the next.
+    history_buffers: BTreeMap<(String, u64), HistoryChunk>,
+    /// The first tick of which there is history.
+    history_from: Option<u64>,
 }
 
 impl TickEngine {
@@ -58,12 +61,17 @@ impl TickEngine {
             drop_tx,
             publish_view: true,
             history_chunk_size: 20,
-            history_buffers: HashMap::new(),
+            history_buffers: BTreeMap::new(),
+            history_from: None,
         }
     }
 
     /// Hands all buffered room history to `engine_hooks.history_buffered`.
     pub fn flush_history(&mut self, world: &World) {
+        let now = world.game_time();
+        if self.history_from.is_some_and(|from| from < now) && now % self.history_chunk_size.max(1) != 0 {
+            self.record_quiet_rooms(world, now - 1);
+        }
         for (_, chunk) in std::mem::take(&mut self.history_buffers) {
             self.hand_over(world, chunk);
         }
@@ -76,20 +84,35 @@ impl TickEngine {
         }
     }
 
+    /// The history of this room that `tick` belongs to. A new one starts with the room as it is.
+    fn history_of(&mut self, world: &World, room: &str, tick: u64) -> &mut HistoryChunk {
+        let size = self.history_chunk_size.max(1);
+        let base = (tick / size) * size;
+        let first = base.max(self.history_from.unwrap_or(base));
+        self.history_buffers.entry((room.to_string(), base)).or_insert_with(|| HistoryChunk {
+            room: room.to_string(),
+            base,
+            timestamp_ms: 0,
+            first,
+            start: world.rooms.get(room).map_or_else(Vec::new, |r| r.objects.clone()),
+            ticks: Vec::new(),
+        })
+    }
+
+    /// A room that a player is in has history as well when nothing changed in it.
+    fn record_quiet_rooms(&mut self, world: &World, tick: u64) {
+        let rooms: BTreeSet<&String> = world.index.presence.values().flatten().collect();
+        for room in rooms {
+            self.history_of(world, room, tick);
+        }
+    }
+
     /// Adds what changed in a room to its history of this tick.
     fn record_history(&mut self, world: &World, room: &str, tick: u64, changes: Vec<(String, Option<DocRef>)>) {
         if self.engine_hooks.history_buffered.is_none() || changes.is_empty() {
             return;
         }
-        let size = self.history_chunk_size.max(1);
-        let base = (tick / size) * size;
-        if self.history_buffers.get(room).is_some_and(|chunk| chunk.base != base) {
-            if let Some(done) = self.history_buffers.remove(room) {
-                self.hand_over(world, done);
-            }
-        }
-        let new = || HistoryChunk { room: room.to_string(), base, timestamp_ms: 0, ticks: Vec::new() };
-        let chunk = self.history_buffers.entry(room.to_string()).or_insert_with(new);
+        let chunk = self.history_of(world, room, tick);
         match chunk.ticks.last_mut() {
             Some((last, of_tick)) if *last == tick => of_tick.extend(changes),
             _ => chunk.ticks.push((tick, changes)),
@@ -126,6 +149,10 @@ impl TickEngine {
                 paused: true,
                 ..Default::default()
             };
+        }
+
+        if self.engine_hooks.history_buffered.is_some() {
+            self.history_from.get_or_insert(game_time);
         }
 
         // P1: Parallel runner execution.
@@ -475,6 +502,11 @@ impl TickEngine {
 
         // P5: Global phase (inter-room terminal sends, market, power).
         let t_p5 = util::sys::thread_cpu_time_ns();
+        let has_history = self.engine_hooks.history_buffered.is_some();
+        let ends_history = has_history && (game_time + 1) % self.history_chunk_size.max(1) == 0;
+        if ends_history {
+            self.record_quiet_rooms(world, game_time);
+        }
         // The history shows these with the next tick, when players see them too.
         for (room, id, doc) in crate::processor::global::process_global(world, &global_intents, game_time) {
             self.record_history(world, &room, game_time + 1, vec![(id, doc)]);
@@ -511,11 +543,14 @@ impl TickEngine {
         }
 
         // Flush completed history chunks on chunk boundaries when history is enabled.
-        if self.engine_hooks.history_buffered.is_some()
-            && !self.history_buffers.is_empty()
-            && next_tick % self.history_chunk_size.max(1) == 0
-        {
-            self.flush_history(world);
+        if ends_history {
+            for (key, chunk) in std::mem::take(&mut self.history_buffers) {
+                if chunk.base < next_tick {
+                    self.hand_over(world, chunk);
+                } else {
+                    self.history_buffers.insert(key, chunk);
+                }
+            }
         }
 
         // Only rebuild and publish immutable `WorldView` when consumers (snapshot-drop/broadcaster) are attached.
@@ -977,6 +1012,10 @@ mod tests {
         let chunk_json = &flushed[0].2;
         assert!(chunk_json.contains(r#""withdraw":{"x":10,"y":11}"#), "chunk={chunk_json}");
         assert!(chunk_json.contains(r#""move":{"x":11,"y":10}"#), "chunk={chunk_json}");
+        // The first tick shows the whole room and the next one only what changed.
+        let ticks = util::json::parse(chunk_json).unwrap().get("ticks").unwrap().clone();
+        assert!(ticks.get("1").unwrap().get(cont_id).unwrap().get("nextDecayTime").is_some(), "chunk={chunk_json}");
+        assert_eq!(ticks.get("2").unwrap().to_json_string(), r#"{"c1":{"actionLog":null}}"#);
 
         let c_after = world
             .rooms

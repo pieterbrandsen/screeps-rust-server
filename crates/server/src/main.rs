@@ -14,22 +14,26 @@ use engine::doc::{Doc, Val};
 #[cfg(feature = "v8-runtime")]
 use engine::doc::Obj;
 use engine::mapgen::{generate_world, MapGenOptions};
+use engine::persist::Checkpoint;
 use engine::policy::Policy;
 use engine::tick::{spawn_snapshot_drop_thread, TickEngine};
 use engine::world::{RoomSnapshot, World};
 #[cfg(feature = "v8-runtime")]
 use engine::world::UserState;
+use modlist::builtins::{HistoryConfig, HistoryStore};
 use runtime::native_starter::StarterNativeBot;
 use runtime::{BotRunner, NativeBotRunner};
 use std::collections::HashSet;
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 mod bots;
+mod history_api;
 mod player_api;
 
 pub struct AppState {
@@ -44,6 +48,7 @@ pub struct AppState {
     pub pending_cmds: Vec<engine::world::Command>,
     pub tick_rate_ms: u64,
     pub paused: bool,
+    pub history: Arc<HistoryStore>,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +57,8 @@ struct KrebsConfig {
     http_port: u16,
     cli_cfg: backend::cli::CliConfig,
     data_dir: Option<String>,
+    /// Seconds between two saves of the world, 0 to save only when asked and at the end.
+    save_seconds: u64,
     world_original: Option<String>,
     history_chunk_size: u64,
     history_keep_ticks: u64,
@@ -70,6 +77,7 @@ impl Default for KrebsConfig {
             http_port: 21025,
             cli_cfg: backend::cli::CliConfig::default(),
             data_dir: None,
+            save_seconds: 60,
             world_original: None,
             history_chunk_size: 20,
             history_keep_ticks: 100_000,
@@ -128,6 +136,11 @@ fn load_krebs_config(path: &std::path::Path) -> Result<KrebsConfig, String> {
         if let Some(tr) = eng.get("tickRateMs").and_then(|v| v.as_f64()) {
             if tr >= 0.0 {
                 cfg.tick_rate_ms = tr as u64;
+            }
+        }
+        if let Some(s) = eng.get("saveSeconds").and_then(|v| v.as_f64()) {
+            if s >= 0.0 {
+                cfg.save_seconds = s as u64;
             }
         }
         if let Some(arr) = eng.get("disabledCronjobs").and_then(|v| v.as_arr()) {
@@ -303,7 +316,64 @@ fn parse_shards(s: Option<&str>) -> Vec<String> {
     }
 }
 
+/// The world to start with: the one in `original`, or a generated one.
+fn new_world(original: Option<&str>, (width, height): (u32, u32), seed: u64, threads: usize) -> (World, String) {
+    if let Some(original) = original.filter(|path| std::path::Path::new(path).exists()) {
+        match engine::loki::import_db_json(std::path::Path::new(original)) {
+            Ok(world) => return (world, format!("imported {original}")),
+            Err(e) => {
+                eprintln!("warning: failed to import {original}: {e}; generating {width}x{height} world")
+            }
+        }
+    }
+    let mut world = World::new(Policy::new(seed, engine::policy::Compat::Private));
+    let options = MapGenOptions { width, height, seed, portals: false, threads };
+    let rooms = generate_world(&mut world, &options).expect("mapgen failed");
+    (world, format!("generated {width}x{height} ({} rooms)", rooms.len()))
+}
+
+/// Saves the world while the game goes on.
+struct Saver {
+    dir: PathBuf,
+    every: Duration,
+    last: Instant,
+    is_asked: bool,
+    writing: Option<thread::JoinHandle<()>>,
+}
+
+impl Saver {
+    /// Starts a save when one is due and the last one is done.
+    fn save_when_due(&mut self, world: &mut World) {
+        let is_due = !self.every.is_zero() && self.last.elapsed() >= self.every;
+        if !(self.is_asked || is_due) || self.writing.as_ref().is_some_and(|w| !w.is_finished()) {
+            return;
+        }
+        (self.is_asked, self.last) = (false, Instant::now());
+        let (dir, checkpoint) = (self.dir.clone(), Checkpoint::of(world));
+        self.writing = Some(thread::spawn(move || {
+            if let Err(e) = checkpoint.save(&dir) {
+                eprintln!("error: tick {} is not saved in {}: {e}", checkpoint.game_time(), dir.display());
+            }
+        }));
+    }
+
+    fn save_at_the_end(self, world: &mut World) {
+        if let Some(writing) = self.writing {
+            let _ = writing.join();
+        }
+        match Checkpoint::of(world).save(&self.dir) {
+            Ok(()) => println!("saved tick {} in {}", world.game_time(), self.dir.display()),
+            Err(e) => eprintln!("error: tick {} is not saved in {}: {e}", world.game_time(), self.dir.display()),
+        }
+    }
+}
+
 fn cmd_serve(args: &[String]) {
+    // V8 guards its code pages with a protection key that only the initializing thread and its
+    // descendants hold. Left to the first console request's own thread, every other request's
+    // thread faults, so it is started here, above them all.
+    #[cfg(feature = "v8-runtime")]
+    runtime::v8_host::init_v8(1);
     let config_path = arg_val(args, "--config");
     let cfg = if let Some(cp) = config_path {
         load_krebs_config(std::path::Path::new(cp)).unwrap_or_else(|e| {
@@ -332,66 +402,30 @@ fn cmd_serve(args: &[String]) {
         vec!["shard0".to_string()]
     };
 
-    let (mut world, world_source) = if let Some(orig) = &cfg.world_original {
-        let p = std::path::Path::new(orig);
-        if p.exists() {
-            match engine::loki::import_db_json(p) {
-                Ok(w) => (w, format!("imported {orig}")),
-                Err(e) => {
-                    eprintln!("warning: failed to import {orig}: {e}; generating {w}x{h} world");
-                    let mut nw = World::new(Policy::new(seed, engine::policy::Compat::Private));
-                    let rooms = generate_world(
-                        &mut nw,
-                        &MapGenOptions {
-                            width: w,
-                            height: h,
-                            seed,
-                            portals: false,
-                            threads: cfg.runner_threads,
-                        },
-                    )
-                    .expect("mapgen failed");
-                    (nw, format!("generated {w}x{h} ({} rooms)", rooms.len()))
-                }
-            }
-        } else {
-            let mut nw = World::new(Policy::new(seed, engine::policy::Compat::Private));
-            let rooms = generate_world(
-                &mut nw,
-                &MapGenOptions {
-                    width: w,
-                    height: h,
-                    seed,
-                    portals: false,
-                    threads: cfg.runner_threads,
-                },
-            )
-            .expect("mapgen failed");
-            (nw, format!("generated {w}x{h} ({} rooms)", rooms.len()))
-        }
+    let data_dir = arg_val(args, "--data").map(String::from).or(cfg.data_dir.clone()).map(PathBuf::from);
+    let saved = data_dir.as_deref().filter(|dir| engine::persist::has_checkpoint(dir));
+    let is_saved = saved.is_some();
+    let (mut world, world_source) = if let Some(dir) = saved {
+        // A new world would soon be saved over the one that cannot be read, so rather stop.
+        let world = engine::persist::load_checkpoint(dir).unwrap_or_else(|e| {
+            eprintln!("error: the world saved in {} cannot be read: {e}", dir.display());
+            std::process::exit(2);
+        });
+        let source = format!("saved world of tick {}", world.game_time());
+        (world, source)
     } else {
-        let mut nw = World::new(Policy::new(seed, engine::policy::Compat::Private));
-        let rooms = generate_world(
-            &mut nw,
-            &MapGenOptions {
-                width: w,
-                height: h,
-                seed,
-                portals: false,
-                threads: cfg.runner_threads,
-            },
-        )
-        .expect("mapgen failed");
-        (nw, format!("generated {w}x{h} ({} rooms)", rooms.len()))
+        new_world(cfg.world_original.as_deref(), (w, h), seed, cfg.runner_threads)
     };
     world.policy.disabled_cronjobs = cfg.disabled_cronjobs.clone();
 
-    let history_store = Arc::new(modlist::builtins::HistoryStore::new(
-        modlist::builtins::HistoryConfig {
-            chunk_size: cfg.history_chunk_size,
-            keep_ticks: cfg.history_keep_ticks,
-        },
-    ));
+    let history_config = HistoryConfig { chunk_size: cfg.history_chunk_size, keep_ticks: cfg.history_keep_ticks };
+    let history_store = Arc::new(match &data_dir {
+        Some(dir) => HistoryStore::in_dir(history_config, dir.join("room-history")),
+        None => HistoryStore::new(history_config),
+    });
+    if !is_saved {
+        history_store.clear();
+    }
 
     let bots = bots::Bots::new(&cfg.bots, &shards[0]).unwrap_or_else(|e| {
         eprintln!("error: {e}");
@@ -415,6 +449,7 @@ fn cmd_serve(args: &[String]) {
         pending_cmds: Vec::new(),
         tick_rate_ms,
         paused: false,
+        history: history_store.clone(),
     }));
 
     let listener = TcpListener::bind((http_host.as_str(), port)).expect("bind HTTP port");
@@ -454,16 +489,29 @@ fn cmd_serve(args: &[String]) {
     let mut engine = TickEngine::new(cfg.runner_threads, Some(drop_tx));
     engine.history_chunk_size = cfg.history_chunk_size;
     let hmod = modlist::builtins::HistoryMod {
-        store: history_store,
+        store: history_store.clone(),
     };
     modlist::Mod::register(&hmod, &mut engine.engine_hooks, &mut engine.processor_hooks);
     let mut ticks_done = 0u64;
+    let mut saver = data_dir.map(|dir| Saver {
+        dir,
+        every: Duration::from_secs(cfg.save_seconds),
+        last: Instant::now(),
+        is_asked: false,
+        writing: None,
+    });
 
     while !util::sys::is_shutdown_requested() {
         let t0 = Instant::now();
         let report = {
             let mut guard = state.lock().unwrap();
             let cmds = std::mem::take(&mut guard.pending_cmds);
+            if cmds.iter().any(|c| matches!(c, engine::world::Command::Save)) {
+                match &mut saver {
+                    Some(saver) => saver.is_asked = true,
+                    None => eprintln!("warning: nothing is saved without a data folder"),
+                }
+            }
             let news = Mutex::new(Vec::new());
             // Copying the list of rooms on every tick is only worth it when a client follows along.
             engine.publish_view = guard.broadcaster.has_subscribers();
@@ -475,6 +523,9 @@ fn cmd_serve(args: &[String]) {
                 out
             });
             bots.forget_missing(&guard.world);
+            if let Some(saver) = &mut saver {
+                saver.save_when_due(&mut guard.world);
+            }
             for (user_id, (log, error), cpu, memory) in news.into_inner().unwrap() {
                 guard.broadcaster.send_console(&user_id, &log, error.as_deref());
                 guard.broadcaster.send_cpu(&user_id, cpu, memory);
@@ -505,10 +556,17 @@ fn cmd_serve(args: &[String]) {
     }
     util::sys::request_shutdown();
     {
-        let guard = state.lock().unwrap();
+        let mut guard = state.lock().unwrap();
         engine.flush_history(&guard.world);
+        if let Some(saver) = saver {
+            saver.save_at_the_end(&mut guard.world);
+        }
     }
+    // The history thread ends when it has written what it was given.
     drop(engine);
+    while history_store.is_writing() {
+        thread::sleep(Duration::from_millis(5));
+    }
     let _ = drop_h.join();
 }
 
@@ -1268,6 +1326,13 @@ fn route_http(req: &HttpRequest, state: &Arc<Mutex<AppState>>) -> HttpResponse {
     if req.path == "/greeting" || req.path == "/cli" {
         let cli_cfg = state.lock().unwrap().cli_cfg.clone();
         return backend::cli::handle_http_cli(&cli_cfg, req, |cmd| eval_cli_command(state, cmd));
+    }
+    if history_api::is_history(&req.path) {
+        let (store, game_time) = {
+            let g = state.lock().unwrap();
+            (g.history.clone(), g.world.game_time())
+        };
+        return history_api::answer(&store, game_time, req);
     }
     if req.path == "/socket/info" {
         return HttpResponse::json(200, sockjs::info_json());

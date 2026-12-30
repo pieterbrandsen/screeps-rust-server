@@ -2,9 +2,15 @@
 //! terrain section, atomic `tmp -> fsync -> .prev -> rename`, and fsync'd
 //! `journal/accounts.log` replay for user/auth/code writes.
 
-use crate::doc::{Doc, Obj, Val};
+use crate::atom;
+use crate::doc::{Atom, Doc, Obj, Val};
+use crate::flags::PlayerFlags;
 use crate::policy::{Compat, Policy};
-use crate::world::{RoomSnapshot, RoomStatus, RoomTerrain, RoomsMeta, TerrainStore, UserState, World, TERRAIN_PACKED_LEN};
+use crate::world::{
+    MarketState, RoomSnapshot, RoomStatus, RoomTerrain, RoomsMeta, TerrainStore, UserAuth, UserState, World,
+    TERRAIN_PACKED_LEN,
+};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -56,163 +62,345 @@ fn read_list(j: Option<&json::Json>) -> Vec<Obj> {
     items.filter_map(|item| match Val::from_json(item) { Val::Obj(o) => Some(o), _ => None }).collect()
 }
 
-/// Saves `world` atomically to `<dir>/world.bin` (`tmp -> fsync -> .prev -> rename`).
-pub fn save_checkpoint(world: &World, dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let mut out = Vec::with_capacity(64 * 1024);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-
-    // Section 1: META (policy + ids + gameTime + room names)
-    let mut meta = String::new();
-    meta.push_str(&format!(
-        r#"{{"seed":{},"compat":"{}","gameTime":{},"idCounter":{},"seq":{},"minX":{},"maxX":{},"minY":{},"maxY":{},"wideCoords":{},"rooms":["#,
-        world.policy.seed,
-        match world.policy.compat {
-            Compat::Private => "private",
-            Compat::Mmo => "mmo",
-        },
-        world.game_time(),
-        world.ids.counter(),
-        world.ids.seq(),
-        world.meta.min_x,
-        world.meta.max_x,
-        world.meta.min_y,
-        world.meta.max_y,
-        world.policy.wide_coords,
-    ));
-    for (i, n) in world.meta.names.iter().enumerate() {
-        if i > 0 {
-            meta.push(',');
-        }
-        json::write_json_string(&mut meta, n);
-    }
-    meta.push_str("]}");
-    write_framed_section(&mut out, b"META", meta.as_bytes());
-
-    // Section 2: TERR (immutable static packed 625 B/room)
-    let mut terr = Vec::new();
-    let mut rnames: Vec<&String> = world.terrain.iter().map(|(k, _)| k).collect();
-    rnames.sort();
-    terr.extend_from_slice(&(rnames.len() as u32).to_le_bytes());
-    for name in rnames {
-        let t = world.terrain.get(name).unwrap();
-        let nb = name.as_bytes();
-        terr.push(nb.len() as u8);
-        terr.extend_from_slice(nb);
-        terr.extend_from_slice(&*t.packed);
-    }
-    write_framed_section(&mut out, b"TERR", &terr);
-
-    // Section 3: OBJS (per-room ordered JSON snapshots preserving seq)
-    let mut objs = String::new();
-    objs.push('{');
-    let mut room_keys: Vec<&String> = world.rooms.keys().collect();
-    room_keys.sort();
-    for (ri, rname) in room_keys.iter().enumerate() {
-        if ri > 0 {
-            objs.push(',');
-        }
-        json::write_json_string(&mut objs, rname);
-        objs.push(':');
-        let snap = &world.rooms[*rname];
-        objs.push('[');
-        for (oi, d) in snap.objects.iter().enumerate() {
-            if oi > 0 {
-                objs.push(',');
-            }
-            objs.push_str(&format!(r#"{{"seq":{},"doc":{}}}"#, d.seq, d.json()));
-        }
-        objs.push(']');
-    }
-    objs.push('}');
-    write_framed_section(&mut out, b"OBJS", objs.as_bytes());
-
-    // Section 4: USRS (user state + memory + code + private auth kept on disk)
-    let mut usrs = String::new();
-    usrs.push('[');
-    let mut ukeys: Vec<&String> = world.users.keys().collect();
-    ukeys.sort();
-    for (i, uid) in ukeys.iter().enumerate() {
-        if i > 0 {
-            usrs.push(',');
-        }
-        let u = &world.users[*uid];
-        usrs.push_str(r#"{"id":"#);
-        json::write_json_string(&mut usrs, &u.id);
-        usrs.push_str(r#","username":"#);
-        json::write_json_string(&mut usrs, &u.username);
-        usrs.push_str(&format!(
-            r#","cpu":{},"cpuAvailable":{},"gcl":{},"power":{},"money":{},"resources":{{"#,
-            u.cpu, u.cpu_available, u.gcl, u.power, u.money
-        ));
-        for (i, (resource, amount)) in u.resources.iter().enumerate() {
-            usrs.push_str(if i > 0 { "," } else { "" });
-            json::write_json_string(&mut usrs, resource);
-            usrs.push_str(&format!(":{amount}"));
-        }
-        usrs.push_str(r#"},"powerCreeps":"#);
-        write_list(&u.power_creeps, &mut usrs);
-        usrs.push_str(r#","runnerMode":"#);
-        json::write_json_string(&mut usrs, &u.runner_mode);
-        usrs.push_str(r#","memory":"#);
-        json::write_json_string(&mut usrs, &u.memory.to_utf8_lossy());
-        usrs.push_str(r#","code":"#);
-        crate::runner::write_modules_json(&u.code_modules, &mut usrs);
-        usrs.push('}');
-    }
-    usrs.push(']');
-    write_framed_section(&mut out, b"USRS", usrs.as_bytes());
-
-    // Section 5: FLAG (player flags as official `rooms.flags` records)
-    let mut flags = String::new();
-    world.flags.write_all_json(&mut flags);
-    write_framed_section(&mut out, b"FLAG", flags.as_bytes());
-
-    // Section 6: MRKT (orders with their seq, the transactions players see, and money histories)
-    let mut market = String::from(r#"{"orders":["#);
-    for (i, order) in world.market.orders.iter().enumerate() {
-        market.push_str(if i > 0 { "," } else { "" });
-        market.push_str(&format!(r#"{{"seq":{},"doc":{}}}"#, order.seq, order.json()));
-    }
-    market.push_str(r#"],"transactions":"#);
-    write_list(&world.market.transactions, &mut market);
-    for (name, lists) in [("moneyHistory", &world.market.money_history), ("stats", &world.market.stats)] {
-        market.push_str(&format!(r#","{name}":{{"#));
-        let mut keys: Vec<&String> = lists.keys().collect();
-        keys.sort();
-        for (i, key) in keys.into_iter().enumerate() {
-            market.push_str(if i > 0 { "," } else { "" });
-            json::write_json_string(&mut market, key);
-            market.push(':');
-            write_list(&lists[key], &mut market);
-        }
-        market.push('}');
-    }
-    market.push('}');
-    write_framed_section(&mut out, b"MRKT", market.as_bytes());
-
-    let final_path = dir.join("world.bin");
-    let prev_path = dir.join("world.bin.prev");
-    let tmp_path = dir.join("world.bin.tmp");
-
-    {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(&out)?;
-        f.sync_all()?;
-    }
-    if final_path.exists() {
-        let _ = fs::rename(&final_path, &prev_path);
-    }
-    fs::rename(&tmp_path, &final_path)?;
-    Ok(())
+/// Everything a checkpoint holds, taken at one moment. The game goes on while it is written.
+pub struct Checkpoint {
+    policy: Policy,
+    ids: (u64, u64),
+    meta: RoomsMeta,
+    terrain: Arc<TerrainStore>,
+    rooms: HashMap<String, Arc<RoomSnapshot>>,
+    users: HashMap<String, UserState>,
+    market: MarketState,
+    flags: PlayerFlags,
+    custom_data: HashMap<String, Val>,
 }
 
-/// Loads `world.bin` verifying magic, version, and CRC32 on every section.
+fn sorted<V>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {
+    let mut all: Vec<_> = map.iter().collect();
+    all.sort_by_key(|(key, _)| *key);
+    all
+}
+
+/// Text that JSON cannot hold, such as half a sign in a player's memory, is kept as UTF-16.
+fn js_str(s: &JsStr) -> Val {
+    let text = s.to_utf8_lossy();
+    if JsStr::from_utf8(&text) == *s {
+        return Val::str(text);
+    }
+    let units: Vec<u8> = s.to_utf16_vec().into_iter().flat_map(u16::to_le_bytes).collect();
+    let mut o = Obj::new();
+    o.set(atom!("utf16"), Val::str(util::base64::encode(&units)));
+    Val::Obj(o)
+}
+
+fn read_js_str(j: &json::Json) -> Option<JsStr> {
+    if let Some(text) = j.as_str() {
+        return Some(JsStr::from_utf8(text));
+    }
+    let bytes = util::base64::decode(j.get("utf16")?.as_str()?).ok()?;
+    Some(JsStr::from_utf16(bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()))
+}
+
+fn write_user(u: &UserState, out: &mut String) {
+    let mut o = Obj::new();
+    let mut put = |key: &str, val: Val| o.set(Atom::new(key), val);
+    let text = |s: &Option<String>| s.as_deref().map_or(Val::Null, Val::str);
+    put("id", Val::str(u.id.as_str()));
+    put("username", Val::str(u.username.as_str()));
+    put("email", text(&u.email));
+    put("badge", u.badge.clone().map_or(Val::Null, Val::Obj));
+    put("cpu", Val::Num(u.cpu as f64));
+    put("cpuAvailable", Val::Num(u.cpu_available as f64));
+    put("gcl", Val::Num(u.gcl));
+    put("power", Val::Num(u.power));
+    put("money", Val::Num(u.money));
+    let mut resources = Obj::new();
+    for (resource, amount) in &u.resources {
+        resources.set(Atom::new(resource), Val::Num(*amount));
+    }
+    put("resources", Val::Obj(resources));
+    put("powerCreeps", Val::Arr(u.power_creeps.iter().cloned().map(Val::Obj).collect()));
+    put("active", Val::Num(u.active as f64));
+    put("registeredDate", Val::Num(u.registered_date as f64));
+    put("lastUsedCpu", Val::Num(u.last_used_cpu as f64));
+    put("lastUsedDirtyTime", Val::Num(u.last_used_dirty_time as f64));
+    put("runnerMode", Val::str(u.runner_mode.as_str()));
+    put("memory", js_str(&u.memory));
+    let mut segments = Obj::new();
+    let mut ids: Vec<&u8> = u.segments.keys().collect();
+    ids.sort();
+    for id in ids {
+        segments.set(Atom::new(&id.to_string()), js_str(&u.segments[id]));
+    }
+    put("segments", Val::Obj(segments));
+    put("interShardMemory", js_str(&u.inter_shard_memory));
+    put("codeBranch", Val::str(u.code_branch.as_str()));
+    put("codeTimestamp", Val::Num(u.code_timestamp as f64));
+    put("notifyPrefs", Val::Obj(u.notify_prefs.clone()));
+    put("skipTicksPenalty", Val::Num(u.skip_ticks_penalty as f64));
+    let mut auth = Obj::new();
+    auth.set(atom!("passwordHash"), text(&u.auth.password_hash));
+    auth.set(atom!("passwordSalt"), text(&u.auth.password_salt));
+    auth.set(atom!("passwordAlgo"), text(&u.auth.password_algo));
+    auth.set(atom!("authTokens"), Val::Arr(u.auth.auth_tokens.iter().map(|t| Val::str(t.as_str())).collect()));
+    auth.set(atom!("steamId"), text(&u.auth.steam_id));
+    put("auth", Val::Obj(auth));
+    o.write_json(out);
+    out.pop();
+    out.push_str(r#","code":"#);
+    crate::runner::write_modules_json(&u.code_modules, out);
+    out.push('}');
+}
+
+fn read_user(uv: &json::Json, now_ms: u64) -> UserState {
+    let text = |key: &str| uv.get(key).and_then(|v| v.as_str()).map(String::from);
+    let num = |key: &str| uv.get(key).and_then(|v| v.as_f64());
+    let object = |key: &str| match uv.get(key).map(Val::from_json) {
+        Some(Val::Obj(o)) => Some(o),
+        _ => None,
+    };
+    let cpu = num("cpu").unwrap_or(20.0) as u32;
+    let mut u = UserState::new(text("id").unwrap_or_default(), text("username").unwrap_or_default(), cpu, now_ms);
+    u.email = text("email");
+    u.badge = object("badge");
+    u.cpu_available = num("cpuAvailable").unwrap_or(10_000.0) as i64;
+    u.gcl = num("gcl").unwrap_or(0.0);
+    u.power = num("power").unwrap_or(0.0);
+    u.money = num("money").unwrap_or(0.0);
+    for (resource, amount) in uv.get("resources").and_then(|v| v.as_obj()).into_iter().flatten() {
+        u.resources.insert(resource.clone(), amount.as_f64().unwrap_or(0.0));
+    }
+    u.power_creeps = read_list(uv.get("powerCreeps"));
+    u.active = num("active").map_or(u.active, |v| v as u32);
+    u.registered_date = num("registeredDate").map_or(u.registered_date, |v| v as u64);
+    u.last_used_cpu = num("lastUsedCpu").unwrap_or(0.0) as u32;
+    u.last_used_dirty_time = num("lastUsedDirtyTime").unwrap_or(0.0) as u64;
+    u.runner_mode = text("runnerMode").unwrap_or(u.runner_mode);
+    if let Some(memory) = uv.get("memory").and_then(read_js_str) {
+        u.memory = memory;
+    }
+    for (id, segment) in uv.get("segments").and_then(|v| v.as_obj()).into_iter().flatten() {
+        if let (Ok(id), Some(segment)) = (id.parse(), read_js_str(segment)) {
+            u.segments.insert(id, segment);
+        }
+    }
+    if let Some(memory) = uv.get("interShardMemory").and_then(read_js_str) {
+        u.inter_shard_memory = memory;
+    }
+    u.code_branch = text("codeBranch").unwrap_or(u.code_branch);
+    u.code_timestamp = num("codeTimestamp").map_or(u.code_timestamp, |v| v as u64);
+    if let Some(code) = uv.get("code") {
+        u.code_modules = Arc::new(crate::runner::read_modules_json(code));
+    }
+    u.notify_prefs = object("notifyPrefs").unwrap_or_default();
+    u.skip_ticks_penalty = num("skipTicksPenalty").unwrap_or(0.0) as u32;
+    if let Some(auth) = uv.get("auth") {
+        let text = |key: &str| auth.get(key).and_then(|v| v.as_str()).map(String::from);
+        let tokens = auth.get("authTokens").and_then(|v| v.as_arr()).into_iter().flatten();
+        u.auth = UserAuth {
+            password_hash: text("passwordHash"),
+            password_salt: text("passwordSalt"),
+            password_algo: text("passwordAlgo"),
+            auth_tokens: tokens.filter_map(|t| t.as_str().map(String::from)).collect(),
+            steam_id: text("steamId"),
+        };
+    }
+    u
+}
+
+/// Per room what `RoomsMeta` holds besides its name, left out where it is the usual.
+fn write_room_facts(meta: &RoomsMeta, out: &mut String) {
+    let mut all = Obj::new();
+    for (i, name) in meta.names.iter().enumerate() {
+        let mut o = Obj::new();
+        if meta.statuses[i] == RoomStatus::OutOfBorders {
+            o.set(atom!("status"), Val::str("out of borders"));
+        }
+        for (key, times) in [("openTime", &meta.open_times), ("novice", &meta.novice), ("respawnArea", &meta.respawn_area)] {
+            if let Some(time) = times[i] {
+                o.set(Atom::new(key), Val::Num(time as f64));
+            }
+        }
+        if !o.is_empty() {
+            all.set(Atom::new(name), Val::Obj(o));
+        }
+    }
+    all.write_json(out);
+}
+
+fn read_room_facts(meta: &mut RoomsMeta, facts: Option<&json::Json>) {
+    for (name, o) in facts.and_then(|v| v.as_obj()).into_iter().flatten() {
+        let Some(i) = meta.index_of(name) else { continue };
+        if o.get("status").is_some() {
+            meta.statuses[i] = RoomStatus::OutOfBorders;
+        }
+        let time = |key: &str| o.get(key).and_then(|v| v.as_f64()).map(|v| v as u64);
+        (meta.open_times[i], meta.novice[i], meta.respawn_area[i]) = (time("openTime"), time("novice"), time("respawnArea"));
+    }
+}
+
+/// Saves `world` to `<dir>/world.bin`.
+pub fn save_checkpoint(world: &mut World, dir: &Path) -> io::Result<()> {
+    Checkpoint::of(world).save(dir)
+}
+
+impl Checkpoint {
+    /// Copies hardly anything: rooms, terrain, memory and code are shared with the world.
+    pub fn of(world: &mut World) -> Self {
+        world.flush_all_hot_rooms();
+        Self {
+            policy: world.policy.clone(),
+            ids: (world.ids.counter(), world.ids.seq()),
+            meta: world.meta.clone(),
+            terrain: world.terrain.clone(),
+            rooms: world.rooms.clone(),
+            users: world.users.clone(),
+            market: world.market.clone(),
+            flags: world.flags.clone(),
+            custom_data: world.custom_data.clone(),
+        }
+    }
+
+    pub fn game_time(&self) -> u64 {
+        self.policy.vclock.game_time
+    }
+
+    /// Writes `<dir>/world.bin` in one move and keeps the one before it as `world.bin.prev`.
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+
+        let clock = &self.policy.vclock;
+        let mut meta = format!(
+            r#"{{"seed":{},"compat":"{}","gameTime":{},"epochMs":{},"msPerTick":{},"idCounter":{},"seq":{},"minX":{},"maxX":{},"minY":{},"maxY":{},"wideCoords":{},"rooms":["#,
+            self.policy.seed,
+            match self.policy.compat {
+                Compat::Private => "private",
+                Compat::Mmo => "mmo",
+            },
+            clock.game_time,
+            clock.epoch_ms,
+            clock.ms_per_tick,
+            self.ids.0,
+            self.ids.1,
+            self.meta.min_x,
+            self.meta.max_x,
+            self.meta.min_y,
+            self.meta.max_y,
+            self.policy.wide_coords,
+        );
+        for (i, n) in self.meta.names.iter().enumerate() {
+            meta.push_str(if i > 0 { "," } else { "" });
+            json::write_json_string(&mut meta, n);
+        }
+        meta.push_str(r#"],"roomFacts":"#);
+        write_room_facts(&self.meta, &mut meta);
+        meta.push_str(r#","customData":{"#);
+        for (i, (key, val)) in sorted(&self.custom_data).into_iter().enumerate() {
+            meta.push_str(if i > 0 { "," } else { "" });
+            json::write_json_string(&mut meta, key);
+            meta.push(':');
+            val.write_json(&mut meta);
+        }
+        meta.push_str("}}");
+        write_framed_section(&mut out, b"META", meta.as_bytes());
+
+        // Terrain, packed to 625 bytes a room.
+        let mut terr = Vec::new();
+        let mut rnames: Vec<(&String, _)> = self.terrain.iter().collect();
+        rnames.sort_by_key(|(name, _)| *name);
+        terr.extend_from_slice(&(rnames.len() as u32).to_le_bytes());
+        for (name, t) in rnames {
+            terr.push(name.len() as u8);
+            terr.extend_from_slice(name.as_bytes());
+            terr.extend_from_slice(&*t.packed);
+        }
+        write_framed_section(&mut out, b"TERR", &terr);
+
+        // Every room's objects in their order, each with its `seq`.
+        let mut objs = String::from("{");
+        for (ri, (rname, snap)) in sorted(&self.rooms).into_iter().enumerate() {
+            objs.push_str(if ri > 0 { "," } else { "" });
+            json::write_json_string(&mut objs, rname);
+            objs.push_str(":[");
+            for (oi, d) in snap.objects.iter().enumerate() {
+                objs.push_str(if oi > 0 { "," } else { "" });
+                objs.push_str(&format!(r#"{{"seq":{},"doc":"#, d.seq));
+                d.obj.write_json(&mut objs);
+                objs.push('}');
+            }
+            objs.push(']');
+        }
+        objs.push('}');
+        write_framed_section(&mut out, b"OBJS", objs.as_bytes());
+
+        let mut usrs = String::from("[");
+        for (i, (_, u)) in sorted(&self.users).into_iter().enumerate() {
+            usrs.push_str(if i > 0 { "," } else { "" });
+            write_user(u, &mut usrs);
+        }
+        usrs.push(']');
+        write_framed_section(&mut out, b"USRS", usrs.as_bytes());
+
+        // Player flags as official `rooms.flags` records.
+        let mut flags = String::new();
+        self.flags.write_all_json(&mut flags);
+        write_framed_section(&mut out, b"FLAG", flags.as_bytes());
+
+        // Orders with their `seq`, the transactions players see, and the histories.
+        let mut market = String::from(r#"{"orders":["#);
+        for (i, order) in self.market.orders.iter().enumerate() {
+            market.push_str(if i > 0 { "," } else { "" });
+            market.push_str(&format!(r#"{{"seq":{},"doc":{}}}"#, order.seq, order.json()));
+        }
+        market.push_str(r#"],"transactions":"#);
+        write_list(&self.market.transactions, &mut market);
+        for (name, lists) in [("moneyHistory", &self.market.money_history), ("stats", &self.market.stats)] {
+            market.push_str(&format!(r#","{name}":{{"#));
+            for (i, (key, list)) in sorted(lists).into_iter().enumerate() {
+                market.push_str(if i > 0 { "," } else { "" });
+                json::write_json_string(&mut market, key);
+                market.push(':');
+                write_list(list, &mut market);
+            }
+            market.push('}');
+        }
+        market.push('}');
+        write_framed_section(&mut out, b"MRKT", market.as_bytes());
+
+        let final_path = dir.join("world.bin");
+        let prev_path = dir.join("world.bin.prev");
+        let tmp_path = dir.join("world.bin.tmp");
+
+        {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(&out)?;
+            f.sync_all()?;
+        }
+        if final_path.exists() {
+            let _ = fs::rename(&final_path, &prev_path);
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    }
+}
+
+/// Whether there is a saved world in `dir`, good or bad.
+pub fn has_checkpoint(dir: &Path) -> bool {
+    dir.join("world.bin").exists() || dir.join("world.bin.prev").exists()
+}
+
+/// Loads the last world saved in `dir`, or the one before it when that one cannot be read.
 pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
-    let path = dir.join("world.bin");
+    load_file(&dir.join("world.bin")).or_else(|error| load_file(&dir.join("world.bin.prev")).map_err(|_| error))
+}
+
+/// Loads one saved world, checking its magic, version and the CRC32 of every section.
+fn load_file(path: &Path) -> io::Result<World> {
     let mut buf = Vec::new();
-    File::open(&path)?.read_to_end(&mut buf)?;
+    File::open(path)?.read_to_end(&mut buf)?;
     if buf.len() < 12 || &buf[..8] != MAGIC {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid world.bin magic"));
     }
@@ -224,6 +412,7 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
     let mut off = 12;
     let mut world = World::new(Policy::default());
     let mut terrain_store = TerrainStore::new();
+    let mut rooms = Vec::new();
 
     while off < buf.len() {
         let (tag, payload) = read_framed_section(&buf, &mut off)?;
@@ -244,6 +433,12 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
                 let seq = j.get("seq").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
                 let mut policy = Policy::new(seed, compat);
                 policy.vclock.game_time = gt;
+                if let Some(epoch) = j.get("epochMs").and_then(|v| v.as_f64()) {
+                    policy.vclock.epoch_ms = epoch as u64;
+                }
+                if let Some(ms) = j.get("msPerTick").and_then(|v| v.as_f64()) {
+                    policy.vclock.ms_per_tick = ms as u64;
+                }
                 policy.wide_coords = j.get("wideCoords").and_then(|v| v.as_bool()).unwrap_or(false);
                 world.policy = policy;
                 world.ids = crate::ids::IdGen::new(seed, compat);
@@ -261,6 +456,10 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
                             }
                         }
                     }
+                }
+                read_room_facts(&mut world.meta, j.get("roomFacts"));
+                for (key, val) in j.get("customData").and_then(|v| v.as_obj()).into_iter().flatten() {
+                    world.custom_data.insert(key.clone(), Val::from_json(val));
                 }
             }
             b"TERR" => {
@@ -303,15 +502,15 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
                                         if let (Some(id), Some(Val::Obj(_))) = (obj.get("_id").and_then(Val::as_str), obj.get("interRoom")) {
                                             world.index.movers.push(id.to_string());
                                         }
-                                        if let Some(u) = crate::world::vision_owner(&obj) {
-                                            world.index.presence.entry(u.to_string()).or_default().insert(rname.clone());
+                                        if let (Some(id), Some(Val::Obj(_))) = (obj.get("_id").and_then(Val::as_str), obj.get("send")) {
+                                            world.index.terminal_sends.push((rname.clone(), id.to_string()));
                                         }
                                         docs.push(Doc::new(seq, obj));
                                     }
                                 }
                             }
                         }
-                        world.rooms.insert(rname.clone(), Arc::new(RoomSnapshot::new(rname.clone(), docs)));
+                        rooms.push(RoomSnapshot::new(rname.clone(), docs));
                     }
                 }
             }
@@ -322,26 +521,8 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 if let Some(arr) = j.as_arr() {
                     for uv in arr {
-                        let id = uv.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let username = uv.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let cpu = uv.get("cpu").and_then(|v| v.as_f64()).unwrap_or(20.0) as u32;
-                        let mut u = UserState::new(id.clone(), username, cpu, world.policy.vclock.now_ms());
-                        u.cpu_available = uv.get("cpuAvailable").and_then(|v| v.as_f64()).unwrap_or(10_000.0) as i64;
-                        u.gcl = uv.get("gcl").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        u.power = uv.get("power").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        u.money = uv.get("money").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        for (resource, amount) in uv.get("resources").and_then(|v| v.as_obj()).into_iter().flatten() {
-                            u.resources.insert(resource.clone(), amount.as_f64().unwrap_or(0.0));
-                        }
-                        u.power_creeps = read_list(uv.get("powerCreeps"));
-                        u.runner_mode = uv.get("runnerMode").and_then(|v| v.as_str()).unwrap_or("strict").to_string();
-                        if let Some(mem) = uv.get("memory").and_then(|v| v.as_str()) {
-                            u.memory = JsStr::from_utf8(mem);
-                        }
-                        if let Some(code) = uv.get("code") {
-                            u.code_modules = Arc::new(crate::runner::read_modules_json(code));
-                        }
-                        world.users.insert(id, u);
+                        let u = read_user(uv, world.policy.vclock.now_ms());
+                        world.users.insert(u.id.clone(), u);
                     }
                 }
             }
@@ -377,6 +558,10 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
         }
     }
     world.terrain = Arc::new(terrain_store);
+    // Each room runs once, whoever is in it, and settles again from there.
+    for room in rooms {
+        world.install_room(Arc::new(room));
+    }
     let _ = world.publish_view();
     Ok(world)
 }
@@ -424,7 +609,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join("krebs_rs_ckpt_test");
         let _ = fs::remove_dir_all(&dir);
-        save_checkpoint(&world, &dir).unwrap();
+        save_checkpoint(&mut world, &dir).unwrap();
         append_account_journal(&dir, r#"{"op":"user","id":"u1"}"#).unwrap();
 
         let loaded = load_checkpoint(&dir).unwrap();
@@ -438,6 +623,66 @@ mod tests {
         assert_eq!((loaded.market.orders[0].seq, loaded.market.orders[0].id()), (77, Some("x1")));
         assert_eq!(loaded.market.transactions, [thing.clone()]);
         assert_eq!(loaded.market.money_history["u1"], [thing]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn everything_about_a_player_and_a_room_comes_back() {
+        let mut world = World::new(Policy::new(7, Compat::Private));
+        let options = MapGenOptions { width: 2, height: 2, seed: 7, portals: false, threads: 1 };
+        generate_world(&mut world, &options).unwrap();
+        world.policy.vclock.ms_per_tick = 250;
+        (world.meta.novice[1], world.meta.respawn_area[2], world.meta.open_times[3]) = (Some(11), Some(12), Some(13));
+        world.meta.statuses[2] = RoomStatus::OutOfBorders;
+        world.custom_data.insert("whitelist".into(), Val::Arr(vec![Val::str("alice")]));
+        let mut u = UserState::new("u1".into(), "alice".into(), 30, 5);
+        (u.email, u.active, u.last_used_cpu, u.last_used_dirty_time) = (Some("a@b.c".into()), 77, 3, 4);
+        u.badge = Some(world.rooms.values().next().unwrap().objects[0].obj.clone());
+        u.memory = JsStr::from_utf16(vec![0x41, 0xD83D, 0x42]);
+        u.segments.insert(9, JsStr::from_utf8("é€"));
+        u.inter_shard_memory = JsStr::from_utf8("shared");
+        (u.code_branch, u.code_timestamp, u.skip_ticks_penalty) = ("sim".into(), 99, 2);
+        u.notify_prefs.set(atom!("disabled"), Val::Bool(true));
+        u.auth = UserAuth {
+            password_hash: Some("h".into()),
+            password_salt: Some("s".into()),
+            password_algo: Some("pbkdf2-sha1".into()),
+            auth_tokens: vec!["t1".into(), "t2".into()],
+            steam_id: Some("765".into()),
+        };
+        world.users.insert("u1".into(), u);
+
+        let dir = std::env::temp_dir().join(format!("krebs_all_back_{}", std::process::id()));
+        save_checkpoint(&mut world, &dir).unwrap();
+        let loaded = load_checkpoint(&dir).unwrap();
+        assert_eq!(format!("{:?}", loaded.users["u1"]), format!("{:?}", world.users["u1"]));
+        let facts = |m: &RoomsMeta| {
+            (m.names.clone(), m.statuses.clone(), m.open_times.clone(), m.novice.clone(), m.respawn_area.clone())
+        };
+        assert_eq!(facts(&loaded.meta), facts(&world.meta));
+        assert_eq!(loaded.policy.vclock, world.policy.vclock);
+        assert_eq!(loaded.custom_data, world.custom_data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_save_falls_back_to_the_one_before() {
+        let dir = std::env::temp_dir().join(format!("krebs_damaged_{}", std::process::id()));
+        let mut world = World::new(Policy::new(7, Compat::Private));
+        assert!(!has_checkpoint(&dir));
+        for time in [5, 6] {
+            world.policy.vclock.game_time = time;
+            save_checkpoint(&mut world, &dir).unwrap();
+        }
+        assert_eq!(load_checkpoint(&dir).unwrap().game_time(), 6);
+        let path = dir.join("world.bin");
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(load_checkpoint(&dir).unwrap().game_time(), 5);
+        fs::write(dir.join("world.bin.prev"), b"nothing").unwrap();
+        assert!(load_checkpoint(&dir).is_err() && has_checkpoint(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
 }

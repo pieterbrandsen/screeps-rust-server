@@ -321,6 +321,7 @@ mod tests {
             pending_cmds: Vec::new(),
             tick_rate_ms: 0,
             paused: false,
+            history: Default::default(),
         };
         (Arc::new(Mutex::new(state)), rooms[0].clone())
     }
