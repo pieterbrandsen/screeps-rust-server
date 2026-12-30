@@ -45,7 +45,6 @@ pub struct V8TickStats {
 #[cfg(feature = "v8-runtime")]
 mod imp {
     use super::V8TickStats;
-    use engine::doc::{Atom, Obj, Val};
     use engine::intents::UserIntents;
     use engine::world::World;
     use pathfinder::{Goal, MapPos, PathFinder, PfTerrain, RoomCbResult, SearchOptions, WorldPos};
@@ -477,38 +476,7 @@ mod imp {
                     stats.first_log = parsed.get("firstLog").and_then(|v| v.as_str()).map(String::from);
                     stats.error = parsed.get("error").and_then(|v| v.as_str()).map(String::from);
 
-                    if let Some(list) = parsed.get("intents").and_then(|v| v.as_obj()) {
-                        for (id, iv) in list {
-                            if let Some(imap) = iv.as_obj() {
-                                if id == "room" {
-                                    for (iname, ip) in imap {
-                                        if let Some(arr) = ip.as_arr() {
-                                            for item in arr {
-                                                if let Some(rn) = item.get("roomName").and_then(|v| v.as_str()) {
-                                                    if let Val::Obj(obj) = Val::from_json(item) {
-                                                        intents.rooms.entry(rn.to_string()).or_default().insert(iname.clone(), obj);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    let entry = intents.objects.entry(id.clone()).or_default();
-                                    for (iname, ip) in imap {
-                                        let obj = match Val::from_json(ip) {
-                                            Val::Obj(o) => o,
-                                            other => {
-                                                let mut o = Obj::new();
-                                                o.set(Atom::new("value"), other);
-                                                o
-                                            }
-                                        };
-                                        entry.insert(iname.clone(), obj);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    intents = crate::read_intents(&parsed);
                 }
                 let t_ext1 = util::sys::thread_cpu_time_ns();
                 stats.ns_extract = (t_ext1 - t_ext0) as f64;
@@ -602,7 +570,9 @@ mod imp {
         }
         // Populate `userObjects` inside JS from `roomObjects` to avoid serializing every
         // player object twice on every tick.
-        out.push_str(r#"},"flags":[],"userPowerCreeps":{},"roomEventLog":{},"transactions":{"incoming":[],"outgoing":[]},"market":{"orders":{"my":{},"all":{"sell":{},"buy":{}}},"incomingTransactions":[],"outgoingTransactions":[]},"users":{"#);
+        out.push_str(r#"},"flags":"#);
+        world.flags.write_user_json(user_id, &mut out);
+        out.push_str(r#","userPowerCreeps":{},"roomEventLog":{},"transactions":{"incoming":[],"outgoing":[]},"market":{"orders":{"my":{},"all":{"sell":{},"buy":{}}},"incomingTransactions":[],"outgoingTransactions":[]},"users":{"#);
         json::write_json_string(&mut out, user_id);
         out.push_str(r#":{"_id":"#);
         json::write_json_string(&mut out, user_id);
@@ -610,6 +580,23 @@ mod imp {
         json::write_json_string(&mut out, username);
         out.push_str(r#"}},"roomHistory":{}}"#);
         out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_bot_is_given_its_own_flags() {
+            let mut world = World::new(engine::policy::Policy::default());
+            world.flags.import("u1", "E1N1", "home~1~2~3~4");
+            world.flags.import("u2", "E1N1", "theirs~1~2~3~4");
+            let data = json::parse(&build_runtime_data_json(&world, "u1")).unwrap();
+            let flags = data.get("flags").and_then(|v| v.as_arr()).unwrap();
+            assert_eq!(flags.len(), 1);
+            assert_eq!(flags[0].get("room").and_then(|v| v.as_str()), Some("E1N1"));
+            assert_eq!(flags[0].get("data").and_then(|v| v.as_str()), Some("home~1~2~3~4"));
+        }
     }
 }
 

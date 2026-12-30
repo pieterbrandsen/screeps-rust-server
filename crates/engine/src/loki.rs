@@ -60,7 +60,7 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
                                     world.ids.reserve_imported(pid);
                                 }
                             }
-                            if let Some(u) = obj.get("user").and_then(Val::as_str) {
+                            if let Some(u) = crate::world::vision_owner(&obj) {
                                 world
                                     .index
                                     .presence
@@ -73,6 +73,7 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
                         }
                     }
                 }
+                "rooms.flags" => world.flags.import_records(data),
                 "users" => {
                     for uv in data {
                         let Some(uid) = uv.get("_id").and_then(|v| v.as_str()) else {
@@ -143,6 +144,8 @@ pub fn export_db_json(world: &World, path: &Path) -> Result<(), String> {
             out.push_str(d.json());
         }
     }
-    out.push_str("]}]}");
+    out.push_str(r#"]},{"name":"rooms.flags","data":"#);
+    world.flags.write_all_json(&mut out);
+    out.push_str("}]}");
     fs::write(path, out).map_err(|e| format!("write db.json: {e}"))
 }

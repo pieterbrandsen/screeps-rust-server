@@ -6,9 +6,11 @@
 
 use crate::doc::{Doc, DocRef, Val};
 use crate::hooks::{EngineHooks, ProcessorHooks};
+use crate::processor::room_orders::PlayerOrders;
 use crate::processor::room_tick::{process_room_m1, RoomIntents};
 use crate::runner::{make, RunJob, RunOutput};
-use crate::world::{Command, RoomSnapshot, World, WorldView};
+use crate::system::sanitize_intent;
+use crate::world::{vision_owner, Command, RoomSnapshot, World, WorldView};
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -95,6 +97,8 @@ impl TickEngine {
         // P2: Serial save, billing, and intent routing.
         let t_p2 = util::sys::thread_cpu_time_ns();
         let mut room_intents: HashMap<String, RoomIntents> = HashMap::new();
+        let mut room_orders: HashMap<String, Vec<(String, PlayerOrders)>> = HashMap::new();
+        let custom_intents = HashMap::new();
         let mut global_intents: Vec<(String, crate::intents::UserIntents)> = Vec::new();
         for out in &outputs {
             make::save_run(world, out);
@@ -120,16 +124,28 @@ impl TickEngine {
                     }
                 }
             }
-            // Route room-level intents.
-            for (room_name, r_map) in &out.intents.rooms {
-                let entry = room_intents
+            // Route room-level orders, each with the player who gave it.
+            for (room_name, by_name) in &out.intents.rooms {
+                if world.meta.index_of(room_name).is_none() {
+                    continue;
+                }
+                let mut orders: PlayerOrders = by_name
+                    .iter()
+                    .map(|(name, list)| {
+                        let clean = list.iter().map(|o| sanitize_intent(name, o, &custom_intents)).collect();
+                        (name.clone(), clean)
+                    })
+                    .collect();
+                world.flags.apply(&out.user_id, room_name, &orders);
+                orders.retain(|name, _| name != "createFlag" && name != "removeFlag");
+                // A room without objects can hold flags, but P3 has no snapshot of it to process.
+                if orders.is_empty() || !world.rooms.contains_key(room_name) {
+                    continue;
+                }
+                room_orders
                     .entry(room_name.clone())
                     .or_default()
-                    .entry("room".to_string())
-                    .or_default();
-                for (k, v) in r_map {
-                    entry.insert(k.clone(), v.clone());
-                }
+                    .push((out.user_id.clone(), orders));
                 if let Some(ridx) = world.meta.index_of(room_name) {
                     world.active.insert(ridx);
                 }
@@ -173,6 +189,7 @@ impl TickEngine {
         let terrain_ref = &world.terrain;
         let intents_ref = &room_intents;
         let hooks_ref = &self.processor_hooks;
+        let orders_ref = &room_orders;
         let empty_intents = RoomIntents::new();
 
         let p3_results = self.pool.map_dyn(active_rooms.len(), |i| {
@@ -185,6 +202,7 @@ impl TickEngine {
                 snap,
                 terrain,
                 r_intents,
+                orders_ref.get(rname).map_or(&[], Vec::as_slice),
                 &mut gcl_delta,
                 game_time,
                 hooks_ref,
@@ -223,7 +241,7 @@ impl TickEngine {
                 if ins.data.get("room").is_none() {
                     ins.data.set(crate::atom!("room"), Val::str(room_name.as_str()));
                 }
-                if let Some(u) = ins.data.get("user").and_then(Val::as_str) {
+                if let Some(u) = vision_owner(&ins.data) {
                     new_presence.push((u.to_string(), room_name.clone()));
                 }
                 world

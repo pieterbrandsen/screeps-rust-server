@@ -18,6 +18,7 @@ use crate::doc::{Atom, Doc, DocRef, Obj, Val};
 use crate::hooks::ProcessorHooks;
 use crate::live::{to_number, truthy, Node, RoomObjects, V};
 use crate::processor::movement::Movement;
+use crate::processor::room_orders::{add_energy, process_room_orders, PlayerOrders};
 use crate::processor::{RoomCrash, RoomOutcome};
 use crate::world::{RoomSnapshot, RoomTerrain};
 use std::collections::HashMap;
@@ -49,11 +50,12 @@ pub fn process_room_m1(
     prev: &Arc<RoomSnapshot>,
     terrain: &RoomTerrain,
     intents: &RoomIntents,
+    orders: &[(String, PlayerOrders)],
     user_gcl_delta: &mut HashMap<String, f64>,
     game_time: u64,
     hooks: &ProcessorHooks,
 ) -> P3RoomResult {
-    match process_room_inner(prev, terrain, intents, user_gcl_delta, game_time, hooks) {
+    match process_room_inner(prev, terrain, intents, orders, user_gcl_delta, game_time, hooks) {
         Ok(res) => res,
         Err(msg) => P3RoomResult {
             outcome: RoomOutcome {
@@ -79,11 +81,12 @@ fn process_room_inner(
     prev: &Arc<RoomSnapshot>,
     terrain: &RoomTerrain,
     intents: &RoomIntents,
+    orders: &[(String, PlayerOrders)],
     user_gcl_delta: &mut HashMap<String, f64>,
     game_time: u64,
     hooks: &ProcessorHooks,
 ) -> Result<P3RoomResult, String> {
-    let room_objects = RoomObjects::from_docs(prev.objects.iter().cloned());
+    let mut room_objects = RoomObjects::from_docs(prev.objects.iter().cloned());
     let mut bulk = Bulk::new();
     let mut movement = Movement::new();
     let mut notifications: Vec<(String, String)> = Vec::new();
@@ -126,33 +129,19 @@ fn process_room_inner(
         }
     }
 
-    // 2. Process room-level intents (createConstructionSite, removeConstructionSite, destroyStructure).
-    if let Some(ri) = intents.get("room") {
-        if let Some(sites) = ri.get("createConstructionSite") {
-            if handle_create_site(&room_objects, terrain, &mut bulk, sites, &prev.name)? {
-                mutated_in_place = true;
-            }
-        }
-        if let Some(rm_site) = ri.get("removeConstructionSite") {
-            if let Some(id) = rm_site.get("id").and_then(Val::as_str) {
-                if let Some(obj) = room_objects.get(id) {
-                    if obj.get("type").as_str() == Some("constructionSite") {
-                        bulk.remove(Target::Obj(obj));
-                        mutated_in_place = true;
-                    }
-                }
-            }
-        }
-        if let Some(ds) = ri.get("destroyStructure") {
-            if let Some(id) = ds.get("id").and_then(Val::as_str) {
-                if let Some(obj) = room_objects.get(id) {
-                    if obj.get("type").as_str() != Some("controller") {
-                        bulk.remove(Target::Obj(obj));
-                        mutated_in_place = true;
-                    }
-                }
-            }
-        }
+    // 2. Process room-level orders (construction sites and structures; flags are done in P2).
+    let destroyed = process_room_orders(
+        orders,
+        &room_objects,
+        terrain,
+        controller_node.clone(),
+        &prev.name,
+        game_time,
+        &mut bulk,
+    )?;
+    // Nothing may withdraw from, fill or spawn at a structure that is already a ruin.
+    for id in &destroyed {
+        room_objects.remove(id);
     }
 
     // 3. Process object intents in JS key order.
@@ -612,7 +601,20 @@ fn process_room_inner(
                 }
             }
             "energy" => tick_energy(&obj, &mut bulk)?,
-            "tombstone" | "ruin" => {
+            "ruin" => {
+                let decay = to_number(&obj.get("decayTime"));
+                if !decay.is_finite() || game_time as f64 >= decay - 1.0 {
+                    if let V::Obj(store) = obj.get("store") {
+                        for res in store.keys() {
+                            let amount = to_number(&store.get(res.as_str()));
+                            let (x, y) = obj_pos(&obj);
+                            add_energy(&room_objects, &prev.name, x, y, amount, res.as_str(), &mut bulk)?;
+                        }
+                    }
+                    bulk.remove(Target::Obj(obj.clone()));
+                }
+            }
+            "tombstone" => {
                 if to_number(&obj.get("deathTime")) <= game_time as f64 {
                     bulk.remove(Target::Obj(obj.clone()));
                 }
@@ -795,7 +797,7 @@ fn count_body_parts(obj: &Rc<Node>, part_type: &str) -> f64 {
     count
 }
 
-fn store_used(obj: &Rc<Node>) -> f64 {
+pub(crate) fn store_used(obj: &Rc<Node>) -> f64 {
     let mut sum = 0.0;
     if let V::Obj(s) = obj.get("store") {
         for k in s.keys() {
@@ -1141,6 +1143,7 @@ fn handle_build(
                 );
             }
             "spawn" => {
+                new_struct.set(atom!("name"), site.get("name"));
                 new_struct.set(atom!("hits"), V::Num(SPAWN_HITS));
                 new_struct.set(atom!("hitsMax"), V::Num(SPAWN_HITS));
                 let s = V::empty_obj();
@@ -1202,37 +1205,6 @@ fn handle_repair(
     );
     bulk.update(Target::Obj(target.clone()), &tp)
         .map_err(|e| e.to_string())?;
-    Ok(true)
-}
-
-fn handle_create_site(
-    _room_objects: &RoomObjects,
-    terrain: &RoomTerrain,
-    bulk: &mut Bulk,
-    intent: &Obj,
-    room: &str,
-) -> Result<bool, String> {
-    let x = intent.get("x").and_then(Val::as_f64).unwrap_or(-1.0) as i32;
-    let y = intent.get("y").and_then(Val::as_f64).unwrap_or(-1.0) as i32;
-    let st = intent.get("structureType").and_then(Val::as_str).unwrap_or("");
-    if !(1..49).contains(&x) || !(1..49).contains(&y) {
-        return Ok(false);
-    }
-    let Some(cost) = construction_cost(st) else {
-        return Ok(false);
-    };
-    if st != "road" && (terrain.at(x as usize, y as usize) & TERRAIN_MASK_WALL) != 0 {
-        return Ok(false);
-    }
-    let site = V::empty_obj();
-    site.set(atom!("type"), V::str("constructionSite"));
-    site.set(atom!("room"), V::str(room));
-    site.set(atom!("x"), V::Num(x as f64));
-    site.set(atom!("y"), V::Num(y as f64));
-    site.set(atom!("structureType"), V::str(st));
-    site.set(atom!("progress"), V::Num(0.0));
-    site.set(atom!("progressTotal"), V::Num(cost));
-    bulk.insert(&site, None);
     Ok(true)
 }
 
@@ -1580,7 +1552,7 @@ fn spawn_tombstone(creep: &Rc<Node>, bulk: &mut Bulk, game_time: u64) {
     bulk.insert(&tomb, None);
 }
 
-fn create_energy(room: &str, x: i32, y: i32, amount: f64, res: &str, bulk: &mut Bulk) {
+pub(crate) fn create_energy(room: &str, x: i32, y: i32, amount: f64, res: &str, bulk: &mut Bulk) {
     if amount <= 0.0 {
         return;
     }

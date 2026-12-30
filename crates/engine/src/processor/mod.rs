@@ -6,6 +6,7 @@ pub mod combat;
 pub mod global;
 pub mod market;
 pub mod movement;
+pub mod room_orders;
 pub mod room_tick;
 pub mod structures;
 

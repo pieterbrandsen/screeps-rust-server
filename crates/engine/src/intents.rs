@@ -8,8 +8,9 @@ use std::collections::HashMap;
 pub struct UserIntents {
     /// Object-level intents keyed by `object_id -> intent_name -> payload`.
     pub objects: HashMap<String, HashMap<String, Obj>>,
-    /// Room-level intents keyed by `room_name -> intent_name -> payload`.
-    pub rooms: HashMap<String, HashMap<String, Obj>>,
+    /// Room-level intents keyed by `room_name -> intent_name -> payloads`; a bot may give the
+    /// same order several times in one tick.
+    pub rooms: HashMap<String, HashMap<String, Vec<Obj>>>,
     /// Global intents (market, power creeps, etc.).
     pub global: HashMap<String, Obj>,
     /// Notifications requested via `Game.notify`.
@@ -32,7 +33,7 @@ impl UserIntents {
             }
         }
         for intents in self.rooms.values() {
-            count += intents.len();
+            count += intents.values().map(Vec::len).sum::<usize>();
         }
         count += self.global.len();
         count
