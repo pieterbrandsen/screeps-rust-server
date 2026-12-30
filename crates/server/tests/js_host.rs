@@ -421,6 +421,15 @@ fn inter_shard_memory_nobody_wrote_reads_as_null() {
 }
 
 #[test]
+fn inter_shard_memory_can_be_written_every_tick() {
+    let mut g = Game::new(&[("alice", "module.exports.loop = () => InterShardMemory.setLocal((InterShardMemory.getLocal() || '') + 'x');")]);
+    for _ in 0..3 {
+        g.tick();
+    }
+    assert_eq!(g.world.users["alice"].inter_shard_memory.to_utf8_lossy(), "xxx");
+}
+
+#[test]
 fn a_bot_can_ask_whether_a_room_is_open() {
     let code = "module.exports.loop = () => console.log(['E1N1', 'E2N1', 'E3N1'].map(r => Game.map.getRoomStatus(r).status));";
     let mut g = Game::new(&[("alice", code), ("bob", ""), ("carol", "")]);
