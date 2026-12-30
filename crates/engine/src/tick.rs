@@ -477,9 +477,10 @@ impl TickEngine {
             let mut docs: Vec<DocRef> = res.surviving_docs;
             let mut elsewhere: HashMap<String, Vec<DocRef>> = HashMap::new();
             let mut changes: Vec<(String, Option<DocRef>)> = Vec::new();
-            // The official server saves a new object after it recorded the room, so the next tick shows it first.
-            let mut born: Vec<LateChange> = Vec::new();
-            let before_births = (!res.pending_inserts.is_empty()).then(|| docs.clone());
+            // The official server saves most new objects after it recorded the room, so the next tick shows them first.
+            let mut late: Vec<LateChange> = Vec::new();
+            let has_late = !res.pending_inserts.is_empty() || !res.shown_once_more.is_empty();
+            let mut shown = has_late.then(|| docs.clone());
             for mut ins in res.pending_inserts {
                 let id = world.ids.next_id();
                 let seq = world.ids.next_seq();
@@ -494,7 +495,12 @@ impl TickEngine {
                     continue;
                 }
                 world.index.object_room.insert(id.to_string(), room);
-                born.push((room_name.clone(), id.to_string(), Some(doc.clone())));
+                if ins.is_shown_now {
+                    changes.push((id.to_string(), Some(doc.clone())));
+                    shown.iter_mut().for_each(|docs| docs.push(doc.clone()));
+                } else {
+                    late.push((room_name.clone(), id.to_string(), Some(doc.clone())));
+                }
                 docs.push(doc);
             }
             for d in &res.outcome.updated_docs {
@@ -507,17 +513,25 @@ impl TickEngine {
                 }
                 changes.push((id.to_string(), Some(d.clone())));
             }
-            changes.extend(res.outcome.removed_ids.iter().map(|id| (id.clone(), None)));
-            self.record_history(world, &room_name, game_time, changes);
-            if let Some(objects) = before_births {
+            for id in &res.outcome.removed_ids {
+                if res.shown_once_more.contains(id) {
+                    late.push((room_name.clone(), id.clone(), None));
+                } else {
+                    changes.push((id.clone(), None));
+                }
+            }
+            if shown.is_some() {
                 self.start_history(world, &room_name, game_time);
+            }
+            self.record_history(world, &room_name, game_time, changes);
+            if let Some(objects) = shown {
                 world.rooms_before.insert(room_name.clone(), objects);
             }
             let mut snap = RoomSnapshot::new(room_name, docs);
             snap.last_active = game_time;
             snap.event_log = res.event_log;
             world.install_room(Arc::new(snap));
-            self.record_late(world, game_time + 1, born);
+            self.record_late(world, game_time + 1, late);
             if let Some(room) = quiet_room {
                 world.settle_room(&room);
             }

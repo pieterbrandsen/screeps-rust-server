@@ -502,35 +502,52 @@ fn the_history_shows_what_the_game_made_from_the_next_tick_on() {
 }
 
 #[test]
-fn a_piece_of_history_that_begins_with_a_birth_has_the_other_changes_of_the_tick_before() {
-    let builder = format!(
-        r#"{{"_id":"b","type":"creep","name":"b","user":"owner","room":"{ROOM}","x":25,"y":25,"hits":100,"hitsMax":100,"fatigue":0,
-        "ageTime":90000,"store":{{"energy":50}},"storeCapacity":50,"body":[{{"type":"carry","hits":100}}]}}"#
-    );
-    let mut w = world(2, &[&builder]);
-    let pieces: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-    let kept = pieces.clone();
-    let mut engine = TickEngine::new(1, None);
-    engine.history_chunk_size = 1;
-    engine.engine_hooks.history_buffered = Some(Arc::new(move |piece| kept.lock().unwrap().push(piece.to_json())));
-    for tick in 1..=3 {
-        let mut intents = UserIntents::new();
-        if tick == 1 {
-            intents.objects.of("b").insert("drop".into(), obj(r#"{"resourceType":"energy","amount":50}"#));
-        }
-        engine.step(&mut w, Vec::new(), |_, job| RunOutput {
-            user_id: job.user_id.clone(),
-            intents: if job.user_id == "owner" { intents.clone() } else { UserIntents::new() },
-            ..Default::default()
-        });
-    }
-    engine.flush_history(&w);
-    let pieces = pieces.lock().unwrap();
-    let held = |tick: usize| {
-        let piece = json::parse(&pieces[tick - 1]).unwrap();
-        let room = piece.get("ticks").unwrap().get(&tick.to_string()).unwrap().clone();
-        let piles = room.as_obj().unwrap().iter().filter(|(_, o)| o.get("type").and_then(|t| t.as_str()) == Some("energy")).count();
-        (room.get("b").unwrap().get("store").unwrap().get("energy").and_then(|e| e.as_f64()), piles)
+fn the_history_shows_piles_at_once_and_the_dead_until_their_tombstone() {
+    let creep = |id: &str, x: u8, ends: u64| {
+        format!(
+            r#"{{"_id":"{id}","type":"creep","name":"{id}","user":"owner","room":"{ROOM}","x":{x},"y":25,"hits":100,"hitsMax":100,"fatigue":0,
+            "ageTime":{ends},"store":{{"energy":50}},"storeCapacity":50,"body":[{{"type":"carry","hits":100}}]}}"#
+        )
     };
-    assert_eq!((held(1), held(2)), ((Some(0.0), 0), (Some(0.0), 1)));
+    // Pieces of one tick, so that each begins right after the tick in which something came or went.
+    for size in [1, 100] {
+        let mut w = world(2, &[&creep("b", 25, 90000), &creep("old", 30, 3)]);
+        let pieces: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let kept = pieces.clone();
+        let mut engine = TickEngine::new(1, None);
+        engine.history_chunk_size = size;
+        engine.engine_hooks.history_buffered = Some(Arc::new(move |piece| kept.lock().unwrap().push(piece.to_json())));
+        for tick in 1..=4 {
+            let mut intents = UserIntents::new();
+            if tick == 1 {
+                intents.objects.of("b").insert("drop".into(), obj(r#"{"resourceType":"energy","amount":50}"#));
+            }
+            engine.step(&mut w, Vec::new(), |_, job| RunOutput {
+                user_id: job.user_id.clone(),
+                intents: if job.user_id == "owner" { intents.clone() } else { UserIntents::new() },
+                ..Default::default()
+            });
+        }
+        engine.flush_history(&w);
+        // Every tick as a client shows it: the whole room first, then what changed.
+        let mut told = Vec::new();
+        for piece in pieces.lock().unwrap().iter() {
+            let piece = json::parse(piece).unwrap();
+            let mut there: std::collections::BTreeMap<String, String> = Default::default();
+            for (tick, objects) in piece.get("ticks").and_then(|t| t.as_obj()).unwrap() {
+                for (id, o) in objects.as_obj().unwrap() {
+                    if o.as_obj().is_none() {
+                        there.remove(id);
+                    } else if let Some(kind) = o.get("type").and_then(|t| t.as_str()) {
+                        there.insert(id.clone(), if kind == "creep" { id.clone() } else { kind.to_string() });
+                    }
+                }
+                let mut names: Vec<&str> = there.values().map(String::as_str).filter(|n| *n != "controller").collect();
+                names.sort();
+                told.push(format!("{tick}: {}", names.join(" ")));
+            }
+        }
+        told.retain(|line| line.starts_with(['1', '2', '3']));
+        assert_eq!(told, ["1: b energy old", "2: b energy old", "3: b energy tombstone"], "pieces of {size}");
+    }
 }

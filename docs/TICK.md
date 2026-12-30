@@ -80,7 +80,8 @@ Each active room is worked out by itself from its own state of the last tick.
 
 New objects get their id and their place in the order here, on one thread, because ids must not depend on timing. Changed
 rooms replace the old ones (`crates/engine/src/world.rs::install_room`), and the changes go into the room history
-(`crates/engine/src/tick.rs::record_history`). A new object goes into the history of the next tick, as on the official server.
+(`crates/engine/src/tick.rs::record_history`). As on the official server, a new
+object goes into the history of the next tick, except a pile, and what dies on its own turn leaves it then too.
 
 ## P5: global
 
