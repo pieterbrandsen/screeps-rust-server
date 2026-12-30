@@ -54,9 +54,10 @@ mod imp {
     use std::sync::Arc;
     use util::json;
 
-    // Thread-local pathfinder workspace & terrain shared by native callback during a tick.
+    // Thread-local pathfinder workspace, goal buffer & terrain shared by native callback during a tick.
     thread_local! {
         static TL_PF: RefCell<PathFinder> = RefCell::new(PathFinder::new());
+        static TL_GOALS: RefCell<Vec<Goal>> = RefCell::new(Vec::with_capacity(16));
         static TL_TERRAIN: RefCell<Arc<PfTerrain>> = RefCell::new(Arc::new(PfTerrain::new()));
     }
 
@@ -151,7 +152,11 @@ mod imp {
         let oy = args.get(1).uint32_value(scope).unwrap_or(0);
         let origin = WorldPos::new(ox, oy);
 
-        let mut goals = Vec::new();
+        let mut goals = TL_GOALS.with(|g| {
+            let mut v = g.borrow_mut();
+            v.clear();
+            std::mem::take(&mut *v)
+        });
         if let Ok(arr) = v8::Local::<v8::Array>::try_from(args.get(2)) {
             let k_range = v8::String::new(scope, "range").unwrap();
             let k_pos = v8::String::new(scope, "pos").unwrap();
@@ -220,7 +225,8 @@ mod imp {
                     }
                     if let Ok(u8a) = v8::Local::<v8::Uint8Array>::try_from(ret) {
                         if u8a.byte_length() == 2500 {
-                            let mut buf = vec![0u8; 2500];
+                            let mut buf = Vec::with_capacity(2500);
+                            unsafe { buf.set_len(2500); }
                             u8a.copy_contents(&mut buf);
                             return Ok(RoomCbResult::CostMatrix(buf));
                         }
@@ -233,6 +239,8 @@ mod imp {
                 pf.search(&terrain, origin, &goals, opts, none_cb.take(), || false)
             }
         });
+        goals.clear();
+        TL_GOALS.with(|g| *g.borrow_mut() = goals);
 
         match search_res {
             Ok(res) => {
@@ -469,7 +477,10 @@ mod imp {
                     stats.error = Some("missing __krebs_run_tick".into());
                     break 'run;
                 };
-                let arg = v8::String::new(tc, &data_json).unwrap().into();
+                let arg_str = v8::String::new(tc, &data_json).unwrap();
+                let arg = v8::json::parse(tc, arg_str)
+                    .map(|v| v.into())
+                    .unwrap_or_else(|| arg_str.into());
                 let Some(ret) = run_fn.call(tc, g.into(), &[arg]) else {
                     stats.error = Some(tc_err(tc, "run_tick"));
                     break 'run;

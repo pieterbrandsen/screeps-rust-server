@@ -381,9 +381,9 @@ globalThis.__krebs_set_code = function(modulesObj, ts) {
     _userCodeTs = ts;
 };
 
-globalThis.__krebs_run_tick = function(dataJson) {
+globalThis.__krebs_run_tick = function(dataInput) {
     const t0 = __krebs_cpu_ns();
-    const data = _origJsonParse(dataJson);
+    const data = typeof dataInput === 'string' ? _origJsonParse(dataInput) : dataInput;
     const tParse = __krebs_cpu_ns();
 
     data.userCode = _userCode;
