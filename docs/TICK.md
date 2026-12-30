@@ -20,8 +20,12 @@ result does not depend on which worker was first: the same seed and the same bot
 
 ## P0: commands
 
-`crates/engine/src/tick.rs::step` takes the commands that came in since the last tick (pause, resume, tick rate). When the
-game is paused the tick ends here.
+Before the tick, `serve` lets waiting requests go first (`crates/server/src/shared.rs::lock_for_tick`), for at most 5 ms.
+A paused game does not get to the tick, unless the console asked for a number of ticks with `system.runTicks`. The rules of
+the lane then set each player's CPU (`crates/server/src/lane_rules.rs::before_tick`).
+
+`crates/engine/src/tick.rs::step` starts the room history afresh when somebody moved the clock, and adds what changed between
+two ticks from outside, such as a flag or an object that the console wrote, to the history of this tick.
 
 ## P1: bots
 
@@ -38,6 +42,10 @@ game is paused the tick ends here.
 | Send it through a pipe and wait | `crates/runtime/src/js_host.rs::run` |
 | Parse it, build `Game`, run the loop, write `Memory` and the orders as text | `__krebs_run_tick` in `tools/bundle-api.js` |
 | Read the orders back | `crates/runtime/src/v8_host.rs::read_run` |
+
+What came from outside since the bot's last tick goes along: console commands, and `Memory` or segments that the console or
+the API replaced. The commands run after the loop, each one time, and their answers come back with the orders. A bot that calls
+`Game.cpu.halt()` loses that tick and starts afresh in the next.
 
 The text of an object is made once and kept with the object (`crates/engine/src/doc.rs::json`), so only what changed is
 written again. The bot still parses all of it.
