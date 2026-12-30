@@ -511,7 +511,8 @@ globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
         get: { value: () => data.userMemory.data },
         set: { value: (v) => { if (typeof v !== 'string') throw new Error('Raw memory value is not a string'); if (v.length > MEMORY_LIMIT) throw new Error('Raw memory length exceeded 2 MB limit'); if (rawMemory._parsed) delete rawMemory._parsed; data.userMemory.data = v; } },
         segments: { value: _visibleSegments() },
-        interShardSegment: { value: _interShard, writable: true },
+        // The older name of the same text: whichever of the two was written last counts.
+        interShardSegment: { get: () => _interShard, set: (v) => { _interShard = v || ''; } },
         setActiveSegments: { value: _setActiveSegments },
         setPublicSegments: { value: _noop },
         setDefaultPublicSegment: { value: _noop },
@@ -553,7 +554,6 @@ globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
     } catch (e) {
         errStr = errStr || String((e && e.stack) || e);
     }
-    _interShard = rawMemory.interShardSegment || _interShard || '';
     const msgs = _fakeConsole.getMessages(data.user._id) || [];
     const out = {
         intents: intents.list,
