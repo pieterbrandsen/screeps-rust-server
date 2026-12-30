@@ -114,6 +114,8 @@ fn process_room_inner(
     let keys = room_objects.keys_snapshot();
 
     // 1. Pre-save `_oldFatigue` and clear ephemeral actionLog.
+    let mut action_logs: HashMap<String, V> = HashMap::new();
+
     for k in &keys {
         if let Some(obj) = room_objects.get(k.as_str()) {
             let t_v = obj.get("type");
@@ -122,6 +124,12 @@ fn process_room_inner(
                 let f = to_number(&obj.get("fatigue"));
                 obj.set(atom!("_oldFatigue"), V::Num(if f.is_finite() { f } else { 0.0 }));
                 obj.set(atom!("_fatigue"), V::Num(if f.is_finite() { f } else { 0.0 }));
+            }
+            if truthy(&obj.get("actionLog")) {
+                let p = V::empty_obj();
+                p.set(atom!("actionLog"), V::Null);
+                let _ = bulk.update(Target::Obj(obj.clone()), &p);
+                mutated_in_place = true;
             }
         }
     }
@@ -183,14 +191,14 @@ fn process_room_inner(
                 if let Some(say) = oi.get("say") {
                     let msg = say.get("message").and_then(Val::as_str).unwrap_or("");
                     let is_pub = say.get("isPublic").and_then(Val::as_bool).unwrap_or(false);
-                    let al = V::empty_obj();
+                    let al = action_logs
+                        .entry(obj_id.clone())
+                        .or_insert_with(V::empty_obj);
                     let s = V::empty_obj();
                     s.set(atom!("message"), V::str(msg));
                     s.set(atom!("isPublic"), V::Bool(is_pub));
                     al.set(atom!("say"), s);
-                    let p = V::empty_obj();
-                    p.set(atom!("actionLog"), al);
-                    bulk.update(Target::Obj(obj.clone()), &p).map_err(|e| e.to_string())?;
+                    mutated_in_place = true;
                 }
                 // suicide
                 if oi.contains_key("suicide") {
@@ -203,6 +211,8 @@ fn process_room_inner(
                     if let Some(tid) = hv.get("id").and_then(Val::as_str) {
                         if let Some(target) = room_objects.get(tid) {
                             if handle_harvest(&obj, &target, &mut bulk, game_time)? {
+                                let (tx, ty) = obj_pos(&target);
+                                record_action_xy(&mut action_logs, &obj_id, "harvest", tx, ty);
                                 mutated_in_place = true;
                             }
                         }
@@ -218,8 +228,15 @@ fn process_room_inner(
                                 .unwrap_or("energy");
                             let amt = tr.get("amount").and_then(Val::as_f64).unwrap_or(0.0);
                             if let Some(moved) = handle_transfer(&obj, &target, res, amt, &mut bulk)? {
+                                let action = if res == "energy" {
+                                    "transferEnergy"
+                                } else {
+                                    "transfer"
+                                };
+                                let (tx, ty) = obj_pos(&target);
+                                record_action_xy(&mut action_logs, &obj_id, action, tx, ty);
                                 if let Some(cb) = &hooks.actionlog_amounts {
-                                    cb(&prev.name, &obj_id, "transferEnergy", moved);
+                                    cb(&prev.name, &obj_id, action, moved);
                                 }
                                 mutated_in_place = true;
                             }
@@ -236,6 +253,8 @@ fn process_room_inner(
                                 .unwrap_or("energy");
                             let amt = wd.get("amount").and_then(Val::as_f64).unwrap_or(0.0);
                             if let Some(moved) = handle_withdraw(&obj, &target, res, amt, &mut bulk)? {
+                                let (tx, ty) = obj_pos(&target);
+                                record_action_xy(&mut action_logs, &obj_id, "withdraw", tx, ty);
                                 if let Some(cb) = &hooks.actionlog_amounts {
                                     cb(&prev.name, &obj_id, "withdraw", moved);
                                 }
@@ -249,6 +268,8 @@ fn process_room_inner(
                     if let Some(tid) = pu.get("id").and_then(Val::as_str) {
                         if let Some(target) = room_objects.get(tid) {
                             if let Some(moved) = handle_pickup(&obj, &target, &mut bulk)? {
+                                let (tx, ty) = obj_pos(&target);
+                                record_action_xy(&mut action_logs, &obj_id, "pickup", tx, ty);
                                 if let Some(cb) = &hooks.actionlog_amounts {
                                     cb(&prev.name, &obj_id, "pickup", moved);
                                 }
@@ -265,6 +286,8 @@ fn process_room_inner(
                         .unwrap_or("energy");
                     let amt = dr.get("amount").and_then(Val::as_f64).unwrap_or(0.0);
                     if let Some(dropped) = handle_drop(&obj, res, amt, &prev.name, &mut bulk)? {
+                        let (cx, cy) = obj_pos(&obj);
+                        record_action_xy(&mut action_logs, &obj_id, "drop", cx, cy);
                         if let Some(cb) = &hooks.actionlog_amounts {
                             cb(&prev.name, &obj_id, "drop", dropped);
                         }
@@ -278,6 +301,8 @@ fn process_room_inner(
                             if let Some((owner, amt)) =
                                 handle_upgrade(&obj, &target, &mut bulk, game_time)?
                             {
+                                let (tx, ty) = obj_pos(&target);
+                                record_action_xy(&mut action_logs, &obj_id, "upgradeController", tx, ty);
                                 *user_gcl_delta.entry(owner).or_insert(0.0) += amt;
                                 mutated_in_place = true;
                             }
@@ -289,6 +314,8 @@ fn process_room_inner(
                     if let Some(tid) = bd.get("id").and_then(Val::as_str) {
                         if let Some(target) = room_objects.get(tid) {
                             if handle_build(&obj, &target, &mut bulk, controller_level, game_time)? {
+                                let (tx, ty) = obj_pos(&target);
+                                record_action_xy(&mut action_logs, &obj_id, "build", tx, ty);
                                 mutated_in_place = true;
                             }
                         }
@@ -299,6 +326,8 @@ fn process_room_inner(
                     if let Some(tid) = rp.get("id").and_then(Val::as_str) {
                         if let Some(target) = room_objects.get(tid) {
                             if handle_repair(&obj, &target, &mut bulk)? {
+                                let (tx, ty) = obj_pos(&target);
+                                record_action_xy(&mut action_logs, &obj_id, "repair", tx, ty);
                                 mutated_in_place = true;
                             }
                         }
@@ -326,6 +355,7 @@ fn process_room_inner(
                                         safe_mode_user,
                                         &mut bulk,
                                     );
+                                    record_action_xy(&mut action_logs, &obj_id, "attack", tx, ty);
                                     mutated_in_place = true;
                                 }
                             }
@@ -354,6 +384,7 @@ fn process_room_inner(
                                         safe_mode_user,
                                         &mut bulk,
                                     );
+                                    record_action_xy(&mut action_logs, &obj_id, "rangedAttack", tx, ty);
                                     mutated_in_place = true;
                                 }
                             }
@@ -374,6 +405,7 @@ fn process_room_inner(
                                 );
                                 let cur = to_number(&target.get("_healToApply")).max(0.0);
                                 target.set(atom!("_healToApply"), V::Num(cur + amt));
+                                record_action_xy(&mut action_logs, &obj_id, "heal", tx, ty);
                                 mutated_in_place = true;
                             }
                         }
@@ -392,6 +424,7 @@ fn process_room_inner(
                                 );
                                 let cur = to_number(&target.get("_healToApply")).max(0.0);
                                 target.set(atom!("_healToApply"), V::Num(cur + amt));
+                                record_action_xy(&mut action_logs, &obj_id, "rangedHeal", tx, ty);
                                 mutated_in_place = true;
                             }
                         }
@@ -414,6 +447,7 @@ fn process_room_inner(
                                     sign.set(atom!("time"), V::Num(game_time as f64));
                                     p.set(atom!("sign"), sign);
                                     bulk.update(Target::Obj(target), &p).map_err(|e| e.to_string())?;
+                                    record_action_xy(&mut action_logs, &obj_id, "signController", tx, ty);
                                     mutated_in_place = true;
                                 }
                             }
@@ -441,6 +475,7 @@ fn process_room_inner(
                                     res.set(atom!("endTime"), V::Num(next_end));
                                     p.set(atom!("reservation"), res);
                                     bulk.update(Target::Obj(target), &p).map_err(|e| e.to_string())?;
+                                    record_action_xy(&mut action_logs, &obj_id, "reserveController", tx, ty);
                                     mutated_in_place = true;
                                 }
                             }
@@ -470,6 +505,7 @@ fn process_room_inner(
                                     );
                                     p.set(atom!("reservation"), V::Null);
                                     bulk.update(Target::Obj(target), &p).map_err(|e| e.to_string())?;
+                                    record_action_xy(&mut action_logs, &obj_id, "claimController", tx, ty);
                                     mutated_in_place = true;
                                 }
                             }
@@ -489,6 +525,8 @@ fn process_room_inner(
                                 safe_mode_user,
                                 &mut bulk,
                             ) {
+                                let (tx, ty) = obj_pos(&target);
+                                record_action_xy(&mut action_logs, &obj_id, "attack", tx, ty);
                                 mutated_in_place = true;
                             }
                         }
@@ -498,6 +536,8 @@ fn process_room_inner(
                     if let Some(tid) = hl.get("id").and_then(Val::as_str) {
                         if let Some(target) = room_objects.get(tid) {
                             if crate::processor::combat::tower_heal(&obj, &target, &mut bulk) {
+                                let (tx, ty) = obj_pos(&target);
+                                record_action_xy(&mut action_logs, &obj_id, "heal", tx, ty);
                                 mutated_in_place = true;
                             }
                         }
@@ -511,6 +551,8 @@ fn process_room_inner(
                         if let Some(target) = room_objects.get(tid) {
                             let amt = tr.get("amount").and_then(Val::as_f64).unwrap_or(LINK_CAPACITY);
                             if crate::processor::structures::link_transfer(&obj, &target, amt, &mut bulk) {
+                                let (tx, ty) = obj_pos(&target);
+                                record_action_xy(&mut action_logs, &obj_id, "transferEnergy", tx, ty);
                                 mutated_in_place = true;
                             }
                         }
@@ -521,6 +563,8 @@ fn process_room_inner(
             if let Some(oi) = obj_intents {
                 if oi.contains_key("processPower") {
                     if crate::processor::structures::power_spawn_process(&obj, &mut bulk) {
+                        let (px, py) = obj_pos(&obj);
+                        record_action_xy(&mut action_logs, &obj_id, "processPower", px, py);
                         mutated_in_place = true;
                     }
                 }
@@ -559,7 +603,7 @@ fn process_room_inner(
             let t_v = obj.get("type");
             let t = t_v.as_str().unwrap_or("");
             if t == "creep" || t == "powerCreep" {
-                movement.execute(
+                if let Some((mx, my)) = movement.execute(
                     &obj,
                     &room_objects,
                     terrain,
@@ -568,7 +612,10 @@ fn process_room_inner(
                     safe_mode_active,
                     game_time,
                     &mut |x, y, amt| stomped_energy.push((x, y, amt)),
-                );
+                ) {
+                    record_action_xy(&mut action_logs, k.as_str(), "move", mx, my);
+                    mutated_in_place = true;
+                }
             }
         }
     }
@@ -682,6 +729,16 @@ fn process_room_inner(
         }
     }
 
+    // 5b. Flush collected per-tick actionLog entries.
+    for (id, al) in action_logs {
+        if let Some(obj) = room_objects.get(id.as_str()) {
+            let p = V::empty_obj();
+            p.set(atom!("actionLog"), al);
+            bulk.update(Target::Obj(obj), &p)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
     // 6. Execute bulk ops and compute surviving docs + pending inserts + object-index deltas.
     let ops = bulk.execute();
     if ops.is_empty() && !mutated_in_place {
@@ -781,6 +838,22 @@ fn process_room_inner(
         surviving_docs,
         unchanged: false,
     })
+}
+
+fn record_action_xy(
+    action_logs: &mut HashMap<String, V>,
+    id: &str,
+    action: &str,
+    x: i32,
+    y: i32,
+) {
+    let al = action_logs
+        .entry(id.to_string())
+        .or_insert_with(V::empty_obj);
+    let pos = V::empty_obj();
+    pos.set(atom!("x"), V::Num(x as f64));
+    pos.set(atom!("y"), V::Num(y as f64));
+    al.set(Atom::new(action), pos);
 }
 
 fn count_body_parts(obj: &Rc<Node>, part_type: &str) -> f64 {
