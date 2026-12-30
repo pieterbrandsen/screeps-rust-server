@@ -110,7 +110,9 @@ fn env_set(g: &mut AppState, key: &str, value: &Json) -> Result<(), String> {
         }
         "mainLoopPaused" => {
             g.paused = !matches!(value, Json::Null | Json::Bool(false)) && number() != Some(0.0) && value.as_str() != Some("");
-            g.run_ticks = 0;
+            if !g.paused {
+                g.run_ticks = 0;
+            }
             // Kept in the world, so that a paused server is still paused after a restart.
             let paused = Val::str(if g.paused { "1" } else { "0" });
             g.world.custom_data.insert(env_key(key), paused);

@@ -189,9 +189,13 @@ fn a_paused_game_moves_only_by_the_ticks_asked_for_and_stays_paused_over_a_resta
     let before = tick(cli);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(tick(cli), before);
+    // Our lanes pause once more right after it, and still want their ticks.
+    say(cli, "system.setTickDuration(200)");
     say(cli, "system.runTicks(5)");
+    say(cli, "system.pauseSimulation()");
     eventually("five ticks", || tick(cli) >= before + 5);
-    std::thread::sleep(Duration::from_millis(300));
+    say(cli, "system.setTickDuration(1)");
+    std::thread::sleep(Duration::from_millis(500));
     assert_eq!(tick(cli), before + 5);
 
     // SIGTERM, as a container is stopped with.
