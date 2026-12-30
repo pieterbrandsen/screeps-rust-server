@@ -405,3 +405,21 @@ fn an_enemy_that_closes_in_a_spawn_is_crushed() {
     assert_eq!(born_at(&mut w, r#"{"name":"new","body":["move"],"directions":[8]}"#), (30.0, 30.0));
     assert_eq!(of_type(&w, "creep").len(), 2);
 }
+
+#[test]
+fn no_creep_is_born_on_a_controller_mineral_or_deposit() {
+    for kind in ["controller", "mineral", "deposit"] {
+        let thing = format!(r#"{{"_id":"o","type":"{kind}","room":"E1N1","x":30,"y":29,"decayTime":900000}}"#);
+        let mut w = world(2, &[SPAWN, &thing]);
+        assert_eq!(born_at(&mut w, r#"{"name":"new","body":["move"],"directions":[1,3]}"#), (31.0, 30.0), "{kind}");
+    }
+}
+
+/// The game API carries the official list, so a type missing here is told to bots and not kept to.
+#[test]
+fn the_list_of_obstacles_is_the_one_bots_read() {
+    let api = include_str!("../../runtime/js/api_bundle.js");
+    let list = api.split("OBSTACLE_OBJECT_TYPES: [").nth(1).unwrap().split(']').next().unwrap();
+    let official: Vec<&str> = list.split(',').map(|t| t.trim().trim_matches('"')).collect();
+    assert_eq!(engine::constants::OBSTACLE_OBJECT_TYPES, official);
+}
