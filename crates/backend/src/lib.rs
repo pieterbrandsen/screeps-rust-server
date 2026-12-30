@@ -5,6 +5,7 @@ pub mod auth;
 pub mod broadcaster;
 pub mod cli;
 pub mod http;
+pub mod map_png;
 pub mod routes;
 pub mod sockjs;
 pub mod ws;

@@ -89,7 +89,7 @@ A player's `runner_mode` decides. `crates/server/src/bots.rs::run` picks the run
 | `snapshot-drop` | Frees views of the world that nobody needs any more |
 | `http-accept`, and one per connection | API and sockets. They wait for the lock, so between ticks |
 
-At full speed there is no time between ticks, and API calls can wait for seconds. Give a server that people use a tick
+At full speed there is no time between ticks, and an API call waits for the tick that is running. Give a server that people use a tick
 rate.
 
 ## Rules that keep the game right
@@ -102,6 +102,23 @@ rate.
 - **Orders are checked** against the official list of fields (`crates/engine/src/system.rs::sanitize_intent`) before the engine
   sees them.
 
+## The console
+
+A command runs the official console code (`crates/runtime/js/cli`) in a V8 of its own, made for that command
+(`crates/runtime/src/cli_js.rs::run_console_command`). It reaches the server only through
+`crates/runtime/src/cli_js.rs::CliHost`, answered by `crates/server/src/cli_server.rs::Console`, which takes the lock for one call at a
+time, or from the reading to the writing of a change, so that no tick is undone. The console has a port of its own and is not
+on the port of the game:
+
+- **The database.** `storage.db.users`, `rooms.objects` and the rest are views of the world, made and written back by
+  `crates/engine/src/db.rs::docs` and `crates/engine/src/db.rs::write`. A field the world does not know is kept beside it and comes back
+  as it was written. Importing an official world goes the same way.
+- **The environment.** The clock, the pause, the pace, `Memory` and segments are the world's own values; other keys are kept
+  with the world.
+- **Calls** such as `bots.spawn` (scripts from `<data>/bots/<name>`), `system.runTicks`, `system.save` and `system.resetAllData`.
+
+Making strongholds, making and removing rooms and running one repeating job answer that they are not available yet.
+
 ## What outlives a restart
 
 All of it is in the `data` folder. Without one, everything is gone when the server stops.
@@ -109,7 +126,7 @@ All of it is in the `data` folder. Without one, everything is gone when the serv
 - **The world**, in `world.bin`, with the save before it as `world.bin.prev`. `serve` saves every `engine.saveSeconds` (60),
   on `system.save()` in the console, and when it stops. The tick only takes a cheap copy
   (`crates/engine/src/persist.rs::Checkpoint`); another thread writes it. A server that is killed loses what came after its last
-  save. With a saved world, `world.original` is not read again.
+  save. A pause and a pace set on the console are part of it. With a saved world, `world.original` is not read again.
 - When neither save can be read the server does not start, so that no new world is written over them.
 - **Room history**, in `room-history/<room>/<first tick>.json.gz` (`crates/modlist/src/builtins.rs::HistoryStore`), until it is
   `keepTicks` old. The first tick of a file shows the whole room and later ticks show what changed. It is read at
@@ -120,7 +137,8 @@ All of it is in the `data` folder. Without one, everything is gone when the serv
 
 `krebs serve --config krebs.json`, read by `crates/server/src/main.rs::load_krebs_config`: `http`, `cli`, `data`,
 `world.original` (a world from an official private server), `engine` (tick rate, history size, time between saves, jobs to leave out) and
-`runner` (threads, time limit, memory per bot, API bundle). `KREBS_V8_FLAGS` replaces the V8 settings of every bot.
+`runner` (threads, time limit, memory per bot, API bundle). `<data>/ucs.json` holds what our own lanes need: the shard's name,
+the folder of the browser client, history, and the rules in `crates/server/src/lane_rules.rs::LaneRules`. `KREBS_V8_FLAGS` replaces the V8 settings of every bot.
 
 ## Not finished
 

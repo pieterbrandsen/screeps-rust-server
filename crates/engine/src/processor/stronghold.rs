@@ -543,6 +543,7 @@ fn transfer(s: &mut Scope, core: &Thing, order: &Obj) {
     if amount > 0.0 {
         add_stored(&target, "energy", amount);
         s.log_at(core, "transferEnergy", &target);
+        s.moved_goods(core, &target, "energy", amount);
     }
 }
 
@@ -606,6 +607,8 @@ fn reserve(s: &mut Scope, core: &Thing, controller: &Thing) {
     reservation.set(atom!("user"), core.get("user"));
     put(&reservation, atom!("endTime"), ends);
     s.log_at(core, "reserveController", controller);
+    let amount = V::Num(INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE);
+    s.event(EVENT_RESERVE_CONTROLLER, core, &[("amount", amount)]);
 }
 
 fn attack(s: &mut Scope, core: &Thing, controller: &Thing) {
@@ -629,6 +632,7 @@ fn attack(s: &mut Scope, core: &Thing, controller: &Thing) {
         put(controller, atom!("_upgradeBlocked"), (s.time + CONTROLLER_ATTACK_BLOCKED_UPGRADE) as f64);
     }
     s.log_at(core, "reserveController", controller);
+    s.event(EVENT_ATTACK_CONTROLLER, core, &[]);
 }
 
 fn upgrade(s: &mut Scope, core: &Thing, controller: &Thing) {
@@ -652,6 +656,7 @@ fn upgrade(s: &mut Scope, core: &Thing, controller: &Thing) {
     }
     put(controller, atom!("downgradeTime"), ends);
     s.log_at(core, "upgradeController", controller);
+    s.event(EVENT_UPGRADE_CONTROLLER, core, &[("amount", V::Num(1.0)), ("energySpent", V::Num(0.0))]);
 }
 
 // ---- every tick, and the end ----

@@ -7,7 +7,8 @@
 
 use crate::bot_process::{read_message, read_run_message, start_message, write_message, Parts, ANSWER_LIMIT};
 use crate::v8_host::{build_runtime_data_json, read_run, BotStart, WorldFacts};
-use engine::runner::{RunJob, RunOutput};
+use engine::policy::{Compat, Policy};
+use engine::runner::{CodeBundle, CodeModule, RunInput, RunJob, RunOutput};
 use engine::world::World;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -42,6 +43,8 @@ pub struct JsHostConfig {
     /// The longest a tick may take on the clock. Generous, because a busy computer slows bots down.
     pub timeout: Duration,
     pub heap_limit_mb: usize,
+    /// The young part of V8's memory in megabytes, when it is not V8's own choice.
+    pub semi_space_mb: Option<usize>,
 }
 
 struct Bot {
@@ -120,6 +123,22 @@ impl JsHost {
         Self { config, facts: Mutex::new(None), bots: Mutex::new(HashMap::new()) }
     }
 
+    /// Starts and ends an empty bot, so that a server that can run no bot at all says so before it plays.
+    pub fn check(&self) -> Result<(), String> {
+        let world = World::new(Policy::new(1, Compat::Private));
+        let modules = HashMap::from([("main".to_string(), CodeModule::from(""))]);
+        let job = RunJob {
+            user_id: String::new(),
+            game_time: 0,
+            cpu_limit: 0,
+            cpu_bucket: 0,
+            runner_mode: String::new(),
+            code: Arc::new(CodeBundle { branch: String::new(), timestamp: 0, modules: modules.into() }),
+            input: RunInput { memory: JsStr::from_utf8("{}"), segments: HashMap::new(), inter_shard_memory: JsStr::from_utf8("") },
+        };
+        self.start(&job, Arc::new(WorldFacts::of(&world))).map(drop)
+    }
+
     /// Runs one player's tick. Whatever the bot does, this returns.
     pub fn run(&self, world: &World, job: &RunJob) -> RunOutput {
         let mut out = RunOutput {
@@ -136,6 +155,7 @@ impl JsHost {
             place.replace_code(job.code.timestamp);
         }
         if job.game_time < place.rests_until {
+            out.is_resting = true;
             return out;
         }
         let bot = match &mut place.bot {
@@ -144,6 +164,7 @@ impl JsHost {
                 Ok(bot) => empty.insert(bot),
                 Err(e) => {
                     out.console_error = Some(e);
+                    out.is_resting = true;
                     place.crashed(job.game_time);
                     return out;
                 }
@@ -173,6 +194,13 @@ impl JsHost {
             }
             Ok(run) => {
                 let (intents, stats) = read_run(run);
+                if stats.halted {
+                    // The game drops everything of such a tick, and the next one starts the bot afresh.
+                    place.bot = None;
+                    out.console_error = Some("CPU halted".into());
+                    return out;
+                }
+                out.console_results = stats.results;
                 out.console_error = stats.error.map(|e| e.chars().take(ERROR_CHARS).collect());
                 out.intents = intents;
                 out.memory = stats.memory;
@@ -213,6 +241,13 @@ impl JsHost {
         self.bots.lock().unwrap().retain(|id, _| world.users.contains_key(id));
     }
 
+    /// Ends a player's bot, which starts afresh in the next tick.
+    pub fn restart(&self, user: &str) {
+        if let Some(slot) = self.bots.lock().unwrap().remove(user) {
+            slot.lock().unwrap().bot = None;
+        }
+    }
+
     /// A player with an empty CPU bucket gets less time, so an endless loop soon costs little.
     fn tick_timeout(&self, job: &RunJob) -> Duration {
         let allowed_ms = (job.cpu_limit as i64 + job.cpu_bucket).clamp(20, TICK_LIMIT_MS);
@@ -240,7 +275,8 @@ impl JsHost {
             heap_limit_bytes: self.config.heap_limit_mb * 1024 * 1024,
         };
         // Nothing of the server's own surroundings goes along, only V8's settings.
-        let v8_flags = std::env::var_os("KREBS_V8_FLAGS").map(|flags| ("KREBS_V8_FLAGS", flags));
+        let chosen = self.config.semi_space_mb.map(|mb| crate::v8_host::flags_with_semi_space(mb).into());
+        let v8_flags = std::env::var_os("KREBS_V8_FLAGS").or(chosen).map(|flags| ("KREBS_V8_FLAGS", flags));
         let mut process = Command::new(&self.config.program)
             .arg("bot-process")
             .env_clear()

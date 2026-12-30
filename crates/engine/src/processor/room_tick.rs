@@ -37,6 +37,8 @@ pub struct P3RoomResult {
     pub surviving_docs: Vec<DocRef>,
     /// `true` if nothing in the room mutated (so P4 keeps `prev` `Arc<RoomSnapshot>` pointer-equal).
     pub unchanged: bool,
+    /// The room's event log of this tick, or nothing when nothing happened that belongs in it.
+    pub event_log: Option<Arc<str>>,
     /// Nothing happened: at most the action logs of the tick before were wiped.
     pub is_quiet: bool,
 }
@@ -55,6 +57,7 @@ fn untouched(prev: &RoomSnapshot, crash: Option<String>) -> P3RoomResult {
         pending_inserts: Vec::new(),
         surviving_docs: Vec::new(),
         unchanged: true,
+        event_log: None,
         is_quiet: true,
     }
 }
@@ -196,6 +199,11 @@ fn is_wiped(was: &Obj, now: &Obj) -> bool {
     was.len() == now.len() && was.iter().zip(now.iter()).all(is_same)
 }
 
+fn has_actions(o: &Obj) -> bool {
+    let actions = o.get("actionLog").and_then(Val::as_obj);
+    actions.is_some_and(|all| all.entries.iter().any(|(_, action)| !action.is_null()))
+}
+
 /// Compares every object with what it was. Untouched objects keep their document.
 fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
     let mut res = untouched(prev, None);
@@ -225,9 +233,13 @@ fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
         data.remove("_id");
         res.pending_inserts.push(PendingInsert { temp_id: i as u64 + 1, data });
     }
-    res.is_quiet &= res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
-    res.unchanged =
-        res.outcome.updated_docs.is_empty() && res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
+    res.event_log = (!s.events.is_empty()).then(|| format!("[{}]", s.events).into());
+    // What happened is told for one tick, so the room may not rest before that is wiped.
+    let is_told = res.event_log.is_some() || res.surviving_docs.iter().any(|doc| has_actions(&doc.obj));
+    res.is_quiet &= !is_told && res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
+    res.unchanged = !is_told
+        && prev.event_log.is_none()
+        && res.outcome.updated_docs.is_empty() && res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
     res
 }
 

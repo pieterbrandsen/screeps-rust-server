@@ -48,6 +48,8 @@ pub struct TickEngine {
     history_buffers: BTreeMap<(String, u64), HistoryChunk>,
     /// The first tick of which there is history.
     history_from: Option<u64>,
+    /// The tick that follows the last one, unless somebody moves the clock.
+    next_time: Option<u64>,
 }
 
 impl TickEngine {
@@ -63,6 +65,7 @@ impl TickEngine {
             history_chunk_size: 20,
             history_buffers: BTreeMap::new(),
             history_from: None,
+            next_time: None,
         }
     }
 
@@ -151,8 +154,16 @@ impl TickEngine {
             };
         }
 
+        // History that was under way ends where somebody moves the clock.
+        if self.next_time.replace(game_time + 1).is_some_and(|expected| expected != game_time) {
+            self.history_buffers.clear();
+            self.history_from = None;
+        }
         if self.engine_hooks.history_buffered.is_some() {
             self.history_from.get_or_insert(game_time);
+        }
+        for (room, id, object) in std::mem::take(&mut world.outside_changes) {
+            self.record_history(world, &room, game_time, vec![(id, object)]);
         }
 
         // P1: Parallel runner execution.
@@ -480,6 +491,7 @@ impl TickEngine {
             self.record_history(world, &room_name, game_time, changes);
             let mut snap = RoomSnapshot::new(room_name, docs);
             snap.last_active = game_time;
+            snap.event_log = res.event_log;
             world.install_room(Arc::new(snap));
             if let Some(room) = quiet_room {
                 world.settle_room(&room);
@@ -499,6 +511,7 @@ impl TickEngine {
             self.record_history(world, &room, game_time, changes);
             let mut snap = RoomSnapshot::new(room, prev.objects.iter().cloned().chain(new).collect());
             snap.last_active = prev.last_active;
+            snap.event_log = prev.event_log.clone();
             world.install_room(Arc::new(snap));
         }
 
@@ -1016,7 +1029,7 @@ mod tests {
         assert_eq!(flushed[0].0, "W0N0");
         assert_eq!(flushed[0].1, 0);
         let chunk_json = &flushed[0].2;
-        assert!(chunk_json.contains(r#""withdraw":{"x":10,"y":11}"#), "chunk={chunk_json}");
+        assert!(chunk_json.contains(r#""withdraw":{"x":10,"y":11,"amount":50,"resourceType":"energy","targetId":"#), "chunk={chunk_json}");
         assert!(chunk_json.contains(r#""move":{"x":11,"y":10}"#), "chunk={chunk_json}");
         // The first tick shows the whole room and the next one only what changed.
         let ticks = util::json::parse(chunk_json).unwrap().get("ticks").unwrap().clone();

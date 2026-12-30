@@ -34,7 +34,12 @@ use std::time::{Duration, Instant};
 
 mod bots;
 mod history_api;
+mod lane_rules;
 mod player_api;
+mod shared;
+mod tools_api;
+
+use shared::Shared;
 
 pub struct AppState {
     pub world: World,
@@ -42,12 +47,16 @@ pub struct AppState {
     pub broadcaster: Broadcaster,
     pub next_sub_id: u64,
     pub shards: Vec<String>,
-    pub cli_cfg: backend::cli::CliConfig,
-    pub client_dir: Option<String>,
+    pub client: tools_api::ClientFiles,
     pub world_original: Option<String>,
+    pub data_dir: Option<PathBuf>,
     pub pending_cmds: Vec<engine::world::Command>,
     pub tick_rate_ms: u64,
     pub paused: bool,
+    /// Ticks still to run while the game is paused.
+    pub run_ticks: u64,
+    pub history_chunk_size: u64,
+    pub rules: lane_rules::LaneRules,
     pub history: Arc<HistoryStore>,
 }
 
@@ -67,7 +76,8 @@ struct KrebsConfig {
     runner_threads: usize,
     bots: bots::BotsConfig,
     shard_name: Option<String>,
-    client_dir: Option<String>,
+    client: tools_api::ClientFiles,
+    rules: lane_rules::LaneRules,
 }
 
 impl Default for KrebsConfig {
@@ -86,7 +96,8 @@ impl Default for KrebsConfig {
             runner_threads: util::sys::physical_cores(),
             bots: bots::BotsConfig::default(),
             shard_name: None,
-            client_dir: None,
+            client: Default::default(),
+            rules: Default::default(),
         }
     }
 }
@@ -167,6 +178,9 @@ fn load_krebs_config(path: &std::path::Path) -> Result<KrebsConfig, String> {
         if let Some(ms) = runner.get("timeoutMs").and_then(|v| v.as_f64()) {
             cfg.bots.timeout_ms = ms.max(100.0) as u64;
         }
+        if let Some(mb) = runner.get("semiSpaceMb").and_then(|v| v.as_f64()) {
+            cfg.bots.semi_space_mb = Some(mb.max(1.0) as usize);
+        }
         if let Some(mb) = runner.get("heapMb").and_then(|v| v.as_f64()) {
             cfg.bots.heap_mb = mb.max(64.0) as usize;
         }
@@ -181,8 +195,12 @@ fn load_krebs_config(path: &std::path::Path) -> Result<KrebsConfig, String> {
                     cfg.shard_name = Some(sn.to_string());
                 }
                 if let Some(cd) = ucs.get("clientDir").and_then(|v| v.as_str()) {
-                    cfg.client_dir = Some(cd.to_string());
+                    cfg.client.dir = Some(cd.into());
                 }
+                cfg.client.policy = ucs.get("clientPolicy").and_then(|v| v.as_str()).map(String::from);
+                cfg.rules = lane_rules::LaneRules::read(&ucs);
+                cfg.rules.any_number_of_rooms |=
+                    std::path::Path::new(data_dir).join("continuous-room-capture.enabled").exists();
                 if let Some(hist) = ucs.get("history") {
                     if let Some(cs) = hist.get("chunkSize").and_then(|v| v.as_f64()) {
                         if cs >= 1.0 {
@@ -199,32 +217,6 @@ fn load_krebs_config(path: &std::path::Path) -> Result<KrebsConfig, String> {
         }
     }
     Ok(cfg)
-}
-
-use cli_server::eval_cli_command;
-
-fn serve_client_static(client_dir: &str, req_path: &str) -> Option<HttpResponse> {
-    if req_path.starts_with("/api/") || req_path.starts_with("/socket/") || req_path.starts_with("/assets/") {
-        return None;
-    }
-    let rel = req_path.trim_start_matches('/');
-    let rel = if rel.is_empty() { "index.html" } else { rel };
-    if rel.contains("..") || rel.contains('\\') {
-        return Some(HttpResponse::text(403, "text/plain", "forbidden"));
-    }
-    let full = std::path::Path::new(client_dir).join(rel);
-    let data = std::fs::read(&full).ok()?;
-    let ctype = match full.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "html" => "text/html; charset=utf-8",
-        "js" | "mjs" => "application/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "png" => "image/png",
-        "svg" => "image/svg+xml",
-        "wasm" => "application/wasm",
-        _ => "application/octet-stream",
-    };
-    Some(HttpResponse::text(200, ctype, data))
 }
 
 fn main() {
@@ -390,9 +382,6 @@ fn cmd_serve(args: &[String]) {
     let http_host = cfg.http_host.clone();
     let (w, h) = arg_val(args, "--world").map(parse_dims).unwrap_or((2, 2));
     let seed: u64 = arg_val(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
-    let tick_rate_ms: u64 = arg_val(args, "--tick-rate")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(cfg.tick_rate_ms);
     let max_ticks: Option<u64> = arg_val(args, "--ticks").and_then(|s| s.parse().ok());
     let shards = if arg_val(args, "--shards").is_some() {
         parse_shards(arg_val(args, "--shards"))
@@ -417,6 +406,14 @@ fn cmd_serve(args: &[String]) {
         new_world(cfg.world_original.as_deref(), (w, h), seed, cfg.runner_threads)
     };
     world.policy.disabled_cronjobs = cfg.disabled_cronjobs.clone();
+    lane_rules::at_start(&cfg.rules, &mut world, !is_saved);
+    let kept = |key: &str| world.custom_data.get(key).map(|v| v.as_str().map_or_else(|| v.as_f64().unwrap_or(0.0), |s| s.parse().unwrap_or(0.0)));
+    // A pause and a pace set on the console outlive a restart.
+    let paused = kept("env:mainLoopPaused").is_some_and(|p| p != 0.0);
+    let tick_rate_ms = arg_val(args, "--tick-rate")
+        .and_then(|s| s.parse().ok())
+        .or(kept("env:tickRate").map(|ms| ms as u64))
+        .unwrap_or(cfg.tick_rate_ms);
 
     let history_config = HistoryConfig { chunk_size: cfg.history_chunk_size, keep_ticks: cfg.history_keep_ticks };
     let history_store = Arc::new(match &data_dir {
@@ -437,18 +434,25 @@ fn cmd_serve(args: &[String]) {
 
     let cli_cfg = cfg.cli_cfg.clone();
     let start_cli_tcp = config_path.is_some();
-    let state = Arc::new(Mutex::new(AppState {
+    let mut broadcaster = Broadcaster::new();
+    if cfg.rules.any_number_of_rooms {
+        broadcaster.set_user_room_limit(usize::MAX);
+    }
+    let state = Arc::new(Shared::new(AppState {
         world,
         secret,
-        broadcaster: Broadcaster::new(),
+        broadcaster,
         next_sub_id: 1,
         shards,
-        cli_cfg: cli_cfg.clone(),
-        client_dir: cfg.client_dir.clone(),
+        client: cfg.client.clone(),
         world_original: cfg.world_original.clone(),
+        data_dir: data_dir.clone(),
         pending_cmds: Vec::new(),
         tick_rate_ms,
-        paused: false,
+        paused,
+        run_ticks: 0,
+        history_chunk_size: cfg.history_chunk_size,
+        rules: cfg.rules.clone(),
         history: history_store.clone(),
     }));
 
@@ -503,22 +507,34 @@ fn cmd_serve(args: &[String]) {
 
     while !util::sys::is_shutdown_requested() {
         let t0 = Instant::now();
-        let report = {
-            let mut guard = state.lock().unwrap();
-            let cmds = std::mem::take(&mut guard.pending_cmds);
-            if cmds.iter().any(|c| matches!(c, engine::world::Command::Save)) {
-                match &mut saver {
-                    Some(saver) => saver.is_asked = true,
-                    None => eprintln!("warning: nothing is saved without a data folder"),
+        let (report, tick_rate_ms) = {
+            let mut guard = state.lock_for_tick().unwrap();
+            for cmd in std::mem::take(&mut guard.pending_cmds) {
+                match (cmd, &mut saver) {
+                    (engine::world::Command::Save, Some(saver)) => saver.is_asked = true,
+                    (engine::world::Command::Save, None) => eprintln!("warning: nothing is saved without a data folder"),
+                    (engine::world::Command::ResetUserRuntime(user), _) => bots.restart(&user),
+                    _ => {}
                 }
             }
+            if guard.paused && guard.run_ticks == 0 {
+                if let Some(saver) = &mut saver {
+                    saver.save_when_due(&mut guard.world);
+                }
+                drop(guard);
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            guard.run_ticks = guard.run_ticks.saturating_sub(1);
+            let g = &mut *guard;
+            lane_rules::before_tick(&g.rules, &mut g.world);
             let news = Mutex::new(Vec::new());
             // Copying the list of rooms on every tick is only worth it when a client follows along.
             engine.publish_view = guard.broadcaster.has_subscribers();
-            let sum = engine.step(&mut guard.world, cmds, |w, job| {
+            let sum = engine.step(&mut guard.world, Vec::new(), |w, job| {
                 let out = bots.run(w, job);
                 let memory = out.memory.as_ref().unwrap_or(&job.input.memory).len_utf16();
-                let console = (out.console_log.clone(), out.console_error.clone());
+                let console = (out.console_log.clone(), out.console_results.clone(), out.console_error.clone());
                 news.lock().unwrap().push((out.user_id.clone(), console, out.billed_cpu(), memory));
                 out
             });
@@ -526,8 +542,8 @@ fn cmd_serve(args: &[String]) {
             if let Some(saver) = &mut saver {
                 saver.save_when_due(&mut guard.world);
             }
-            for (user_id, (log, error), cpu, memory) in news.into_inner().unwrap() {
-                guard.broadcaster.send_console(&user_id, &log, error.as_deref());
+            for (user_id, (log, results, error), cpu, memory) in news.into_inner().unwrap() {
+                guard.broadcaster.send_console(&user_id, &log, &results, error.as_deref());
                 guard.broadcaster.send_cpu(&user_id, cpu, memory);
             }
             let view = guard.world.latest_view.clone();
@@ -537,7 +553,7 @@ fn cmd_serve(args: &[String]) {
                 active_rooms: sum.active_rooms,
             };
             guard.broadcaster.broadcast(&report);
-            report
+            (report, guard.tick_rate_ms)
         };
         ticks_done += 1;
         if let Some(limit) = max_ticks {
@@ -1247,7 +1263,7 @@ fn run_v8_bench(
     drop(engine);
 }
 
-fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<AppState>>) {
+fn handle_conn(mut stream: TcpStream, state: Arc<Shared>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(&mut stream);
     let req = match read_request(&mut reader) {
@@ -1305,11 +1321,19 @@ fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<AppState>>) {
                     for line in lines {
                         player_api::socket_line(&mut g, sub_id, &line);
                     }
+                    lane_rules::note_watched(&mut g, sub_id);
                 }
                 _ => {}
             }
         }
-        state.lock().unwrap().broadcaster.remove_subscriber(sub_id);
+        {
+            let mut g = state.lock().unwrap();
+            let user = g.broadcaster.user_of(sub_id);
+            g.broadcaster.remove_subscriber(sub_id);
+            if let Some(user) = user {
+                lane_rules::write_watched(&mut g, &user);
+            }
+        }
         let _ = w_handle.join();
         return;
     }
@@ -1319,13 +1343,14 @@ fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<AppState>>) {
     let _ = stream.flush();
 }
 
-fn route_http(req: &HttpRequest, state: &Arc<Mutex<AppState>>) -> HttpResponse {
+fn route_http(req: &HttpRequest, state: &Arc<Shared>) -> HttpResponse {
     if req.method == "OPTIONS" {
         return HttpResponse::empty(204);
     }
-    if req.path == "/greeting" || req.path == "/cli" {
-        let cli_cfg = state.lock().unwrap().cli_cfg.clone();
-        return backend::cli::handle_http_cli(&cli_cfg, req, |cmd| eval_cli_command(state, cmd));
+    // The admin console has a port of its own: who plays here must not reach it.
+    if req.method == "GET" && req.path.starts_with("/assets/map/") {
+        let terrain = state.lock().unwrap().world.terrain.clone();
+        return backend::routes::map_picture(&terrain, &req.path);
     }
     if history_api::is_history(&req.path) {
         let (store, game_time) = {
@@ -1343,6 +1368,9 @@ fn route_http(req: &HttpRequest, state: &Arc<Mutex<AppState>>) -> HttpResponse {
     } {
         return resp;
     }
+    if req.method == "GET" && req.path == "/api/version" {
+        return HttpResponse::json(200, tools_api::version(&state.lock().unwrap()).to_json_string());
+    }
     let body_json = std::str::from_utf8(&req.body)
         .ok()
         .and_then(|s| util::json::parse(s).ok());
@@ -1350,36 +1378,16 @@ fn route_http(req: &HttpRequest, state: &Arc<Mutex<AppState>>) -> HttpResponse {
     if let Some(resp) = player_api::route(req, body_json.as_ref(), state) {
         return resp;
     }
-    match req.path.as_str() {
-        "/api/version" => HttpResponse::json(
-            200,
-            r#"{"ok":1,"protocol":14,"useNativeAuth":false,"serverData":{"shards":["shard0"],"welcomeText":"krebs-rs"}}"#,
-        ),
-        "/api/game/time" => {
-            let gt = state.lock().unwrap().world.game_time();
-            HttpResponse::json(200, format!(r#"{{"ok":1,"time":{gt}}}"#))
-        }
-        "/api/game/rooms" => {
-            let names: Vec<String> = state.lock().unwrap().world.meta.names.clone();
-            let list = names
-                .iter()
-                .map(|n| format!(r#""{n}""#))
-                .collect::<Vec<_>>()
-                .join(",");
-            HttpResponse::json(200, format!(r#"{{"ok":1,"rooms":[{list}]}}"#))
-        }
-        _ => {
-            if req.method == "GET" {
-                let cdir = state.lock().unwrap().client_dir.clone();
-                if let Some(dir) = cdir {
-                    if let Some(resp) = serve_client_static(&dir, &req.path) {
-                        return resp;
-                    }
-                }
-            }
-            HttpResponse::json(404, r#"{"error":"not found"}"#)
+    if req.method == "GET" {
+        let (files, version) = {
+            let g = state.lock().unwrap();
+            (g.client.clone(), tools_api::version(&g))
+        };
+        if let Some(resp) = tools_api::client(&files, &req.path, &version) {
+            return resp;
         }
     }
+    HttpResponse::json(404, r#"{"error":"not found"}"#)
 }
 
 #[cfg(test)]

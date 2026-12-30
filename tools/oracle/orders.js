@@ -71,6 +71,7 @@ const pathFinder = require(path.join(root, 'driver/lib/path-finder.js'));
 const native = require(path.join(root, 'driver/native/build/Release/native.node'));
 
 // ---- the driver the official engine asks for ----
+let events = {};
 let waiting = null, finished = null, room = null, intents = null;
 const byId = rows => Object.fromEntries(clone(rows).map(r => [r._id, r]));
 const nothing = () => Promise.resolve();
@@ -108,7 +109,9 @@ const driver = {
     getGameTime: async () => gameTime,
     getRoomInfo: async name => ({ _id: name }),
     getRoomFlags: async () => [],
-    mapViewSave: nothing, saveRoomEventLog: nothing, activateRoom() {}, saveRoomInfo: nothing, roomsStatsSave() {},
+    mapViewSave: nothing,
+    saveRoomEventLog: async (name, log) => { events[name] = log; },
+    activateRoom() {}, saveRoomInfo: nothing, roomsStatsSave() {},
     sendNotification() {},
     addRoomToUser() {}, removeRoomFromUser() {},
     clearGlobalIntents: nothing, clearMarketIntents: nothing,
@@ -172,7 +175,8 @@ async function play(scenario, given) {
     };
     const expected = [];
     for (let i = 0; i < scenario.ticks; i++) {
-        intents = i === 0 ? given : {};
+        intents = i < (scenario.repeat || 1) ? given : {};
+        events = {};
         for (const name of Object.keys(terrain).sort()) {
             while (!waiting) await new Promise(r => setTimeout(r, 0));
             const go = waiting;
@@ -185,6 +189,8 @@ async function play(scenario, given) {
             objects: db['rooms.objects'],
             users: db.users.map(u => ({ _id: u._id, gcl: u.gcl, power: u.power, money: u.money, resources: u.resources })),
             orders: db['market.orders'], powerCreeps: db['users.power_creeps'], transactions: db.transactions,
+            // An id that was made up says nothing, and an empty log is no log.
+            events: Object.fromEntries(Object.entries(events).filter(([, log]) => log.length)),
         }));
     }
     if (problems.length) throw new Error(`${scenario.name}: ${problems.join('\n')}`);

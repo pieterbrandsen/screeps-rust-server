@@ -29,6 +29,17 @@ struct Game {
     host: JsHost,
 }
 
+fn host(bundle: &str) -> JsHost {
+    JsHost::new(JsHostConfig {
+        program: env!("CARGO_BIN_EXE_krebs").into(),
+        api_bundle: bundle.into(),
+        shard_name: "shard0".into(),
+        timeout: Duration::from_millis(1500),
+        heap_limit_mb: 128,
+        semi_space_mb: None,
+    })
+}
+
 impl Game {
     /// One room for each player, with their controller and spawn.
     fn new(bots: &[(&str, &str)]) -> Self {
@@ -58,14 +69,7 @@ impl Game {
         }
         world.terrain = Arc::new(terrain);
         let _ = world.publish_view();
-        let host = JsHost::new(JsHostConfig {
-            program: env!("CARGO_BIN_EXE_krebs").into(),
-            api_bundle: bundle.into(),
-            shard_name: "shard0".into(),
-            timeout: Duration::from_millis(1500),
-            heap_limit_mb: 128,
-        });
-        Self { world, engine: TickEngine::new(2, None), host }
+        Self { world, engine: TickEngine::new(2, None), host: host(&bundle) }
     }
 
     fn tick(&mut self) -> HashMap<String, RunOutput> {
@@ -374,6 +378,14 @@ fn a_bot_sees_who_owns_what_is_in_its_room() {
     assert_eq!((lines(&out), out.console_error.clone()), (vec!["Bobby,Invader"], None));
 }
 
+/// Else the server plays on while every bot rests, and only the players' consoles say why.
+#[test]
+fn a_server_whose_game_api_is_incomplete_finds_out_before_it_plays() {
+    assert_eq!(Game::new(&[]).host.check(), Ok(()));
+    let error = host("throw new Error('API module not found: heap');").check().unwrap_err();
+    assert!(error.contains("API module not found: heap"), "{error}");
+}
+
 #[test]
 fn errors_and_broken_code_reach_the_player() {
     let mut g = Game::new(&[("alice", "module.exports.loop = () => { Memory.a = 1; throw new Error('oops'); };"), ("bob", "this is not code")]);
@@ -420,4 +432,17 @@ fn a_binary_module_arrives_as_bytes() {
     g.world.users.get_mut("alice").unwrap().set_code(modules, 0);
     let out = g.tick().remove("alice").unwrap();
     assert_eq!((lines(&out), out.console_error.clone()), (vec!["true"], None));
+}
+
+/// The second tick reads the flag back from the server, which keeps the players' flags apart.
+#[test]
+fn a_flag_placed_by_code_is_in_game_flags_the_next_tick() {
+    let code = "module.exports.loop = () => {
+        console.log(Object.keys(Game.flags).join());
+        if (Game.time === 1) Game.rooms.E1N1.createFlag(7, 8, 'mine', COLOR_RED, COLOR_BLUE);
+    };";
+    let mut g = Game::new(&[("alice", code), ("bob", code.replace("E1N1", "E2N1").replace("mine", "theirs").as_str())]);
+    g.tick();
+    let out = g.tick();
+    assert_eq!((lines(&out["alice"]), lines(&out["bob"])), (vec!["mine"], vec!["theirs"]));
 }

@@ -43,9 +43,14 @@ pub fn save_run(world: &mut World, out: &RunOutput) {
     let Some(user) = world.users.get_mut(&out.user_id) else {
         return;
     };
+    // A command gets one try, also when it is what broke the tick. A bot that rests has not seen it yet.
+    if !out.is_resting {
+        user.console_commands.clear();
+    }
     if out.wall_reset || out.total_error {
         return;
     }
+    user.outside_memory = Default::default();
     if let Some(mem) = &out.memory {
         user.memory = mem.clone();
     }
@@ -59,4 +64,23 @@ pub fn save_run(world: &mut World, out: &RunOutput) {
     user.last_used_cpu = billed.max(0) as u32;
     let delta = user.cpu as i64 - billed;
     user.cpu_available = (user.cpu_available + delta).clamp(0, 10_000);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_waits_for_a_bot_that_rests() {
+        let mut world = World::new(crate::policy::Policy::default());
+        let mut user = crate::world::UserState::new("u".into(), "u".into(), 20, 0);
+        user.console_commands.push(("1".into(), false));
+        world.users.insert("u".into(), user);
+        let mut out = RunOutput { user_id: "u".into(), is_resting: true, ..Default::default() };
+        save_run(&mut world, &out);
+        assert_eq!(world.users["u"].console_commands.len(), 1);
+        out.is_resting = false;
+        save_run(&mut world, &out);
+        assert!(world.users["u"].console_commands.is_empty());
+    }
 }

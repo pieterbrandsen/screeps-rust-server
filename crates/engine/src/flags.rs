@@ -10,6 +10,9 @@ use crate::doc::{Obj, Val};
 use std::collections::{BTreeMap, HashMap};
 use util::json;
 
+/// The official `FLAGS_LIMIT`, for all of a player's rooms together.
+const FLAGS_LIMIT: usize = 10_000;
+
 const COLORS: std::ops::RangeInclusive<f64> = 1.0..=10.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +45,16 @@ fn whole_number(order: &Obj, key: &str, allowed: std::ops::RangeInclusive<f64>) 
     (allowed.contains(&n) && n.fract() == 0.0).then_some(n as u8)
 }
 
+fn read_flag(order: &Obj) -> Option<Flag> {
+    Some(Flag {
+        name: escaped_name(order),
+        color: whole_number(order, "color", COLORS)?,
+        secondary_color: whole_number(order, "secondaryColor", COLORS)?,
+        x: whole_number(order, "x", 0.0..=49.0)?,
+        y: whole_number(order, "y", 0.0..=49.0)?,
+    })
+}
+
 impl PlayerFlags {
     pub fn is_empty(&self) -> bool {
         self.users.is_empty()
@@ -54,17 +67,35 @@ impl PlayerFlags {
             self.remove(user, room, &escaped_name(order));
         }
         for order in orders.get("createFlag").into_iter().flatten() {
-            let (Some(color), Some(secondary_color), Some(x), Some(y)) = (
-                whole_number(order, "color", COLORS),
-                whole_number(order, "secondaryColor", COLORS),
-                whole_number(order, "x", 0.0..=49.0),
-                whole_number(order, "y", 0.0..=49.0),
-            ) else {
-                continue;
-            };
-            let name = escaped_name(order);
-            self.insert(user, room, Flag { name, color, secondary_color, x, y });
+            if let Some(flag) = read_flag(order) {
+                self.insert(user, room, flag);
+            }
         }
+    }
+
+    /// Places a flag as the client does (`POST /api/game/create-flag`): a name exists once in all of the player's
+    /// rooms, so placing it again moves the flag.
+    pub fn place(&mut self, user: &str, room: &str, order: &Obj) -> Result<(), &'static str> {
+        let named = order.get("name").and_then(Val::as_str).is_some_and(|n| n.encode_utf16().count() <= 60);
+        let flag = read_flag(order).filter(|_| named).ok_or("invalid params")?;
+        let rooms: Vec<String> = self.users.get(user).into_iter().flat_map(|r| r.keys().cloned()).collect();
+        for old in &rooms {
+            self.remove(user, old, &flag.name);
+        }
+        if rooms.iter().map(|r| self.of(user, r).len()).sum::<usize>() >= FLAGS_LIMIT {
+            return Err("flags limit exceeded");
+        }
+        self.insert(user, room, flag);
+        Ok(())
+    }
+
+    /// Whether every entry of an official record's `data` is a flag the game allows.
+    pub fn is_record(data: &str) -> bool {
+        let mut read = Self::default();
+        read.import("", "", data);
+        let flags = read.of("", "");
+        let allowed = |f: &Flag| COLORS.contains(&f.color.into()) && COLORS.contains(&f.secondary_color.into()) && f.x < 50 && f.y < 50;
+        flags.len() == data.split('|').count() && flags.iter().all(allowed)
     }
 
     /// Adds a flag unless the player already has one with that name in the room.
@@ -90,6 +121,20 @@ impl PlayerFlags {
         if rooms.is_empty() {
             self.users.remove(user);
         }
+    }
+
+    /// Takes all of a player's flags out of one room.
+    pub fn clear_room(&mut self, user: &str, room: &str) {
+        if let Some(rooms) = self.users.get_mut(user) {
+            rooms.remove(room);
+            if rooms.is_empty() {
+                self.users.remove(user);
+            }
+        }
+    }
+
+    pub fn clear_user(&mut self, user: &str) {
+        self.users.remove(user);
     }
 
     pub fn of(&self, user: &str, room: &str) -> &[Flag] {

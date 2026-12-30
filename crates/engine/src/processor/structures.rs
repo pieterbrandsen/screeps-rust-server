@@ -110,6 +110,7 @@ fn link_transfer(s: &mut Scope, link: &Thing, order: &Obj) {
     add_stored(&target, "energy", amount - (amount * LINK_LOSS_RATIO).ceil());
     put(link, atom!("cooldown"), num(link, "cooldown") + LINK_COOLDOWN * range(link, &target) as f64);
     s.log_at(link, "transferEnergy", &target);
+    s.moved_goods(link, &target, "energy", amount);
 }
 
 /// What a tower does at this distance; nothing when it lacks the energy for a shot.
@@ -154,6 +155,7 @@ fn tower_heal(s: &mut Scope, tower: &Thing, order: &Obj) {
         put(&target, atom!("_heal"), num(&target, "_heal") + amount);
         add_stored(tower, "energy", -TOWER_ENERGY_COST);
         s.log_at(tower, "heal", &target);
+        s.healed(tower, &target, amount, EVENT_HEAL_TYPE_RANGED);
         s.log_at(&target, "healed", tower);
     }
 }
@@ -168,6 +170,7 @@ fn tower_repair(s: &mut Scope, tower: &Thing, order: &Obj) {
         put(&target, atom!("hits"), (num(&target, "hits") + amount).min(num(&target, "hitsMax")));
         add_stored(tower, "energy", -TOWER_ENERGY_COST);
         s.log_at(tower, "repair", &target);
+        s.repaired(tower, &target, amount, TOWER_ENERGY_COST);
     }
 }
 

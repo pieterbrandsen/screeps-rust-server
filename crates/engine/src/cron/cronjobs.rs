@@ -24,28 +24,55 @@ pub const ALL_CRONJOBS: &[&str] = &[
     "expandStrongholds",
 ];
 
+type JobFn = fn(&mut Job);
+
+/// How often a job runs, and what it does. "roomsForceUpdate" does nothing: every room knows when it changes
+/// next (`RoomSnapshot::due`).
+fn job_of(name: &str) -> Option<(u64, JobFn)> {
+    Some(match name {
+        "genPowerBanks" => (300, events::place_power_banks),
+        "genInvaders" => (300, events::send_raids),
+        "purgeTransactions" => (3600, |job| purge_transactions(job.world)),
+        "recreateNpcOrders" => (300, renew_npc_orders),
+        "calcMarketStats" => (3600, |job| calc_market_stats(job.world)),
+        "deletePowerCreeps" => (600, |job| delete_power_creeps(job.world)),
+        "genDeposits" => (300, events::place_deposits),
+        "genStrongholds" => (300, strongholds::generate),
+        "expandStrongholds" => (900, strongholds::expand),
+        _ => return None,
+    })
+}
+
 /// Runs the jobs whose turn it is and returns what they changed in rooms. One second of the official
 /// schedule is one tick here, so that a world runs the same at any speed.
 pub fn run_all(world: &mut World, tick: u64) -> Vec<LateChange> {
     let mut changes = Vec::new();
-    let mut run = |name: &str, every: u64, job: fn(&mut Job)| {
+    for name in ALL_CRONJOBS {
+        let Some((every, job)) = job_of(name) else { continue };
         if tick % every == 0 && world.policy.cron_enabled(name) {
             let mut run = Job::new(world, name, tick);
             job(&mut run);
             changes.extend(run.finish());
         }
-    };
-    // "roomsForceUpdate" has nothing to do: every room knows when it changes next (`RoomSnapshot::due`).
-    run("genPowerBanks", 300, events::place_power_banks);
-    run("genInvaders", 300, events::send_raids);
-    run("purgeTransactions", 3600, |job| purge_transactions(job.world));
-    run("recreateNpcOrders", 300, renew_npc_orders);
-    run("calcMarketStats", 3600, |job| calc_market_stats(job.world));
-    run("deletePowerCreeps", 600, |job| delete_power_creeps(job.world));
-    run("genDeposits", 300, events::place_deposits);
-    run("genStrongholds", 300, strongholds::generate);
-    run("expandStrongholds", 900, strongholds::expand);
+    }
     changes
+}
+
+/// Runs a job at the word of the console, and answers whether it changed any room.
+pub fn run_now<R>(world: &mut World, name: &str, job: impl FnOnce(&mut Job) -> R) -> (R, bool) {
+    let tick = world.game_time();
+    let mut run = Job::new(world, name, tick);
+    let answer = job(&mut run);
+    let changes = run.finish();
+    let is_changed = !changes.is_empty();
+    world.outside_changes.extend(changes);
+    (answer, is_changed)
+}
+
+pub fn run_by_name(world: &mut World, name: &str) {
+    if let Some((_, job)) = job_of(name) {
+        run_now(world, name, job);
+    }
 }
 
 /// Terminals that belong to nobody trade: always a mineral for sale, at times energy too, and at

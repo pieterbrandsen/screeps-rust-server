@@ -87,8 +87,7 @@ pub fn drop(s: &mut Scope, creep: &Thing, order: &Obj) {
         return;
     }
     s.drop_from(creep, resource, amount);
-    s.log_at(creep, "drop", creep);
-    s.report_amount(creep, "drop", amount);
+    s.log_goods(creep, "drop", creep, resource, amount);
 }
 
 pub fn transfer(s: &mut Scope, creep: &Thing, order: &Obj) {
@@ -113,8 +112,8 @@ pub fn transfer(s: &mut Scope, creep: &Thing, order: &Obj) {
         reserve_lab(&target, resource);
     }
     let action = if resource == "energy" { "transferEnergy" } else { "transfer" };
-    s.log_at(creep, action, &target);
-    s.report_amount(creep, action, amount);
+    s.log_goods(creep, action, &target, resource, amount);
+    s.moved_goods(creep, &target, resource, amount);
 }
 
 /// The lab now holds this mineral and nothing else beside its energy.
@@ -132,7 +131,7 @@ pub fn free_lab(lab: &Node, mineral: &str) {
 pub fn withdraw(s: &mut Scope, creep: &Thing, order: &Obj) {
     let resource = order_text(order, "resourceType");
     let free = num(creep, "storeCapacity") - total_stored(creep);
-    if !rules::is_resource(resource) || s.is_stopped_by_safe_mode(creep) {
+    if num(creep, "storeCapacity") == 0.0 || !rules::is_resource(resource) || s.is_stopped_by_safe_mode(creep) {
         return;
     }
     let Some(target) = s.target_within(creep, order, 1) else { return };
@@ -151,7 +150,11 @@ pub fn withdraw(s: &mut Scope, creep: &Thing, order: &Obj) {
         return;
     }
     let amount = amount.min(free).min(stored(&target, resource));
-    if amount <= 0.0 {
+    if amount < 0.0 {
+        return;
+    }
+    s.moved_goods(&target, creep, resource, amount);
+    if amount == 0.0 {
         return;
     }
     add_stored(creep, resource, amount);
@@ -159,8 +162,7 @@ pub fn withdraw(s: &mut Scope, creep: &Thing, order: &Obj) {
     if is(&target, "lab") && resource != "energy" && stored(&target, resource) == 0.0 {
         free_lab(&target, resource);
     }
-    s.log_at(creep, "withdraw", &target);
-    s.report_amount(creep, "withdraw", amount);
+    s.log_goods(creep, "withdraw", &target, resource, amount);
 }
 
 pub fn pickup(s: &mut Scope, creep: &Thing, order: &Obj) {
@@ -174,8 +176,7 @@ pub fn pickup(s: &mut Scope, creep: &Thing, order: &Obj) {
     if left <= 0.0 {
         s.remove(&pile);
     }
-    s.log_at(creep, "pickup", &pile);
-    s.report_amount(creep, "pickup", amount);
+    s.log_goods(creep, "pickup", &pile, &resource, amount);
 }
 
 // ---- fighting ----
@@ -236,7 +237,9 @@ fn heal(s: &mut Scope, creep: &Thing, order: &Obj, action: &'static str, reach: 
     if !is_any(&target, &["creep", "powerCreep"]) || is_busy_spawning(&target) || s.is_stopped_by_safe_mode(creep) {
         return;
     }
-    put(&target, atom!("_heal"), num(&target, "_heal") + strength(creep, "heal", action, per_part));
+    let amount = strength(creep, "heal", action, per_part);
+    put(&target, atom!("_heal"), num(&target, "_heal") + amount);
+    s.healed(creep, &target, amount, if reach > 1 { EVENT_HEAL_TYPE_RANGED } else { EVENT_HEAL_TYPE_MELEE });
     s.log_at(creep, action, &target);
     s.log_at(&target, "healed", creep);
 }
@@ -263,6 +266,8 @@ fn dismantle(s: &mut Scope, creep: &Thing, order: &Obj) {
 fn harvest(s: &mut Scope, creep: &Thing, order: &Obj) {
     let Some(target) = s.target_within(creep, order, 1) else { return };
     let power = |per_part| strength(creep, "work", "harvest", per_part);
+    // The event log tells the strength of the blow on a mineral, also when less was left.
+    let mut struck = f64::NAN;
     let (resource, amount) = match target.get("type").as_str() {
         Some("source") => {
             let mine = |holder: V| holder.as_str().is_none_or(|u| Some(u) == owner_of(creep).as_deref());
@@ -281,7 +286,8 @@ fn harvest(s: &mut Scope, creep: &Thing, order: &Obj) {
             let (x, y) = pos(&target);
             let Some(extractor) = s.at(x, y, "extractor") else { return };
             let is_foreign = owner_of(&extractor).is_some() && !same_owner(&extractor, creep);
-            let amount = power(HARVEST_MINERAL_POWER).min(num(&target, "mineralAmount"));
+            struck = power(HARVEST_MINERAL_POWER);
+            let amount = struck.min(num(&target, "mineralAmount"));
             if is_foreign || !s.is_active(&extractor) || num(&extractor, "cooldown") > 0.0 || amount <= 0.0 {
                 return;
             }
@@ -308,6 +314,9 @@ fn harvest(s: &mut Scope, creep: &Thing, order: &Obj) {
     add_stored(creep, &resource, amount);
     s.drop_excess(creep, &resource);
     s.log_at(creep, "harvest", &target);
+    if !is(&target, "deposit") {
+        s.event(EVENT_HARVEST, creep, &[("targetId", V::str(id_of(&target))), ("amount", V::Num(struck.max(amount)))]);
+    }
 }
 
 // ---- building ----
@@ -337,10 +346,20 @@ fn build(s: &mut Scope, creep: &Thing, order: &Obj) {
     let total = num(&site, "progressTotal");
     let left = total - num(&site, "progress");
     let effect = strength(creep, "work", "", BUILD_POWER).min(left).min(energy);
-    let progress = num(&site, "progress") + boosted_work(creep, "build", BUILD_POWER, effect).min(left);
+    let gained = boosted_work(creep, "build", BUILD_POWER, effect).min(left);
+    let progress = num(&site, "progress") + gained;
     put(&site, atom!("progress"), progress);
     add_stored(creep, "energy", -effect);
     s.log_at(creep, "build", &site);
+    let data = [
+        ("targetId", V::str(id_of(&site))),
+        ("amount", V::Num(gained)),
+        ("structureType", V::str(kind.as_str())),
+        ("x", site.get("x")),
+        ("y", site.get("y")),
+        ("incomplete", V::Bool(progress < total)),
+    ];
+    s.event(EVENT_BUILD, creep, &data);
     if progress >= total {
         s.remove(&site);
         let built = finished_structure(s, &site, creep);
@@ -361,8 +380,10 @@ fn repair(s: &mut Scope, creep: &Thing, order: &Obj) {
         return;
     }
     put(&target, atom!("hits"), num(&target, "hits") + repaired);
-    add_stored(creep, "energy", -(effect * REPAIR_COST).ceil().min(energy));
+    let cost = (effect * REPAIR_COST).ceil().min(energy);
+    add_stored(creep, "energy", -cost);
     s.log_at(creep, "repair", &target);
+    s.repaired(creep, &target, repaired, cost);
 }
 
 // ---- the controller ----
@@ -411,6 +432,7 @@ fn upgrade_controller(s: &mut Scope, creep: &Thing, order: &Obj) {
     put(&controller, atom!("_upgraded"), upgraded + effect);
     add_stored(creep, "energy", -effect);
     s.log_at(creep, "upgradeController", &controller);
+    s.event(EVENT_UPGRADE_CONTROLLER, creep, &[("amount", V::Num(gained)), ("energySpent", V::Num(effect))]);
 }
 
 fn claim_controller(s: &mut Scope, creep: &Thing, order: &Obj) {
@@ -459,6 +481,7 @@ fn reserve_controller(s: &mut Scope, creep: &Thing, order: &Obj) {
     }
     put(&reservation, atom!("endTime"), ends);
     s.log_at(creep, "reserveController", &controller);
+    s.event(EVENT_RESERVE_CONTROLLER, creep, &[("amount", V::Num(effect))]);
 }
 
 fn attack_controller(s: &mut Scope, creep: &Thing, order: &Obj) {
@@ -484,6 +507,7 @@ fn attack_controller(s: &mut Scope, creep: &Thing, order: &Obj) {
         put(&controller, atom!("_upgradeBlocked"), (s.time + CONTROLLER_ATTACK_BLOCKED_UPGRADE) as f64);
     }
     s.log_at(creep, "attack", &controller);
+    s.event(EVENT_ATTACK_CONTROLLER, creep, &[]);
 }
 
 fn generate_safe_mode(s: &mut Scope, creep: &Thing, order: &Obj) {
@@ -599,12 +623,13 @@ pub fn step(s: &mut Scope, o: &Thing) {
                 (49, _) => (rx + 1, ry, 0, y),
                 _ => (rx, ry + 1, x, 0),
             };
-            let to = object_from(vec![
+            let to = [
                 ("room", V::str(get_room_name_from_xy(rx, ry))),
                 ("x", V::Num(x as f64)),
                 ("y", V::Num(y as f64)),
-            ]);
-            o.set(atom!("interRoom"), V::Obj(to));
+            ];
+            s.event(EVENT_EXIT, o, &to);
+            o.set(atom!("interRoom"), V::Obj(object_from(to.into())));
         }
     }
 }

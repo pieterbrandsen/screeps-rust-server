@@ -1,7 +1,9 @@
 //! What a player does with the server: make an account, upload code, place a first spawn and
 //! follow the console.
 
-use crate::AppState;
+use crate::shared::Shared;
+use crate::tools_api::{self, query_text};
+use crate::{lane_rules, AppState};
 use backend::auth;
 use backend::http::{HttpRequest, HttpResponse};
 use engine::atom;
@@ -9,8 +11,9 @@ use engine::constants::OBSTACLE_OBJECT_TYPES;
 use engine::doc::{Doc, Obj, Val};
 use engine::runner::{read_modules_json, write_modules_json};
 use engine::world::{RoomSnapshot, UserState, World};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use util::hmac::ct_eq;
 use util::json::{self, Json};
 
 /// The official limit on a player's code.
@@ -18,6 +21,7 @@ const CODE_LIMIT_BYTES: usize = 5 * 1024 * 1024;
 /// Clients send a login and short channel names, nothing longer.
 const SOCKET_FRAME_LIMIT: usize = 4096;
 const PASSWORD_ROUNDS: u32 = 4096;
+const CONSOLE_PASSWORD_ROUNDS: u32 = 25_000;
 
 /// The real time. The world has a clock of its own that runs with the ticks, and a login must not
 /// run out sooner because the ticks are fast.
@@ -34,8 +38,17 @@ fn failure(status: u16, message: &str) -> HttpResponse {
 
 /// The player a login token belongs to.
 pub fn player_of_token(state: &AppState, token: &str) -> Option<String> {
+    if let Some(id) = owner_of_lasting_token(state, token) {
+        return Some(id);
+    }
     let id = auth::verify_token(&state.secret, token, now_secs())?;
     state.world.users.contains_key(&id).then_some(id)
+}
+
+/// A token from the console's `auth.createAuthToken` does not run out.
+fn owner_of_lasting_token(state: &AppState, token: &str) -> Option<String> {
+    let has_it = |u: &&UserState| u.auth.auth_tokens.iter().any(|t| ct_eq(t.as_bytes(), token.as_bytes()));
+    (token.len() >= 16).then(|| state.world.users.values().find(has_it).map(|u| u.id.clone()))?
 }
 
 pub fn new_token(state: &AppState, user_id: &str) -> String {
@@ -43,14 +56,19 @@ pub fn new_token(state: &AppState, user_id: &str) -> String {
 }
 
 /// Answers the routes of this module, or nothing when the request is for another one.
-pub fn route(req: &HttpRequest, body: Option<&Json>, state: &Arc<Mutex<AppState>>) -> Option<HttpResponse> {
+pub fn route(req: &HttpRequest, body: Option<&Json>, state: &Arc<Shared>) -> Option<HttpResponse> {
     let resp = match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/api/register/submit") => register(body, state),
-        ("POST", "/api/auth/signin") => sign_in(body, state),
+        ("POST", "/api/auth/signin") => sign_in(req, body, state),
+        ("GET", "/api/user/memory") => read_memory(req, state),
+        ("GET", "/api/user/find") => tools_api::find_user(&req.query, &state.lock().unwrap().world),
+        ("GET", "/api/game/room-objects") => Ok(tools_api::room_objects(&req.query, &mut state.lock().unwrap().world)),
         ("GET", "/api/auth/me")
         | ("GET" | "POST", "/api/user/code")
         | ("GET", "/api/user/world-status")
-        | ("POST", "/api/game/place-spawn") => with_login(req, body, state),
+        | ("POST", "/api/game/place-spawn" | "/api/game/create-flag" | "/api/game/map-stats")
+        | ("POST", "/api/user/memory" | "/api/user/console" | "/api/user/respawn")
+        | ("GET" | "POST", "/api/user/memory-segment") => with_login(req, body, state),
         _ => return None,
     };
     Some(resp.unwrap_or_else(|(status, message)| failure(status, message)))
@@ -62,26 +80,59 @@ fn text<'a>(body: Option<&'a Json>, key: &str) -> &'a str {
     body.and_then(|b| b.get(key)).and_then(Json::as_str).unwrap_or("")
 }
 
-fn with_login(req: &HttpRequest, body: Option<&Json>, state: &Arc<Mutex<AppState>>) -> Answer {
+fn with_login(req: &HttpRequest, body: Option<&Json>, state: &Arc<Shared>) -> Answer {
     let mut g = state.lock().unwrap();
-    let token = req.header("x-token").unwrap_or("");
-    let user_id = player_of_token(&g, token).ok_or((401, "unauthorized"))?;
+    let user_id = login(req, &g)?;
     let mut resp = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/auth/me") => me(&g.world, &user_id),
         ("GET", "/api/user/code") => read_code(&g.world, &user_id),
         ("POST", "/api/user/code") => upload_code(req, body, &mut g.world, &user_id),
+        ("POST", "/api/game/create-flag") => create_flag(body, &mut g.world, &user_id),
+        ("POST", "/api/game/map-stats") => tools_api::map_stats(body, &g.world),
+        ("POST", "/api/user/memory") => tools_api::write_memory(body, &mut g.world, &user_id),
+        ("GET", "/api/user/memory-segment") => tools_api::read_segment(&req.query, &g.world, &user_id),
+        ("POST", "/api/user/memory-segment") => tools_api::write_segment(body, &mut g.world, &user_id),
+        ("POST", "/api/user/console") => tools_api::console(body, &mut g.world, &user_id),
+        ("POST", "/api/user/respawn") => tools_api::respawn(&mut g.world, &user_id),
         ("GET", _) => Ok(HttpResponse::json(
             200,
             format!(r#"{{"ok":1,"status":"{}"}}"#, if owns_anything(&g.world, &user_id) { "normal" } else { "empty" }),
         )),
+        _ if lane_rules::is_kept_out(&g.rules, &g.world, &user_id) => Err((400, "blocked")),
         _ => place_spawn(body, &mut g.world, &user_id),
     }?;
     // A token lives five minutes, so every answer carries the next one.
-    resp.headers.push(("X-Token".into(), new_token(&g, &user_id)));
+    resp.headers.push(("X-Token".into(), next_token(req, &g, &user_id)));
     Ok(resp)
 }
 
-fn register(body: Option<&Json>, state: &Arc<Mutex<AppState>>) -> Answer {
+fn token_of(req: &HttpRequest) -> String {
+    req.header("x-token").map(String::from).or_else(|| query_text(&req.query, "_token")).unwrap_or_default()
+}
+
+fn login(req: &HttpRequest, state: &AppState) -> Result<String, (u16, &'static str)> {
+    player_of_token(state, &token_of(req)).ok_or((401, "unauthorized"))
+}
+
+/// A lasting token stays the one to use.
+fn next_token(req: &HttpRequest, state: &AppState, user_id: &str) -> String {
+    let token = token_of(req);
+    if owner_of_lasting_token(state, &token).is_some() { token } else { new_token(state, user_id) }
+}
+
+/// Memory can be megabytes, so it is only copied under the lock and packed after it.
+fn read_memory(req: &HttpRequest, state: &Arc<Shared>) -> Answer {
+    let (memory, token) = {
+        let g = state.lock().unwrap();
+        let user_id = login(req, &g)?;
+        (g.world.users[&user_id].memory.clone(), next_token(req, &g, &user_id))
+    };
+    let mut resp = tools_api::read_memory(&memory.to_utf8_lossy(), query_text(&req.query, "path"));
+    resp.headers.push(("X-Token".into(), token));
+    Ok(resp)
+}
+
+fn register(body: Option<&Json>, state: &Arc<Shared>) -> Answer {
     let username = text(body, "username").to_string();
     let password = text(body, "password");
     if password.is_empty() {
@@ -107,9 +158,14 @@ fn register(body: Option<&Json>, state: &Arc<Mutex<AppState>>) -> Answer {
     Ok(HttpResponse::json(200, format!(r#"{{"ok":1,"token":"{}"}}"#, new_token(&g, &id))))
 }
 
-fn sign_in(body: Option<&Json>, state: &Arc<Mutex<AppState>>) -> Answer {
-    let name = text(body, "email");
-    let password = text(body, "password");
+/// Takes the login from the body, or from the query as the official server does too.
+fn sign_in(req: &HttpRequest, body: Option<&Json>, state: &Arc<Shared>) -> Answer {
+    let given = |key: &str| match text(body, key) {
+        "" => query_text(&req.query, key).unwrap_or_default(),
+        text => text.to_string(),
+    };
+    let (name, password) = (given("email"), given("password"));
+    let (name, password) = (name.as_str(), password.as_str());
     let g = state.lock().unwrap();
     let user = g
         .world
@@ -117,18 +173,22 @@ fn sign_in(body: Option<&Json>, state: &Arc<Mutex<AppState>>) -> Answer {
         .values()
         .find(|u| u.username == name || u.email.as_deref() == Some(name))
         .ok_or((401, "invalid credentials"))?;
-    let known = (
-        user.auth.password_salt.as_deref(),
-        user.auth.password_algo.as_deref(),
-        user.auth.password_hash.as_deref(),
-    );
+    let known = (user.auth.password_salt.clone(), user.auth.password_algo.clone(), user.auth.password_hash.clone());
+    let user_id = user.id.clone();
+    // The check takes long on purpose, and the game goes on meanwhile.
+    drop(g);
     let (Some(salt), Some(algo), Some(hash)) = known else {
         return Err((401, "invalid credentials"));
     };
-    if !auth::verify_password(password, salt, algo, hash, PASSWORD_ROUNDS) {
+    // Hashes that came through the console are made by the official password mod, with more rounds.
+    let (algo, rounds) = match algo.as_str() {
+        engine::db::CONSOLE_PASSWORD_ALGO => ("pbkdf2-sha256", CONSOLE_PASSWORD_ROUNDS),
+        algo => (algo, PASSWORD_ROUNDS),
+    };
+    if !auth::verify_password(password, &salt, algo, &hash, rounds) {
         return Err((401, "invalid credentials"));
     }
-    Ok(HttpResponse::json(200, format!(r#"{{"ok":1,"token":"{}"}}"#, new_token(&g, &user.id))))
+    Ok(HttpResponse::json(200, format!(r#"{{"ok":1,"token":"{}"}}"#, new_token(&state.lock().unwrap(), &user_id))))
 }
 
 fn me(world: &World, user_id: &str) -> Answer {
@@ -174,6 +234,18 @@ fn upload_code(req: &HttpRequest, body: Option<&Json>, world: &mut World, user_i
 fn owns_anything(world: &World, user_id: &str) -> bool {
     let is_theirs = |d: &engine::doc::DocRef| d.get("user").and_then(Val::as_str) == Some(user_id);
     world.rooms.values().any(|room| room.objects.iter().any(is_theirs))
+}
+
+fn create_flag(body: Option<&Json>, world: &mut World, user_id: &str) -> Answer {
+    let Some(Val::Obj(order)) = body.map(Val::from_json) else {
+        return Err((400, "invalid params"));
+    };
+    let room = text(body, "room");
+    if world.meta.index_of(room).is_none() {
+        return Err((400, "invalid room"));
+    }
+    world.flags.place(user_id, room, &order).map_err(|message| (400, message))?;
+    Ok(HttpResponse::json(200, r#"{"ok":1}"#))
 }
 
 fn place_spawn(body: Option<&Json>, world: &mut World, user_id: &str) -> Answer {
@@ -299,7 +371,7 @@ mod tests {
     use engine::policy::{Compat, Policy};
     use std::sync::mpsc::channel;
 
-    fn server() -> (Arc<Mutex<AppState>>, String) {
+    fn server() -> (Arc<Shared>, String) {
         let mut world = World::new(Policy::new(7, Compat::Private));
         let options = MapGenOptions { width: 2, height: 2, seed: 7, portals: false, threads: 1 };
         generate_world(&mut world, &options).unwrap();
@@ -315,18 +387,21 @@ mod tests {
             broadcaster: Broadcaster::new(),
             next_sub_id: 1,
             shards: vec!["shard0".into()],
-            cli_cfg: Default::default(),
-            client_dir: None,
+            client: Default::default(),
             world_original: None,
+            data_dir: None,
             pending_cmds: Vec::new(),
             tick_rate_ms: 0,
             paused: false,
+            run_ticks: 0,
+            history_chunk_size: 20,
+            rules: Default::default(),
             history: Default::default(),
         };
-        (Arc::new(Mutex::new(state)), rooms[0].clone())
+        (Arc::new(Shared::new(state)), rooms[0].clone())
     }
 
-    fn ask(state: &Arc<Mutex<AppState>>, method: &str, path: &str, token: &str, body: &str) -> (u16, Json, String) {
+    fn ask(state: &Arc<Shared>, method: &str, path: &str, token: &str, body: &str) -> (u16, Json, String) {
         let req = HttpRequest {
             method: method.into(),
             path: path.into(),
@@ -339,14 +414,14 @@ mod tests {
         (resp.status, json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap(), token)
     }
 
-    fn join(state: &Arc<Mutex<AppState>>, name: &str) -> String {
+    fn join(state: &Arc<Shared>, name: &str) -> String {
         let body = format!(r#"{{"username":"{name}","password":"pw-{name}"}}"#);
         let (status, answer, _) = ask(state, "POST", "/api/register/submit", "", &body);
         assert_eq!(status, 200);
         answer.get("token").unwrap().as_str().unwrap().to_string()
     }
 
-    fn free_tile(state: &Arc<Mutex<AppState>>, room: &str) -> (usize, usize) {
+    fn free_tile(state: &Arc<Shared>, room: &str) -> (usize, usize) {
         let g = state.lock().unwrap();
         let terrain = g.world.terrain.get(room).unwrap().clone();
         let taken = |x: usize, y: usize| {
@@ -443,12 +518,12 @@ mod tests {
         }
         assert!(rx.try_recv().unwrap().starts_with("auth ok "));
         let log = [("hello <b>".to_string(), true)];
-        g.broadcaster.send_console(&bob_id, &log, None);
+        g.broadcaster.send_console(&bob_id, &log, &[], None);
         assert!(rx.try_recv().is_err());
-        g.broadcaster.send_console(&alice_id, &log, Some("oops"));
+        g.broadcaster.send_console(&alice_id, &log, &["2 < 3".into()], Some("oops"));
         assert_eq!(
             rx.try_recv().unwrap(),
-            format!(r#"["user:{alice_id}/console",{{"messages":{{"log":["hello &lt;b&gt;"],"results":[]}}}}]"#)
+            format!(r#"["user:{alice_id}/console",{{"messages":{{"log":["hello &lt;b&gt;"],"results":["2 &lt; 3"]}}}}]"#)
         );
         assert_eq!(rx.try_recv().unwrap(), format!(r#"["user:{alice_id}/console",{{"error":"oops"}}]"#));
     }

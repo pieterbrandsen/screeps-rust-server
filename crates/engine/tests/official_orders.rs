@@ -226,6 +226,28 @@ fn typed(intents: &UserIntents) -> Option<Vec<TypedIntent>> {
     Some(out)
 }
 
+/// The event log with one name for every object that was made on the way, as the two engines number those differently.
+fn events_of(log: Option<Json>, given: &BTreeSet<String>) -> Json {
+    fn renamed(v: Json, given: &BTreeSet<String>) -> Json {
+        match v {
+            Json::Arr(all) => Json::Arr(all.into_iter().map(|v| renamed(v, given)).collect()),
+            Json::Obj(fields) => Json::Obj(
+                fields
+                    .into_iter()
+                    .map(|(key, v)| match &v {
+                        Json::Str(id) if matches!(&*key, "objectId" | "targetId") && !given.contains(&**id) => {
+                            (key, Json::Str("new".into()))
+                        }
+                        _ => (key, renamed(v, given)),
+                    })
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+    renamed(log.and_then(|log| plain(&Val::from_json(&log))).unwrap_or(Json::Arr(Vec::new())), given)
+}
+
 fn without_log(things: Vec<Json>) -> Vec<Json> {
     let strip = |thing: Json| match thing {
         Json::Obj(fields) => Json::Obj(fields.into_iter().filter(|(k, _)| k != "actionLog").collect()),
@@ -251,11 +273,12 @@ fn differences(scenario: &Json, fast: bool, hot_ticks: &mut usize) -> Vec<String
     let mut engine = TickEngine::new(1, None);
     engine.publish_view = !fast;
     engine.processor_hooks.fixed_dice = Some(0.5);
+    let repeat = scenario.get("repeat").and_then(|v| v.as_f64()).unwrap_or(1.0) as usize;
     let mut out = Vec::new();
     for (i, expected) in list(scenario, "expected").iter().enumerate() {
         let summary = engine.step(&mut world, Vec::new(), |_, job| RunOutput {
             user_id: job.user_id.clone(),
-            intents: if i == 0 { orders.get(&job.user_id).cloned().unwrap_or_default() } else { Default::default() },
+            intents: if i < repeat { orders.get(&job.user_id).cloned().unwrap_or_default() } else { Default::default() },
             ..Default::default()
         });
         *hot_ticks += world.hot_rooms.len();
@@ -273,6 +296,17 @@ fn differences(scenario: &Json, fast: bool, hot_ticks: &mut usize) -> Vec<String
             compare("object", without_log(ours), without_log(official), &given, &mut found);
         } else {
             compare("object", ours, official, &given, &mut found);
+            // The fast path keeps no event log either.
+            for room in world.rooms.values() {
+                let ours = room.event_log.as_deref().map(|log| json::parse(log).unwrap());
+                let ours = events_of(ours, &given);
+                let official = expected.get("events").and_then(|e| e.get(&room.name));
+                let official = events_of(official.cloned(), &given);
+                if ours != official {
+                    let (ours, official) = (ours.to_json_string(), official.to_json_string());
+                    found.push(format!("events of {}: ours {ours}\n      official {official}", room.name));
+                }
+            }
         }
         let users = world.users.values().map(|u| {
             let resources = u.resources.iter().map(|(k, v)| (k.clone(), Json::Num(*v))).collect();

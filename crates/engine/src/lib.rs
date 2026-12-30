@@ -7,6 +7,7 @@ pub mod bulk;
 pub mod common;
 pub mod constants;
 pub mod cron;
+pub mod db;
 pub mod doc;
 pub mod flags;
 pub mod hooks;

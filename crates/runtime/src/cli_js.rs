@@ -1,208 +1,260 @@
-//! Dedicated V8 JavaScript CLI evaluator supporting official Screeps CLI globals:
-//! `storage.db.*`, `storage.env`, `system.*`, `utils.*`, `auth.*`, `bots.*`, `map.*`.
-//!
-//! Host operations cross a single callback `__krebs_cli_op(op, argsJson) -> resultJson`,
-//! keeping `runtime` completely decoupled from server `AppState`.
+//! The admin console: the official console's own JavaScript (`js/cli`), run in an isolate of its own for
+//! each request. It reaches the server through the calls of `CliHost`, which keeps `runtime` free of
+//! the server's state.
+
+/// What the console asks of the server.
+pub trait CliHost {
+    /// The documents of a collection as a JSON list, or nothing when there is no such collection.
+    fn docs(&self, collection: &str) -> Option<String>;
+    /// `[{op: 'insert', doc} | {op: 'replace', id, doc} | {op: 'remove', id}]`; answers the inserted documents.
+    fn write(&self, collection: &str, writes: &str) -> Result<String, String>;
+    /// Keeps the world as it is until `release`, so that what is read is still true when it is written back.
+    fn hold(&self);
+    fn release(&self);
+    /// `storage.env[op](...args)`; nothing stands for `undefined`.
+    fn env(&self, op: &str, args: &str) -> Result<Option<String>, String>;
+    /// A command of the server by name, with a JSON answer.
+    fn call(&self, name: &str, args: &str) -> Result<String, String>;
+}
 
 #[cfg(feature = "v8-runtime")]
 mod imp {
+    use super::CliHost;
     use std::cell::RefCell;
+    use std::sync::OnceLock;
 
-    type HostHandler<'a> = &'a mut dyn FnMut(&str, &str) -> String;
+    const LOADER: &str = include_str!("../js/cli/loader.js");
+    const MODULES: [(&str, &str); 12] = [
+        ("cli/bots.js", include_str!("../js/cli/bots.js")),
+        ("cli/common.js", include_str!("../js/cli/common.js")),
+        ("cli/help.js", include_str!("../js/cli/help.js")),
+        ("cli/inspect.js", include_str!("../js/cli/inspect.js")),
+        ("cli/map.js", include_str!("../js/cli/map.js")),
+        ("cli/sandbox.js", include_str!("../js/cli/sandbox.js")),
+        ("cli/server.js", include_str!("../js/cli/server.js")),
+        ("cli/storage.js", include_str!("../js/cli/storage.js")),
+        ("cli/strongholds.js", include_str!("../js/cli/strongholds.js")),
+        ("cli/system.js", include_str!("../js/cli/system.js")),
+        ("cli/utils.js", include_str!("../js/cli/utils.js")),
+        ("vendor/lodash.js", include_str!("../js/cli/lodash.js")),
+    ];
+    /// The commands that private servers add through mods, run once the console's own are in place.
+    const MODS: [&str; 2] = [include_str!("../js/cli/admin.js"), include_str!("../js/cli/scenes.js")];
 
     thread_local! {
-        static TL_HOST_PTR: RefCell<usize> = const { RefCell::new(0) };
+        /// The host and the output so far of the command that runs on this thread.
+        static RUNNING: RefCell<Option<(*const dyn CliHost, String)>> = const { RefCell::new(None) };
     }
 
-    fn cb_cli_op(
-        scope: &mut v8::HandleScope,
-        args: v8::FunctionCallbackArguments,
-        mut rv: v8::ReturnValue,
-    ) {
-        let op = args.get(0).to_rust_string_lossy(scope);
-        let payload = args.get(1).to_rust_string_lossy(scope);
-        let ptr = TL_HOST_PTR.with(|p| *p.borrow());
-        let resp = if ptr != 0 {
-            let handler_ptr = ptr as *mut *mut dyn FnMut(&str, &str) -> String;
-            let handler = unsafe { &mut **handler_ptr };
-            handler(&op, &payload)
-        } else {
-            r#"{"__err":"CLI host not attached"}"#.to_string()
-        };
-        if let Some(s) = v8::String::new(scope, &resp) {
-            rv.set(s.into());
-        } else {
-            rv.set(v8::undefined(scope).into());
+    /// Takes the host away again however the command ends.
+    struct Running;
+
+    impl Running {
+        fn new(host: &dyn CliHost) -> Self {
+            // SAFETY: only the lifetime is dropped, and `Running` is dropped before the borrow ends.
+            let host: *const dyn CliHost = unsafe { std::mem::transmute::<&dyn CliHost, &'static dyn CliHost>(host) };
+            RUNNING.with(|r| *r.borrow_mut() = Some((host, String::new())));
+            Running
+        }
+
+        fn output(&self) -> String {
+            RUNNING.with(|r| r.borrow_mut().as_mut().map(|(_, text)| std::mem::take(text)).unwrap_or_default())
         }
     }
 
-    const CLI_BOOTSTRAP_JS: &str = r#"
-(function() {
-  function call(op, args) {
-    const raw = __krebs_cli_op(op, JSON.stringify(args === undefined ? null : args));
-    if (raw === undefined || raw === '') return undefined;
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.__err !== undefined) {
-      throw new Error(String(parsed.__err));
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.with(|r| *r.borrow_mut() = None);
+        }
     }
-    return parsed;
-  }
-  function asyncCall(op, args) {
-    try {
-      return Promise.resolve(call(op, args));
-    } catch (e) {
-      return Promise.reject(e);
-    }
-  }
-  function makeCollection(name) {
-    return {
-      count(query) { return asyncCall('db.count', { col: name, query: query || {} }); },
-      find(query) { return asyncCall('db.find', { col: name, query: query || {} }); },
-      findOne(query) { return asyncCall('db.findOne', { col: name, query: query || {} }); },
-      insert(doc) { return asyncCall('db.insert', { col: name, doc: doc || {} }); },
-      update(query, upd, opts) { return asyncCall('db.update', { col: name, query: query || {}, update: upd || {}, opts: opts || {} }); },
-      removeWhere(query) { return asyncCall('db.removeWhere', { col: name, query: query || {} }); },
-      remove(query) { return asyncCall('db.removeWhere', { col: name, query: query || {} }); },
-    };
-  }
-  globalThis.storage = {
-    db: {
-      users: makeCollection('users'),
-      rooms: makeCollection('rooms'),
-      'rooms.objects': makeCollection('rooms.objects'),
-      'rooms.terrain': makeCollection('rooms.terrain'),
-      'users.code': makeCollection('users.code'),
-      'users.memory': makeCollection('users.memory'),
-    },
-    env: {
-      keys: {
-        GAMETIME: 'gameTime',
-        MAIN_LOOP_PAUSED: 'mainLoopPaused',
-        TICK_DURATION: 'tickDuration',
-      },
-      get(key) { return asyncCall('env.get', { key: String(key) }); },
-      set(key, val) { return asyncCall('env.set', { key: String(key), value: val }); },
-      del(key) { return asyncCall('env.del', { key: String(key) }); },
-    },
-  };
-  globalThis.system = {
-    pauseSimulation() { return call('system.pauseSimulation'); },
-    resumeSimulation() { return call('system.resumeSimulation'); },
-    getTickDuration() { return call('system.getTickDuration'); },
-    setTickDuration(ms) { return call('system.setTickDuration', { ms: Number(ms) }); },
-    save() { return call('system.save'); },
-    resetAllData() { return call('system.resetAllData'); },
-    runTicks(n) { return call('system.runTicks', { n: Number(n || 1) }); },
-  };
-  globalThis.utils = {
-    setCPULimit(username, limit) { return asyncCall('utils.setCPULimit', { username: String(username), limit: Number(limit) }); },
-    addWhitelistUser(username) { return asyncCall('utils.addWhitelistUser', { username: String(username) }); },
-  };
-  globalThis.auth = {
-    createAuthToken(user) { return asyncCall('auth.createAuthToken', { user: String(user) }); },
-  };
-  globalThis.bots = {
-    removeUser(user) { return asyncCall('bots.removeUser', { user: String(user) }); },
-  };
-  globalThis.map = {
-    updateRoomImageAssets(room) { return asyncCall('map.updateRoomImageAssets', { room: String(room) }); },
-  };
-  globalThis.help = function() {
-    return 'storage.db.{users,rooms,rooms.objects}, storage.env, system, utils, auth, bots, map';
-  };
-  globalThis.__krebs_format_cli = function(val) {
-    if (val === undefined) return '';
-    if (val === null) return 'null';
-    if (typeof val === 'string') return val;
-    if (typeof val === 'number' || typeof val === 'boolean') return String(val);
-    try { return JSON.stringify(val); } catch (_) { return String(val); }
-  };
-})();
-"#;
 
-    /// Evaluates one JS CLI expression inside a fresh or reusable V8 isolate,
-    /// draining Promise chains returned by `storage.db.*` / `storage.env.*`.
-    pub fn eval_cli_js<F>(expr: &str, mut host: F) -> String
-    where
-        F: FnMut(&str, &str) -> String,
-    {
+    fn print(text: &str) {
+        RUNNING.with(|r| {
+            if let Some((_, out)) = r.borrow_mut().as_mut() {
+                out.push_str(text);
+            }
+        });
+    }
+
+    fn with_host<R>(ask: impl FnOnce(&dyn CliHost) -> R) -> Option<R> {
+        let host = RUNNING.with(|r| r.borrow().as_ref().map(|(host, _)| *host))?;
+        // SAFETY: `Running` keeps the pointer only while the command, and so the borrow, lasts.
+        Some(ask(unsafe { &*host }))
+    }
+
+    fn bundle() -> &'static str {
+        static BUNDLE: OnceLock<String> = OnceLock::new();
+        BUNDLE.get_or_init(|| {
+            let mut all = format!("{LOADER}\n");
+            for (path, source) in MODULES {
+                all.push_str(&format!("__chitinDefine('{path}', function(module, exports, require) {{\n{source}\n}});\n"));
+            }
+            let constants = include_str!("../js/cli/constants.json");
+            all.push_str(&format!("__chitinDefine('common/constants.js', function(module) {{ module.exports = {constants}; }});\n"));
+            all
+        })
+    }
+
+    fn text(scope: &mut v8::HandleScope, args: &v8::FunctionCallbackArguments, i: i32) -> String {
+        args.get(i).to_rust_string_lossy(scope)
+    }
+
+    fn throw(scope: &mut v8::HandleScope, message: &str) {
+        let message = v8::String::new(scope, message).unwrap_or_else(|| v8::String::empty(scope));
+        let error = v8::Exception::error(scope, message);
+        scope.throw_exception(error);
+    }
+
+    fn answer(scope: &mut v8::HandleScope, rv: &mut v8::ReturnValue, result: Option<Result<Option<String>, String>>) {
+        match result {
+            Some(Ok(Some(text))) => match v8::String::new(scope, &text) {
+                Some(s) => rv.set(s.into()),
+                None => throw(scope, "the answer is too large"),
+            },
+            Some(Ok(None)) => {}
+            Some(Err(e)) => throw(scope, &e),
+            None => throw(scope, "the console has no server"),
+        }
+    }
+
+    fn docs(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+        let collection = text(scope, &args, 0);
+        answer(scope, &mut rv, with_host(|h| Ok(h.docs(&collection))));
+    }
+
+    fn write(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+        let (collection, writes) = (text(scope, &args, 0), text(scope, &args, 1));
+        answer(scope, &mut rv, with_host(|h| h.write(&collection, &writes).map(Some)));
+    }
+
+    fn env(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+        let (op, values) = (text(scope, &args, 0), text(scope, &args, 1));
+        answer(scope, &mut rv, with_host(|h| h.env(&op, &values)));
+    }
+
+    fn call(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+        let (name, values) = (text(scope, &args, 0), text(scope, &args, 1));
+        answer(scope, &mut rv, with_host(|h| h.call(&name, &values).map(Some)));
+    }
+
+    fn hold(_: &mut v8::HandleScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+        with_host(|h| h.hold());
+    }
+
+    fn release(_: &mut v8::HandleScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+        with_host(|h| h.release());
+    }
+
+    fn out(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+        let line = text(scope, &args, 0);
+        print(&line);
+    }
+
+    /// Runs one command, which may be a whole expression over many lines, and answers what it wrote: its
+    /// result once that is there, text as it is and anything else as Node shows it, each ending the line.
+    pub fn run_console_command(command: &str, host: &dyn CliHost) -> String {
         crate::v8_host::init_v8(1);
+        let running = Running::new(host);
         let mut isolate = v8::Isolate::new(v8::CreateParams::default());
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
-
-        let mut handler_obj: HostHandler<'_> = &mut host;
-        let handler_fat_ptr = (&mut handler_obj as *mut HostHandler<'_>) as usize;
-        TL_HOST_PTR.with(|p| *p.borrow_mut() = handler_fat_ptr);
-
-        let out = {
-            let hs = &mut v8::HandleScope::new(&mut isolate);
-            let global_tmpl = v8::ObjectTemplate::new(hs);
-            let k_op = v8::String::new(hs, "__krebs_cli_op").unwrap();
-            global_tmpl.set(k_op.into(), v8::FunctionTemplate::new(hs, cb_cli_op).into());
-            let ctx = v8::Context::new(
-                hs,
-                v8::ContextOptions {
-                    global_template: Some(global_tmpl),
-                    ..Default::default()
-                },
-            );
-            let scope = &mut v8::ContextScope::new(hs, ctx);
-            let tc = &mut v8::TryCatch::new(scope);
-
-            let boot_src = v8::String::new(tc, CLI_BOOTSTRAP_JS).unwrap();
-            if let Some(s) = v8::Script::compile(tc, boot_src, None) {
-                let _ = s.run(tc);
-            }
-
-            let src = match v8::String::new(tc, expr) {
-                Some(s) => s,
-                None => return "error: invalid UTF-8 in CLI expression".to_string(),
-            };
-            let Some(script) = v8::Script::compile(tc, src, None) else {
-                return format_tc_err(tc);
-            };
-            let Some(val) = script.run(tc) else {
-                return format_tc_err(tc);
-            };
-            tc.perform_microtask_checkpoint();
-
-            let resolved = if let Ok(p) = v8::Local::<v8::Promise>::try_from(val) {
-                match p.state() {
-                    v8::PromiseState::Fulfilled => p.result(tc),
-                    v8::PromiseState::Rejected => {
-                        return format!("error: {}", p.result(tc).to_rust_string_lossy(tc));
-                    }
-                    v8::PromiseState::Pending => val,
-                }
-            } else {
-                val
-            };
-
-            let g = ctx.global(tc);
-            let k_fmt = v8::String::new(tc, "__krebs_format_cli").unwrap();
-            if let Some(Ok(fmt_fn)) = g.get(tc, k_fmt.into()).map(v8::Local::<v8::Function>::try_from) {
-                if let Some(s) = fmt_fn.call(tc, g.into(), &[resolved]) {
-                    s.to_rust_string_lossy(tc)
-                } else {
-                    format_tc_err(tc)
-                }
-            } else {
-                resolved.to_rust_string_lossy(tc)
-            }
-        };
-
-        TL_HOST_PTR.with(|p| *p.borrow_mut() = 0);
-        out
+        let scope = &mut v8::HandleScope::new(&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let tc = &mut v8::TryCatch::new(scope);
+        if evaluate(tc, context, command).is_none() {
+            let error = tc.exception().map(|e| e.to_rust_string_lossy(tc));
+            return format!("Error: {}\n", error.unwrap_or_else(|| "the console did not start".into()));
+        }
+        running.output()
     }
 
-    fn format_tc_err(tc: &mut v8::TryCatch<v8::HandleScope>) -> String {
-        if let Some(ex) = tc.exception() {
-            format!("error: {}", ex.to_rust_string_lossy(tc))
-        } else {
-            "error: unknown JS exception".to_string()
+    fn evaluate(
+        tc: &mut v8::TryCatch<v8::HandleScope>,
+        context: v8::Local<v8::Context>,
+        command: &str,
+    ) -> Option<()> {
+        let source = v8::String::new(tc, bundle())?;
+        v8::Script::compile(tc, source, None)?.run(tc)?;
+        let natives = v8::Object::new(tc);
+        let functions: [(&str, v8::Local<v8::Function>); 7] = [
+            ("docs", v8::Function::new(tc, docs)?),
+            ("write", v8::Function::new(tc, write)?),
+            ("env", v8::Function::new(tc, env)?),
+            ("call", v8::Function::new(tc, call)?),
+            ("hold", v8::Function::new(tc, hold)?),
+            ("release", v8::Function::new(tc, release)?),
+            ("out", v8::Function::new(tc, out)?),
+        ];
+        for (name, function) in functions {
+            let name = v8::String::new(tc, name)?;
+            natives.set(tc, name.into(), function.into())?;
         }
+        // The console as screeps-launcher gives it over HTTP: one command, its result written once.
+        let launcher = v8::String::new(tc, "launcher")?;
+        let yes = v8::Boolean::new(tc, true);
+        natives.set(tc, launcher.into(), yes.into())?;
+        let mods = v8::Array::new(tc, MODS.len() as i32);
+        for (i, source) in MODS.iter().enumerate() {
+            let source = v8::String::new(tc, source)?;
+            mods.set_index(tc, i as u32, source.into())?;
+        }
+        let key = v8::String::new(tc, "mods")?;
+        natives.set(tc, key.into(), mods.into())?;
+
+        let global = context.global(tc);
+        let key = v8::String::new(tc, "__cliStart")?;
+        let start = v8::Local::<v8::Function>::try_from(global.get(tc, key.into())?).ok()?;
+        let run = v8::Local::<v8::Function>::try_from(start.call(tc, global.into(), &[natives.into()])?).ok()?;
+        tc.perform_microtask_checkpoint();
+        let command = v8::String::new(tc, command)?;
+        run.call(tc, global.into(), &[command.into()])?;
+        tc.perform_microtask_checkpoint();
+        Some(())
     }
 }
 
 #[cfg(feature = "v8-runtime")]
-pub use imp::eval_cli_js;
+pub use imp::run_console_command;
+
+#[cfg(all(test, feature = "v8-runtime"))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Recorder(RefCell<Vec<&'static str>>);
+
+    impl CliHost for Recorder {
+        fn docs(&self, _: &str) -> Option<String> {
+            self.0.borrow_mut().push("docs");
+            Some(r#"[{"_id":"a","n":1}]"#.into())
+        }
+        fn write(&self, _: &str, _: &str) -> Result<String, String> {
+            self.0.borrow_mut().push("write");
+            Err("refused".into())
+        }
+        fn hold(&self) {
+            self.0.borrow_mut().push("hold");
+        }
+        fn release(&self) {
+            self.0.borrow_mut().push("release");
+        }
+        fn env(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn call(&self, name: &str, _: &str) -> Result<String, String> {
+            Ok(if name == "bots" || name == "strongholdTemplates" { "{}" } else { "null" }.into())
+        }
+    }
+
+    /// A tick between the reading and the writing would be undone by the write.
+    #[test]
+    fn a_change_holds_the_world_from_its_reading_to_its_writing() {
+        for change in ["users.update({_id:'a'},{$set:{n:2}})", "users.removeWhere({_id:'a'})", "users.bulk([{op:'update',id:'a',update:{$set:{n:2}}}])"] {
+            let host = Recorder::default();
+            let answer = run_console_command(&format!("storage.db.{change}"), &host);
+            assert!(answer.contains("refused"), "{answer}");
+            assert_eq!(*host.0.borrow(), ["hold", "docs", "write", "release"], "{change}");
+        }
+    }
+}

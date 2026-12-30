@@ -102,7 +102,9 @@ impl RoomEdits {
                 continue;
             }
             let mut snap = RoomSnapshot::new(room.clone(), docs);
-            snap.last_active = world.rooms.get(&room).map_or(0, |r| r.last_active);
+            if let Some(old) = world.rooms.get(&room) {
+                (snap.last_active, snap.event_log) = (old.last_active, old.event_log.clone());
+            }
             world.install_room(Arc::new(snap));
         }
         self.changes
