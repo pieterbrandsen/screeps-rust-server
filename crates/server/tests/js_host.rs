@@ -378,6 +378,31 @@ fn a_bot_sees_who_owns_what_is_in_its_room() {
     assert_eq!((lines(&out), out.console_error.clone()), (vec!["Bobby,Invader"], None));
 }
 
+/// A highway room holds nothing most of the time, and then has no objects of its own to be known by.
+#[test]
+fn an_observer_shows_an_empty_room_too() {
+    let code = "module.exports.loop = () => {
+        const seen = Game.rooms.E2N1;
+        console.log(Object.keys(Game.rooms).join(), seen ? [seen.find(FIND_STRUCTURES).length, typeof seen.controller].join() : 'unseen');
+        console.log(['E2N1', 'E9N1'].map((room) => Game.getObjectById('watch').observeRoom(room)).join());
+    };";
+    let mut g = Game::new(&[("alice", code), ("bob", "")]);
+    g.world.users.remove("bob");
+    g.world.index.presence.remove("bob");
+    g.world.rooms.remove("E2N1");
+    let mut docs: Vec<_> = g.world.rooms["E1N1"].objects.iter().filter(|d| d.id() != Some("ctrl-alice")).cloned().collect();
+    docs.push(Doc::new(90, obj(r#"{"_id":"ctrl-alice","type":"controller","user":"alice","room":"E1N1","x":5,"y":5,"level":8,"progress":0,"downgradeTime":90000}"#)));
+    docs.push(Doc::new(91, obj(r#"{"_id":"watch","type":"observer","user":"alice","room":"E1N1","x":9,"y":9,"hits":500,"hitsMax":500}"#)));
+    g.world.install_room(Arc::new(RoomSnapshot::new("E1N1".into(), docs)));
+    g.world.index.object_room.insert("watch".into(), "E1N1".into());
+    // The last order counts, and room E9N1 is not in this world.
+    assert_eq!(lines(&g.tick()["alice"]), ["E1N1 unseen", "0,0"]);
+    assert_eq!(lines(&g.tick()["alice"]), ["E1N1 unseen", "0,0"]);
+    g.set_code("alice", &code.replace("'E2N1', 'E9N1'", "'E2N1'"));
+    assert_eq!(lines(&g.tick()["alice"]), ["E1N1 unseen", "0"]);
+    assert_eq!(lines(&g.tick()["alice"]), ["E1N1,E2N1 0,undefined", "0"]);
+}
+
 /// Else the server plays on while every bot rests, and only the players' consoles say why.
 #[test]
 fn a_server_whose_game_api_is_incomplete_finds_out_before_it_plays() {

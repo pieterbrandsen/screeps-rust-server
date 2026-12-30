@@ -1198,6 +1198,8 @@ mod imp {
                 ("E9N9", vec![(10, "sa", "source", "", "")]),
             ];
             for (room, docs) in rooms {
+                let (x, y) = engine::common::room_name_to_xy(room).unwrap();
+                world.meta.insert(room.into(), x, y, engine::world::RoomStatus::Normal);
                 let docs = docs.into_iter().map(|(seq, id, kind, user, more)| engine::doc::Doc::new(seq, object(id, kind, user, more)));
                 world.install_room(std::sync::Arc::new(engine::world::RoomSnapshot::new(room.into(), docs.collect())));
             }

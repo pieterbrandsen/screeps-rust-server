@@ -776,10 +776,11 @@ impl World {
             || self.observed_rooms(user).any(|r| r == room)
     }
 
+    /// Every room of the world can be observed, also one that holds nothing and so has no entry in `rooms`.
     fn observed_rooms<'a, 'u>(&'a self, user: &'u str) -> impl Iterator<Item = &'a str> + use<'a, 'u> {
         let own = self.index.presence.get(user).into_iter().flatten();
         let observed = own.filter_map(|r| self.rooms.get(r)).flat_map(|r| &r.observed);
-        let observed = observed.filter(move |(u, room)| u == user && self.rooms.contains_key(room));
+        let observed = observed.filter(move |(u, room)| u == user && self.meta.index_of(room).is_some());
         observed.map(|(_, room)| room.as_str())
     }
 
