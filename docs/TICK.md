@@ -25,7 +25,8 @@ A paused game does not get to the tick, unless the console asked for a number of
 the lane then set each player's CPU (`crates/server/src/lane_rules.rs::before_tick`).
 
 `crates/engine/src/tick.rs::step` starts the room history afresh when somebody moved the clock, and adds what changed between
-two ticks from outside, such as a flag or an object that the console wrote, to the history of this tick.
+two ticks from outside, such as a flag or an object that the console wrote, to the history of this tick. A piece of history
+that begins there shows the room as it was before.
 
 ## P1: bots
 
@@ -42,6 +43,9 @@ two ticks from outside, such as a flag or an object that the console wrote, to t
 | Send it through a pipe and wait | `crates/runtime/src/js_host.rs::run` |
 | Parse it, build `Game`, run the loop, write `Memory` and the orders as text | `__krebs_run_tick` in `tools/bundle-api.js` |
 | Read the orders back | `crates/runtime/src/v8_host.rs::read_run` |
+
+The objects go in the official order (`v8_host.rs::objects_in_order`): others' objects first, then the bot's own over all
+rooms, oldest first. A bot that goes through `Game.creeps` acts in that order, so another order plays another game.
 
 What came from outside since the bot's last tick goes along: console commands, and `Memory` or segments that the console or
 the API replaced. The commands run after the loop, each one time, and their answers come back with the orders. A bot that calls
@@ -66,8 +70,8 @@ Each active room is worked out by itself from its own state of the last tick.
 
 - **Normal path**, `crates/engine/src/processor/room_tick.rs::process_room_m1`: first the game's own creatures decide what they
   want, source keepers and raiders in `crates/engine/src/processor/npc.rs`, strongholds in
-  `crates/engine/src/processor/stronghold.rs::decide`; a room without them skips this. Then room orders, then the orders of
-  every object in the official order, then movement (`crates/engine/src/processor/movement.rs`), then the upkeep of every object
+  `crates/engine/src/processor/stronghold.rs::decide`; a room without them skips this. Then room orders, then the orders
+  to each object in the order in which the bot gave them (`crates/engine/src/intents.rs::ObjectOrders`), then movement (`crates/engine/src/processor/movement.rs`), then the upkeep of every object
   (`crates/engine/src/processor/upkeep.rs::tick_object`). A room that fails keeps its last state.
   A room in which nothing happened sleeps until something in it is due.
 - **Fast path**, `crates/engine/src/processor/hot_room.rs::process_tick`: plain columns of numbers in place of objects. It needs
@@ -79,7 +83,8 @@ Each active room is worked out by itself from its own state of the last tick.
 
 New objects get their id and their place in the order here, on one thread, because ids must not depend on timing. Changed
 rooms replace the old ones (`crates/engine/src/world.rs::install_room`), and the changes go into the room history
-(`crates/engine/src/tick.rs::record_history`).
+(`crates/engine/src/tick.rs::record_history`). As on the official server, a new
+object goes into the history of the next tick, except a pile, and what dies on its own turn leaves it then too.
 
 ## P5: global
 
@@ -166,8 +171,7 @@ Largest first, for each kind of bot.
 These make a tick look cheaper than on the official server, so keep them in mind with every comparison.
 
 - The fast path of P3 keeps no event log, so `Room.getEventLog()` is empty there. `serve` does not use that path.
-- An event log is not saved, so a bot misses that of the last tick before a restart. Its lines are in the order of the
-  room's objects, not in the order in which the bot gave its orders.
+- An event log is not saved, so a bot misses that of the last tick before a restart.
 
 Three things differ from the official server on purpose:
 

@@ -94,10 +94,11 @@ const driver = {
         const users = {};
         for (const [user, given] of Object.entries(intents)) {
             const objects = {};
-            const here = db['rooms.objects'].filter(o => o.room === name);
+            const here = new Set(db['rooms.objects'].filter(o => o.room === name).map(o => o._id));
             if (given.room && given.room[name]) objects.room = clone(given.room[name]);
-            for (const o of here) {
-                if (given.objects && given.objects[o._id]) objects[o._id] = clone(given.objects[o._id]);
+            // In the order of the bot, which the real driver keeps.
+            for (const [id, orders] of Object.entries(given.objects || {})) {
+                if (here.has(id)) objects[id] = clone(orders);
             }
             users[user] = { objects };
         }

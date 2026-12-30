@@ -651,7 +651,7 @@ mod tests {
             let mut intents = UserIntents::new();
             let mut mv = Obj::new();
             mv.set(atom!("direction"), Val::Num(3.0)); // RIGHT: (24,25) -> (25,25)
-            intents.objects.entry(creep_id_move.clone()).or_default().insert("move".into(), mv);
+            intents.objects.of(&creep_id_move).insert("move".into(), mv);
             out.intents = intents;
             out
         });

@@ -61,11 +61,45 @@ impl TypedIntent {
     }
 }
 
+/// The orders for each object, in the order in which the bot gave them: who comes first decides who gets the last energy.
+#[derive(Clone, Debug, Default)]
+pub struct ObjectOrders {
+    list: Vec<(String, HashMap<String, Obj>)>,
+    places: HashMap<String, usize>,
+}
+
+impl ObjectOrders {
+    /// The orders of this object, which joins the end of the line when it has none yet.
+    pub fn of(&mut self, id: &str) -> &mut HashMap<String, Obj> {
+        let place = match self.places.get(id) {
+            Some(place) => *place,
+            None => {
+                self.places.insert(id.to_string(), self.list.len());
+                self.list.push((id.to_string(), HashMap::new()));
+                self.list.len() - 1
+            }
+        };
+        &mut self.list[place].1
+    }
+
+    pub fn get(&self, id: &str) -> Option<&HashMap<String, Obj>> {
+        self.places.get(id).map(|place| &self.list[*place].1)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &HashMap<String, Obj>)> {
+        self.list.iter().map(|(id, orders)| (id, orders))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+}
+
 /// Structured user intents produced by any runner mode (P1 -> P2).
 #[derive(Clone, Debug, Default)]
 pub struct UserIntents {
     /// Object-level intents keyed by `object_id -> intent_name -> payload`.
-    pub objects: HashMap<String, HashMap<String, Obj>>,
+    pub objects: ObjectOrders,
     /// Zero-allocation flat typed intents (used by high-density `Native` bots).
     pub typed: Vec<TypedIntent>,
     /// Room-level intents keyed by `room_name -> intent_name -> payloads`; a bot may give the
@@ -85,7 +119,7 @@ impl UserIntents {
     /// Counts billable intents (excludes `say` and `pull` per vanilla Screeps billing).
     pub fn billable_count(&self) -> usize {
         let mut count = self.typed.len();
-        for intents in self.objects.values() {
+        for intents in self.objects.iter().map(|(_, orders)| orders) {
             for name in intents.keys() {
                 if name != "say" && name != "pull" {
                     count += 1;

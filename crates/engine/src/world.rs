@@ -6,7 +6,7 @@ use crate::constants::{EFFECT_COLLAPSE_TIMER, EFFECT_INVULNERABILITY, INVADER_CO
 use crate::doc::{DocRef, Obj, Val};
 use crate::ids::IdGen;
 use crate::policy::Policy;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -588,10 +588,41 @@ pub fn vision_owner(obj: &Obj) -> Option<&str> {
     obj.get("user").and_then(Val::as_str)
 }
 
+fn site_owner(obj: &Obj) -> Option<&str> {
+    let is_site = obj.get("type").and_then(Val::as_str) == Some("constructionSite");
+    is_site.then(|| obj.get("user").and_then(Val::as_str)).flatten()
+}
+
+/// Brings up to date which players `owner` finds in this room. Returns whether there is one.
+fn index_owners(
+    index: &mut HashMap<String, HashSet<String>>, room: &RoomSnapshot, owner: fn(&Obj) -> Option<&str>,
+) -> bool {
+    for doc in &room.objects {
+        let Some(user) = owner(&doc.obj) else { continue };
+        if !index.get(user).is_some_and(|rooms| rooms.contains(&room.name)) {
+            index.entry(user.to_string()).or_default().insert(room.name.clone());
+        }
+    }
+    let mut has_owner = false;
+    for (user, rooms) in index.iter_mut() {
+        if rooms.contains(&room.name) {
+            if room.objects.iter().any(|d| owner(&d.obj) == Some(user.as_str())) {
+                has_owner = true;
+            } else {
+                rooms.remove(&room.name);
+            }
+        }
+    }
+    index.retain(|_, rooms| !rooms.is_empty());
+    has_owner
+}
+
 /// Cross-room indexes maintained incrementally via P3 deltas.
 #[derive(Clone, Debug, Default)]
 pub struct WorldIndex {
     pub presence: HashMap<String, HashSet<String>>,      // userId -> rooms
+    /// The rooms with a construction site of the player. A site does not show its room to its owner.
+    pub sites: HashMap<String, HashSet<String>>,
     pub object_room: HashMap<String, String>,            // objId -> room
     /// Creeps that wait to cross into another room.
     pub movers: Vec<String>,
@@ -657,6 +688,8 @@ pub struct World {
     pub rooms_dirty: bool,
     /// Objects changed between two ticks, for the room history: the room, the object's id and what it became.
     pub outside_changes: Vec<(String, String, Option<DocRef>)>,
+    /// The objects of rooms before a change that the room history has yet to record.
+    pub rooms_before: BTreeMap<String, Vec<DocRef>>,
 }
 
 impl World {
@@ -687,11 +720,20 @@ impl World {
             latest_view,
             rooms_dirty: true,
             outside_changes: Vec::new(),
+            rooms_before: BTreeMap::new(),
         }
     }
 
     pub fn game_time(&self) -> u64 {
         self.policy.vclock.game_time
+    }
+
+    /// Keeps the objects of a room as they are now, for a history that starts with the change that follows.
+    pub fn remember_room(&mut self, name: &str) {
+        if !self.rooms_before.contains_key(name) {
+            let objects = self.rooms.get(name).map_or_else(Vec::new, |r| r.objects.clone());
+            self.rooms_before.insert(name.to_string(), objects);
+        }
     }
 
     /// Notes that a tick without orders changed nothing in this room, which sleeps until its next timer.
@@ -710,6 +752,20 @@ impl World {
         present.map(String::as_str).chain(self.observed_rooms(user)).collect()
     }
 
+    /// A player's objects in every room, oldest first, each with its room.
+    pub fn objects_of<'a>(&'a self, user: &str) -> Vec<(&'a str, &'a DocRef)> {
+        let index = &self.index;
+        let rooms: BTreeSet<&String> = [&index.presence, &index.sites].iter().filter_map(|i| i.get(user)).flatten().collect();
+        let mut own: Vec<_> = rooms
+            .into_iter()
+            .filter_map(|name| self.rooms.get(name))
+            .flat_map(|room| room.objects.iter().map(|d| (room.name.as_str(), d)))
+            .filter(|(_, d)| d.get("user").and_then(Val::as_str) == Some(user))
+            .collect();
+        own.sort_by_key(|(_, d)| d.seq);
+        own
+    }
+
     pub fn is_visible(&self, user: &str, room: &str) -> bool {
         self.index.presence.get(user).is_some_and(|own| own.contains(room))
             || self.observed_rooms(user).any(|r| r == room)
@@ -725,23 +781,8 @@ impl World {
     /// Puts a room's new state in place, and brings up to date who sees it and when it is due.
     pub fn install_room(&mut self, snap: Arc<RoomSnapshot>) {
         let name = snap.name.clone();
-        for doc in &snap.objects {
-            let Some(user) = vision_owner(&doc.obj) else { continue };
-            if !self.index.presence.get(user).is_some_and(|rooms| rooms.contains(&name)) {
-                self.index.presence.entry(user.to_string()).or_default().insert(name.clone());
-            }
-        }
-        let mut is_seen = false;
-        for (user, rooms) in &mut self.index.presence {
-            if rooms.contains(&name) {
-                if snap.objects.iter().any(|d| vision_owner(&d.obj) == Some(user.as_str())) {
-                    is_seen = true;
-                } else {
-                    rooms.remove(&name);
-                }
-            }
-        }
-        self.index.presence.retain(|_, rooms| !rooms.is_empty());
+        let is_seen = index_owners(&mut self.index.presence, &snap, vision_owner);
+        index_owners(&mut self.index.sites, &snap, site_owner);
         // Nobody's presence wakes this room, so its own timers have to.
         if !is_seen {
             self.index.force_update.push(Reverse((snap.due(self.game_time() + 1), name.clone())));

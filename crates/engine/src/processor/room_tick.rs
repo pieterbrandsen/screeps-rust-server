@@ -15,17 +15,18 @@ use crate::processor::npc::{self, Sides, Wishes};
 use crate::processor::scope::{is, is_any, num, put, stored, text, Around, Effects, Scope, Thing, INVADER, KEEPER};
 use crate::processor::{creeps, power_creeps, spawns, stronghold, structures, upkeep, RoomCrash, RoomOutcome};
 use crate::world::{RoomSnapshot, RoomTerrain};
-use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-/// Room intents routed in P2 for a single room (`object_id -> intent_name -> payload`).
-pub type RoomIntents = HashMap<String, HashMap<String, Obj>>;
+/// What the players ordered in one room.
+pub type RoomIntents = crate::intents::ObjectOrders;
 
 #[derive(Debug)]
 pub struct PendingInsert {
     pub temp_id: u64,
     pub data: Obj,
+    /// A pile that was there when the objects had their own turn: the official history shows it in this tick.
+    pub is_shown_now: bool,
 }
 
 #[derive(Debug)]
@@ -35,6 +36,8 @@ pub struct P3RoomResult {
     pub pending_inserts: Vec<PendingInsert>,
     /// Finalized docs for existing objects (excluding `pending_inserts`) ready to install in P4.
     pub surviving_docs: Vec<DocRef>,
+    /// The removed objects that were still there for their own turn, so that the official history shows them once more.
+    pub shown_once_more: Vec<String>,
     /// `true` if nothing in the room mutated (so P4 keeps `prev` `Arc<RoomSnapshot>` pointer-equal).
     pub unchanged: bool,
     /// The room's event log of this tick, or nothing when nothing happened that belongs in it.
@@ -56,6 +59,7 @@ fn untouched(prev: &RoomSnapshot, crash: Option<String>) -> P3RoomResult {
         },
         pending_inserts: Vec::new(),
         surviving_docs: Vec::new(),
+        shown_once_more: Vec::new(),
         unchanged: true,
         event_log: None,
         is_quiet: true,
@@ -143,9 +147,8 @@ fn process(
         carry_out(&mut s, o, given);
     }
     if !intents.is_empty() {
-        for key in s.objects.keys_snapshot() {
-            let Some(given) = intents.get(key.as_str()) else { continue };
-            let Some(o) = s.objects.get(key.as_str()) else { continue };
+        for (id, given) in intents.iter() {
+            let Some(o) = s.objects.get(id) else { continue };
             // Nothing may start to grow in a spawn that a nuke is about to empty.
             if nuke_lands && given.contains_key("createCreep") {
                 let mut rest = given.clone();
@@ -165,13 +168,20 @@ fn process(
         .filter(|(_, o)| is_any(o, &["spawn", "extension"]) && !truthy(&o.get("off")))
         .map(|(_, o)| stored(o, "energy"))
         .sum();
-    for key in s.objects.keys_snapshot() {
+    let had_a_turn = s.objects.keys_snapshot();
+    for key in &had_a_turn {
         if let Some(o) = s.objects.get(key.as_str()) {
             upkeep::tick_object(&mut s, &o);
         }
     }
     s.flush_logs();
-    result(prev, &s)
+    let mut res = result(prev, &s);
+    let had_a_turn = |id: &str| had_a_turn.iter().any(|key| key.as_str() == id);
+    res.shown_once_more = res.outcome.removed_ids.iter().filter(|id| had_a_turn(id)).cloned().collect();
+    for (made, (key, node)) in res.pending_inserts.iter_mut().zip(&s.made) {
+        made.is_shown_now = is(node, "energy") && had_a_turn(key);
+    }
+    res
 }
 
 fn carry_out(s: &mut Scope, o: &Thing, given: &Orders) {
@@ -231,7 +241,7 @@ fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
     for (i, (_, node)) in s.made.iter().enumerate() {
         let mut data = visible(node);
         data.remove("_id");
-        res.pending_inserts.push(PendingInsert { temp_id: i as u64 + 1, data });
+        res.pending_inserts.push(PendingInsert { temp_id: i as u64 + 1, data, is_shown_now: false });
     }
     res.event_log = (!s.events.is_empty()).then(|| format!("[{}]", s.events).into());
     // What happened is told for one tick, so the room may not rest before that is wiped.

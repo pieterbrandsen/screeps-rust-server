@@ -6,12 +6,12 @@
 //!
 //! Preserves column-major 2-bit terrain packing (625 B/room), exact binary
 //! heap tie-breaking (`<=` bubble-up, `>=` sink favoring right child,
-//! reverse linear-scan update), `(u32)(h as f64 * w)` truncation, exact
+//! reverse linear-scan update), `(u32)(h as f64 * w)` truncation, which wraps around, exact
 //! neighbor push order, option clamping, and `roomCallback` semantics.
 
+use std::any::Any;
 use std::collections::HashSet;
 use std::sync::Arc;
-use util::num::to_int32;
 
 pub const K_WORLD_SIZE: i32 = 255;
 pub const K_MAX_ROOMS: usize = 64;
@@ -234,6 +234,35 @@ pub enum RoomCbResult {
     Blocked,
     /// Column-major 2500-byte CostMatrix (`x * 50 + y`).
     CostMatrix(Vec<u8>),
+    /// The same, read where the bot keeps it: what a later callback writes in it counts from then on.
+    LiveMatrix(LiveMatrix),
+}
+
+/// A cost matrix that somebody else can change during the search. The official pathfinder reads a bot's matrix in
+/// place, so a bot that uses one matrix for several rooms gets the values of the last one in all of them.
+pub struct LiveMatrix {
+    tiles: *const u8,
+    _owner: Box<dyn Any + Send>,
+}
+
+// SAFETY: it is read only during the search it was given to, on the thread of that search. Until the next
+// search lets go of it, only its owner moves along, and that may be dropped anywhere.
+unsafe impl Send for LiveMatrix {}
+
+impl LiveMatrix {
+    /// # Safety
+    /// `tiles` must point to 2500 bytes that stay there for as long as `owner` lives, and only the thread that
+    /// searches may change them.
+    pub unsafe fn new(tiles: *const u8, owner: Box<dyn Any + Send>) -> Self {
+        Self { tiles, _owner: owner }
+    }
+
+    #[inline]
+    fn get(&self, tile: usize) -> u8 {
+        assert!(tile < ROOM_TILES);
+        // SAFETY: within the 2500 bytes that `new` was promised.
+        unsafe { *self.tiles.add(tile) }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -263,54 +292,6 @@ impl Default for SearchOptions {
             max_cost: u32::MAX,
             max_rooms: 16,
             flee: false,
-        }
-    }
-}
-
-impl SearchOptions {
-    /// Applies exact `@screeps/driver/lib/path-finder.js` option clamping rules.
-    pub fn from_js_raw(
-        plain_cost: Option<f64>,
-        swamp_cost: Option<f64>,
-        heuristic_weight: Option<f64>,
-        max_ops: Option<f64>,
-        max_cost: Option<f64>,
-        max_rooms: Option<f64>,
-        flee: bool,
-    ) -> Self {
-        let p = plain_cost.map(to_int32).unwrap_or(0);
-        let plain_cost = (if p == 0 { 1 } else { p }).clamp(1, 254) as u32;
-
-        let s = swamp_cost.map(to_int32).unwrap_or(0);
-        let swamp_cost = (if s == 0 { 5 } else { s }).clamp(1, 254) as u32;
-
-        let hw = match heuristic_weight {
-            Some(w) if w != 0.0 && !w.is_nan() => w,
-            _ => 1.2,
-        };
-        let heuristic_weight = hw.clamp(1.0, 9.0);
-
-        let mo = max_ops.map(to_int32).unwrap_or(0);
-        let max_ops = (if mo == 0 { 2000 } else { mo }).max(1) as u32;
-
-        let mc = max_cost.map(to_int32).unwrap_or(0);
-        let max_cost = if mc == 0 {
-            u32::MAX
-        } else {
-            mc.max(1) as u32
-        };
-
-        let mr = max_rooms.map(to_int32).unwrap_or(0);
-        let max_rooms = (if mr == 0 { 16 } else { mr }).clamp(1, 64) as u8;
-
-        Self {
-            plain_cost,
-            swamp_cost,
-            heuristic_weight,
-            max_ops,
-            max_cost,
-            max_rooms,
-            flee,
         }
     }
 }
@@ -488,7 +469,7 @@ impl BinaryHeap {
 
 struct RoomInfo {
     terrain: Arc<[u8; 625]>,
-    cost_matrix: Option<Vec<u8>>,
+    cost_matrix: Option<LiveMatrix>,
     pos: MapPos,
 }
 
@@ -496,7 +477,7 @@ impl RoomInfo {
     #[inline]
     fn look_terrain(&self, xx: u8, yy: u8) -> u8 {
         if let Some(cm) = &self.cost_matrix {
-            let v = cm[(xx as usize) * 50 + (yy as usize)];
+            let v = cm.get((xx as usize) * 50 + (yy as usize));
             if v != 0 {
                 return v;
             }
@@ -604,7 +585,7 @@ impl PathFinder {
 
             let pos = self.pos_from_index(cur_idx);
             let h_cost = self.heuristic(pos);
-            let hw_h = (h_cost as f64 * self.heuristic_weight) as u32;
+            let hw_h = (h_cost as f64 * self.heuristic_weight) as i64 as u32;
             let g_cost = cur_f.wrapping_sub(hw_h);
 
             if h_cost == 0 {
@@ -617,7 +598,7 @@ impl PathFinder {
                 min_node_h_cost = h_cost;
                 min_node_g_cost = g_cost;
             }
-            if g_cost.saturating_add(h_cost) > opts.max_cost {
+            if g_cost.wrapping_add(h_cost) > opts.max_cost {
                 break;
             }
 
@@ -691,9 +672,12 @@ impl PathFinder {
                 }
                 RoomCbResult::CostMatrix(cm) => {
                     if cm.len() == ROOM_TILES {
-                        cost_matrix = Some(cm);
+                        let tiles = cm.as_ptr();
+                        // SAFETY: the bytes of a `Vec` stay in place when it moves, and nobody can change this one.
+                        cost_matrix = Some(unsafe { LiveMatrix::new(tiles, Box::new(cm)) });
                     }
                 }
+                RoomCbResult::LiveMatrix(live) => cost_matrix = Some(live),
             }
         }
         self.room_table.push(RoomInfo {
@@ -746,7 +730,7 @@ impl PathFinder {
         if self.open_closed.is_closed(index as usize) {
             return Ok(());
         }
-        let h_cost = (self.heuristic(node) as f64 * self.heuristic_weight) as u32;
+        let h_cost = (self.heuristic(node) as f64 * self.heuristic_weight) as i64 as u32;
         let f_cost = h_cost.wrapping_add(g_cost);
 
         if self.open_closed.is_open(index as usize) {
@@ -779,7 +763,7 @@ impl PathFinder {
         let lx = (pos.xx % 50) as u8;
         let ly = (pos.yy % 50) as u8;
         if let Some(cm) = &info.cost_matrix {
-            let tmp = cm[(lx as usize) * 50 + (ly as usize)];
+            let tmp = cm.get((lx as usize) * 50 + (ly as usize));
             if tmp != 0 {
                 return Ok(if tmp == 0xff { OBSTACLE } else { tmp as u32 });
             }

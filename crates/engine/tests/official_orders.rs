@@ -97,7 +97,7 @@ fn orders_of(scenario: &Json) -> HashMap<String, UserIntents> {
     for (user, given) in fields(scenario.get("intents")) {
         let mut intents = UserIntents::new();
         for (id, orders) in fields(given.get("objects")) {
-            let by_name = intents.objects.entry(id.clone()).or_default();
+            let by_name = intents.objects.of(id);
             by_name.extend(fields(Some(orders)).iter().map(|(n, o)| (n.clone(), sanitize_intent(n, &obj(o), &custom))));
         }
         for (room, orders) in fields(given.get("room")) {
@@ -199,7 +199,7 @@ fn typed(intents: &UserIntents) -> Option<Vec<TypedIntent>> {
         return None;
     }
     let mut out = Vec::new();
-    for (id, by_name) in &intents.objects {
+    for (id, by_name) in intents.objects.iter() {
         let actor = Id::try_from_str(id)?;
         for (name, o) in by_name {
             let target = || o.get("id").and_then(Val::as_str).and_then(Id::try_from_str);
