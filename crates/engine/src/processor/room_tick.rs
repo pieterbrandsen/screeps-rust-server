@@ -229,8 +229,8 @@ fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
         res.pending_inserts.push(PendingInsert { temp_id: i as u64 + 1, data });
     }
     res.event_log = (!s.events.is_empty()).then(|| format!("[{}]", s.events).into());
-    // An event log lasts one tick, so a room that had one is changed when it is gone.
-    res.is_quiet &= res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
+    // An event log lasts one tick: a room that has one runs again, and is changed when the log is gone.
+    res.is_quiet &= res.event_log.is_none() && res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
     res.unchanged = res.event_log.is_none()
         && prev.event_log.is_none()
         && res.outcome.updated_docs.is_empty() && res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();

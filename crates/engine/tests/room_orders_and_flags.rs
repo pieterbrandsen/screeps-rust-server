@@ -423,3 +423,21 @@ fn the_list_of_obstacles_is_the_one_bots_read() {
     let official: Vec<&str> = list.split(',').map(|t| t.trim().trim_matches('"')).collect();
     assert_eq!(engine::constants::OBSTACLE_OBJECT_TYPES, official);
 }
+
+/// Healing a healthy creep changes nothing but is an event, so the same order twice leaves only an event log.
+#[test]
+fn an_event_log_lasts_one_tick_when_nothing_else_changed() {
+    let medic = format!(
+        r#"{{"_id":"medic","type":"creep","name":"medic","user":"guest","room":"{ROOM}","x":25,"y":25,"hits":200,"hitsMax":200,
+        "fatigue":0,"ageTime":90000,"store":{{}},"storeCapacity":0,"body":[{{"type":"heal","hits":100}},{{"type":"move","hits":100}}]}}"#
+    );
+    let mut w = world(1, &[&medic]);
+    for _ in 0..3 {
+        tick_with(&mut w, "guest", &[], &[("medic", "heal", r#"{"id":"medic"}"#)]);
+        assert!(w.rooms.get(ROOM).unwrap().event_log.is_some());
+    }
+    for _ in 0..2 {
+        tick(&mut w, "guest", &[]);
+        assert_eq!(w.rooms.get(ROOM).unwrap().event_log, None);
+    }
+}
