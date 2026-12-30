@@ -83,8 +83,8 @@ fn start_in(dir: std::path::PathBuf) -> (Server, u16, u16) {
     let server = Server(child, dir);
 
     let start = Instant::now();
-    while TcpStream::connect(("127.0.0.1", cli)).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(30), "the console never opened");
+    while [http, cli].iter().any(|port| TcpStream::connect(("127.0.0.1", *port)).is_err()) {
+        assert!(start.elapsed() < Duration::from_secs(30), "the server never opened its ports");
         std::thread::sleep(Duration::from_millis(50));
     }
     (server, http, cli)
