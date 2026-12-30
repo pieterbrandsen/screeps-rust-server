@@ -7,13 +7,78 @@ use crate::intents::UserIntents;
 use crate::world::RoomBlob;
 use std::collections::HashMap;
 use std::sync::Arc;
+use util::json::{self, Json};
 use util::jsstr::JsStr;
+
+/// One module of a player's code, as `POST /api/user/code` takes it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CodeModule {
+    Text(String),
+    /// Base64 of a binary module such as compiled WebAssembly.
+    Binary(String),
+}
+
+/// Shared, because the runner receives a player's whole code every tick.
+pub type CodeModules = Arc<HashMap<String, CodeModule>>;
+
+impl From<&str> for CodeModule {
+    fn from(s: &str) -> Self {
+        CodeModule::Text(s.to_string())
+    }
+}
+
+impl From<String> for CodeModule {
+    fn from(s: String) -> Self {
+        CodeModule::Text(s)
+    }
+}
+
+impl CodeModule {
+    pub fn from_json(v: &Json) -> Option<Self> {
+        if let Some(text) = v.as_str() {
+            return Some(CodeModule::Text(text.to_string()));
+        }
+        let data = v.get("binary")?.as_str()?;
+        Some(CodeModule::Binary(data.to_string()))
+    }
+}
+
+/// Appends `{"name": "source" | {"binary": "..."}}` in a stable order.
+pub fn write_modules_json(modules: &HashMap<String, CodeModule>, out: &mut String) {
+    let mut names: Vec<&String> = modules.keys().collect();
+    names.sort();
+    out.push('{');
+    for (i, name) in names.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json::write_json_string(out, name);
+        out.push(':');
+        match &modules[name] {
+            CodeModule::Text(s) => json::write_json_string(out, s),
+            CodeModule::Binary(s) => {
+                out.push_str(r#"{"binary":"#);
+                json::write_json_string(out, s);
+                out.push('}');
+            }
+        }
+    }
+    out.push('}');
+}
+
+/// Reads a modules object; entries that are neither text nor binary are left out.
+pub fn read_modules_json(v: &Json) -> HashMap<String, CodeModule> {
+    let entries = v.as_obj().into_iter().flatten();
+    entries
+        .filter_map(|(name, m)| Some((name.clone(), CodeModule::from_json(m)?)))
+        .collect()
+}
 
 #[derive(Clone, Debug)]
 pub struct CodeBundle {
     pub branch: String,
     pub timestamp: u64,
-    pub modules: HashMap<String, String>,
+    pub modules: CodeModules,
 }
 
 #[derive(Clone, Debug)]
@@ -46,7 +111,7 @@ pub struct RunOutput {
     pub memory: Option<JsStr>,
     pub memory_segments: HashMap<u8, JsStr>,
     pub inter_shard_memory: Option<JsStr>,
-    pub console_log: Vec<String>,
+    pub console_log: Vec<(String, bool)>,
     pub console_error: Option<String>,
     pub visuals: HashMap<String, Vec<String>>,
     pub cpu_used_raw_ms: f64,

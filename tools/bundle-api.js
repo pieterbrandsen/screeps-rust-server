@@ -276,7 +276,13 @@ let _accessibleRoomsJson = '[]';
 let _userCode = {};
 let _userMemoryStr = '{}';
 let _userCodeTs = 1;
-let _userSegments = Object.create(null);
+const MEMORY_LIMIT = 2 * 1024 * 1024;
+const SEGMENT_LIMIT = 100 * 1024;
+const LOG_LINES_LIMIT = 1000;
+const LOG_CHARS_LIMIT = 256 * 1024;
+let _savedMemoryStr = _userMemoryStr;
+let _savedSegments = Object.create(null);
+let _activeSegments = [];
 let _interShard = '';
 let _shardName = 'shard0';
 let _remoteInterShard = Object.create(null);
@@ -321,6 +327,74 @@ globalThis.InterShardMemory = Object.freeze({
             : '';
     }
 });
+
+// What a bot starts with: its memory and segments from before a restart.
+globalThis.__krebs_load_user = function(memoryStr, segments, interShard) {
+    _userMemoryStr = _savedMemoryStr = memoryStr || '{}';
+    for (const id in segments) _savedSegments[id] = segments[id];
+    _interShard = interShard || '';
+};
+
+// The memory to save, or nothing when it is still what was saved last.
+globalThis.__krebs_changed_memory = function() {
+    if (_userMemoryStr === _savedMemoryStr) return undefined;
+    _savedMemoryStr = _userMemoryStr;
+    return _userMemoryStr;
+};
+
+// The segments a bot asked for in an earlier tick. They stay active until it asks for others.
+function _visibleSegments() {
+    const segments = Object.create(null);
+    for (let i = 0; i < _activeSegments.length; i++) {
+        segments[_activeSegments[i]] = _savedSegments[_activeSegments[i]] || '';
+    }
+    return segments;
+}
+
+function _segmentId(value) {
+    const id = parseInt(value);
+    if (!(id >= 0 && id <= 99)) throw new Error('"' + value + '" is not a valid segment ID');
+    return id;
+}
+
+function _setActiveSegments(ids) {
+    if (!Array.isArray(ids)) throw new Error('"' + ids + '" is not an array');
+    if (ids.length > 10) throw new Error('Only 10 memory segments can be active at the same time');
+    _activeSegments = ids.map(_segmentId);
+}
+
+function _changedSegments(segments) {
+    const keys = Object.keys(segments);
+    if (keys.length > 10) throw new Error('Cannot save more than 10 memory segments on the same tick');
+    for (const key of keys) {
+        _segmentId(key);
+        if (typeof segments[key] !== 'string') throw new Error('Memory segment #' + key + ' is not a string');
+        if (segments[key].length > SEGMENT_LIMIT) {
+            throw new Error('Memory segment #' + key + ' has exceeded 100 KB length limit');
+        }
+    }
+    const changed = Object.create(null);
+    for (const key of keys) {
+        const id = _segmentId(key);
+        if (segments[key] !== _savedSegments[id]) changed[id] = _savedSegments[id] = segments[key];
+    }
+    return changed;
+}
+
+function _logLines(msgs) {
+    const lines = [];
+    let chars = 0;
+    for (let i = 0; i < msgs.length && i < LOG_LINES_LIMIT; i++) {
+        const text = String(msgs[i].message);
+        chars += text.length;
+        if (chars > LOG_CHARS_LIMIT) {
+            lines.push(['[the rest of this tick was cut off]', true]);
+            break;
+        }
+        lines.push([text, msgs[i].escape !== false]);
+    }
+    return lines;
+}
 
 globalThis.__krebs_set_code = function(modulesObj, ts) {
     _userCode = modulesObj;
@@ -388,10 +462,10 @@ globalThis.__krebs_run_tick = function(dataJson) {
 
     const rawMemory = Object.create(null, {
         get: { value: () => data.userMemory.data },
-        set: { value: (v) => { if (typeof v !== 'string') throw new Error('Raw memory value is not a string'); if (rawMemory._parsed) delete rawMemory._parsed; data.userMemory.data = v; } },
-        segments: { value: _userSegments },
+        set: { value: (v) => { if (typeof v !== 'string') throw new Error('Raw memory value is not a string'); if (v.length > MEMORY_LIMIT) throw new Error('Raw memory length exceeded 2 MB limit'); if (rawMemory._parsed) delete rawMemory._parsed; data.userMemory.data = v; } },
+        segments: { value: _visibleSegments() },
         interShardSegment: { value: _interShard, writable: true },
-        setActiveSegments: { value: () => {} },
+        setActiveSegments: { value: _setActiveSegments },
         setPublicSegments: { value: () => {} },
         setDefaultPublicSegment: { value: () => {} },
         setActiveForeignSegment: { value: () => {} },
@@ -415,10 +489,18 @@ globalThis.__krebs_run_tick = function(dataJson) {
     }
     const tLoop = __krebs_cpu_ns();
 
-    if (rawMemory._parsed) {
-        _userMemoryStr = _origJsonStringify(rawMemory._parsed);
-    } else {
-        _userMemoryStr = data.userMemory.data;
+    try {
+        const next = rawMemory._parsed ? _origJsonStringify(rawMemory._parsed) : data.userMemory.data;
+        if (next.length > MEMORY_LIMIT) throw new Error('Raw memory length exceeded 2 MB limit');
+        _userMemoryStr = next;
+    } catch (e) {
+        errStr = errStr || String((e && e.stack) || e);
+    }
+    let segments;
+    try {
+        segments = _changedSegments(rawMemory.segments);
+    } catch (e) {
+        errStr = errStr || String((e && e.stack) || e);
     }
     _interShard = rawMemory.interShardSegment || _interShard || '';
     const msgs = _fakeConsole.getMessages(data.user._id) || [];
@@ -429,6 +511,8 @@ globalThis.__krebs_run_tick = function(dataJson) {
         error: errStr,
         logCount: msgs.length,
         firstLog: msgs.length > 0 ? msgs[0].message : null,
+        logs: _logLines(msgs),
+        segments,
         nsParse: tParse - t0,
         nsSetup: tSetup - tParse,
         nsLoop: tLoop - tSetup,

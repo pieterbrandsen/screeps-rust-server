@@ -541,7 +541,7 @@ mod tests {
         .unwrap();
         let room = rooms[0].clone();
         let mut u = UserState::new("u1".into(), "alice".into(), 20, world.policy.vclock.now_ms());
-        u.code_modules.insert("main".into(), "// bot".into());
+        Arc::make_mut(&mut u.code_modules).insert("main".into(), "// bot".into());
         world.users.insert("u1".into(), u);
         world.index.presence.entry("u1".into()).or_default().insert(room.clone());
         (world, room)

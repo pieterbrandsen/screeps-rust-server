@@ -3,6 +3,8 @@
 //! ONLY `runtime` (and transitively `server`) may link `v8`.
 
 pub mod doc_reuse;
+#[cfg(feature = "v8-runtime")]
+pub mod js_host;
 pub mod native_starter;
 pub mod sched;
 pub mod server_isolate;
@@ -12,7 +14,8 @@ pub mod v8_host;
 use engine::intents::UserIntents;
 use engine::runner::{RunJob, RunOutput};
 use engine::world::{RoomSnapshot, RoomTerrain, World};
-use engine::doc::{Atom, Obj, Val};
+use engine::doc::Val;
+use engine::system::{intent_schema, sanitize_intent};
 use std::sync::Arc;
 use util::json::Json;
 
@@ -139,18 +142,16 @@ impl<B: NativeBot> BotRunner for NativeBotRunner<B> {
 /// Reads the orders a JS bot gave this tick, as `__krebs_run_tick` returns them.
 pub fn read_intents(result: &Json) -> UserIntents {
     let mut intents = UserIntents::new();
+    let no_custom_orders = Default::default();
     for (id, by_name) in result.get("intents").and_then(|v| v.as_obj()).into_iter().flatten() {
         let Some(by_name) = by_name.as_obj() else { continue };
         for (name, payload) in by_name {
             if id != "room" {
-                let order = match Val::from_json(payload) {
-                    Val::Obj(o) => o,
-                    other => {
-                        let mut o = Obj::new();
-                        o.set(Atom::new("value"), other);
-                        o
-                    }
+                // Players write this, so only known orders with the right kinds of values go on.
+                let (Some(_), Val::Obj(raw)) = (intent_schema(name), Val::from_json(payload)) else {
+                    continue;
                 };
+                let order = sanitize_intent(name, &raw, &no_custom_orders);
                 intents.objects.entry(id.clone()).or_default().insert(name.clone(), order);
                 continue;
             }

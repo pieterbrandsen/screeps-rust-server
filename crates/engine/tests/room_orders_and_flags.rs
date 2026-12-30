@@ -44,7 +44,7 @@ fn world(level: u8, objects: &[&str]) -> World {
     world.rooms.insert(ROOM.into(), Arc::new(RoomSnapshot::new(ROOM.into(), docs)));
     for user in ["owner", "guest"] {
         let mut u = UserState::new(user.into(), user.into(), 20, 0);
-        u.code_modules.insert("main".into(), String::new());
+        Arc::make_mut(&mut u.code_modules).insert("main".into(), "".into());
         world.users.insert(user.into(), u);
         world.index.presence.entry(user.into()).or_default().insert(ROOM.into());
     }
@@ -319,4 +319,30 @@ fn a_construction_site_alone_does_not_show_its_player_the_room() {
     place(&mut w, "owner", &[site("road", 10, 10)]);
     assert_eq!(of_type(&w, "constructionSite").len(), 1);
     assert!(!w.index.presence.contains_key("owner"));
+}
+
+#[test]
+fn a_player_can_not_give_orders_to_another_players_objects() {
+    let step = r#"{"direction":3}"#;
+    for (user, x) in [("owner", 5.0), ("guest", 6.0)] {
+        let mut w = world(2, &[CREEP]);
+        tick_with(&mut w, user, &[], &[("cr", "move", step)]);
+        assert_eq!(num(&of_type(&w, "creep")[0], "x"), x, "ordered by {user}");
+    }
+}
+
+#[test]
+fn code_comes_with_an_imported_world() {
+    let db = r#"{"collections":[
+        {"name":"users.code","data":[
+            {"user":"u1","branch":"old","activeWorld":false,"modules":{"main":"old"}},
+            {"user":"u1","branch":"default","activeWorld":true,"modules":{"main":"new","lib":{"binary":"AAE="}}}]},
+        {"name":"users","data":[{"_id":"u1","username":"alice","cpu":20}]}]}"#;
+    let path = std::env::temp_dir().join(format!("krebs-code-{}.json", std::process::id()));
+    std::fs::write(&path, db).unwrap();
+    let w = loki::import_db_json(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let mut code = String::new();
+    engine::runner::write_modules_json(&w.users["u1"].code_modules, &mut code);
+    assert_eq!(code, r#"{"lib":{"binary":"AAE="},"main":"new"}"#);
 }

@@ -1,0 +1,236 @@
+//! Players' JavaScript in a live world, with players who misbehave.
+//!
+//! Needs the game's own JavaScript, see `BUNDLE`.
+#![cfg(feature = "v8-runtime")]
+
+use engine::doc::{Doc, Obj, Val};
+use engine::policy::{Compat, Policy};
+use engine::runner::{CodeModule, RunOutput};
+use engine::tick::TickEngine;
+use engine::world::{RoomSnapshot, RoomStatus, RoomTerrain, UserState, World};
+use runtime::js_host::{JsHost, JsHostConfig};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use util::json;
+
+const BUNDLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/js/api_bundle.js");
+
+fn obj(text: &str) -> Obj {
+    match Val::from_json(&json::parse(text).unwrap()) {
+        Val::Obj(o) => o,
+        _ => panic!("not an object: {text}"),
+    }
+}
+
+struct Game {
+    world: World,
+    engine: TickEngine,
+    host: JsHost,
+}
+
+impl Game {
+    /// One room for each player, with their controller and spawn.
+    fn new(bots: &[(&str, &str)]) -> Self {
+        let bundle = std::env::var("KREBS_API_BUNDLE").unwrap_or_else(|_| BUNDLE.into());
+        let bundle = std::fs::read_to_string(&bundle)
+            .unwrap_or_else(|e| panic!("{bundle}: {e}. Make it with tools/bundle-api.js"));
+        runtime::v8_host::init_v8_unguarded(2);
+        let mut world = World::new(Policy::new(1, Compat::Private));
+        let mut terrain = engine::world::TerrainStore::new();
+        for (i, (player, code)) in bots.iter().enumerate() {
+            let room = format!("E{}N1", i + 1);
+            let (x, y) = engine::common::room_name_to_xy(&room).unwrap();
+            world.meta.insert(room.clone(), x, y, RoomStatus::Normal);
+            terrain.insert(room.clone(), Arc::new(RoomTerrain::from_row_major_digits(&[b'0'; 2500])));
+            let docs = [
+                format!(r#"{{"_id":"ctrl-{player}","type":"controller","user":"{player}","room":"{room}","x":5,"y":5,"level":1,"progress":0,"downgradeTime":90000}}"#),
+                format!(r#"{{"_id":"spawn-{player}","type":"spawn","name":"Home","user":"{player}","room":"{room}","x":25,"y":25,"hits":5000,"hitsMax":5000,"store":{{"energy":300}},"storeCapacityResource":{{"energy":300}}}}"#),
+            ];
+            let docs: Vec<_> = docs.iter().enumerate().map(|(n, d)| Doc::new((i * 10 + n) as u64, obj(d))).collect();
+            for d in &docs {
+                world.index.object_room.insert(d.id().unwrap().to_string(), room.clone());
+            }
+            world.index.presence.entry(player.to_string()).or_default().insert(room.clone());
+            world.rooms.insert(room.clone(), Arc::new(RoomSnapshot::new(room, docs)));
+            let mut user = UserState::new(player.to_string(), player.to_string(), 100, 0);
+            user.set_code(HashMap::from([("main".to_string(), CodeModule::from(*code))]), 1);
+            world.users.insert(player.to_string(), user);
+        }
+        world.terrain = Arc::new(terrain);
+        let _ = world.publish_view();
+        let host = JsHost::new(JsHostConfig {
+            api_bundle: bundle.into(),
+            shard_name: "shard0".into(),
+            timeout: Duration::from_millis(1500),
+            heap_limit_mb: 128,
+        });
+        Self { world, engine: TickEngine::new(2, None), host }
+    }
+
+    fn tick(&mut self) -> HashMap<String, RunOutput> {
+        let outs = Mutex::new(HashMap::new());
+        let host = &self.host;
+        self.engine.step(&mut self.world, Vec::new(), |w, job| {
+            let out = host.run(w, job);
+            outs.lock().unwrap().insert(out.user_id.clone(), out.clone());
+            out
+        });
+        outs.into_inner().unwrap()
+    }
+
+    fn memory(&self, player: &str) -> String {
+        self.world.users[player].memory.to_utf8_lossy().to_string()
+    }
+
+    fn set_code(&mut self, player: &str, code: &str) {
+        let modules = HashMap::from([("main".to_string(), CodeModule::from(code))]);
+        self.world.users.get_mut(player).unwrap().set_code(modules, 0);
+    }
+}
+
+fn lines(out: &RunOutput) -> Vec<&str> {
+    out.console_log.iter().map(|(line, _)| line.as_str()).collect()
+}
+
+const COUNTER: &str = "module.exports.loop = () => { Memory.n = (Memory.n || 0) + 1; console.log('n', Memory.n); };";
+
+#[test]
+fn a_bot_plays_and_keeps_its_memory_across_an_upload() {
+    let code = "module.exports.loop = () => {
+        Memory.n = (Memory.n || 0) + 1;
+        RawMemory.segments[3] = 'kept ' + Memory.n + ' \u{e9}\u{20ac}';
+        console.log('spawn', Game.spawns.Home.spawnCreep([MOVE], 'a' + Game.time));
+    };";
+    let mut g = Game::new(&[("alice", code)]);
+    let out = g.tick().remove("alice").unwrap();
+    assert_eq!(out.console_error, None);
+    assert_eq!(lines(&out), ["spawn 0"]);
+    assert_eq!(g.memory("alice"), r#"{"n":1,"creeps":{"a1":{}}}"#);
+    let creep = |d: &&engine::doc::DocRef| d.get("type").and_then(Val::as_str) == Some("creep");
+    assert!(g.world.rooms["E1N1"].objects.iter().any(|d| creep(&d)));
+
+    // Segments are there from the tick after a bot asks for them, empty ones as well.
+    g.set_code("alice", "module.exports.loop = () => { Memory.n++; const s = RawMemory.segments; console.log(typeof s[3], s[3], s[4] === ''); RawMemory.setActiveSegments([3, 4]); };");
+    assert_eq!(lines(&g.tick()["alice"]), ["undefined undefined false"]);
+    assert_eq!(lines(&g.tick()["alice"]), ["string kept 1 \u{e9}\u{20ac} true"]);
+    assert!(g.memory("alice").contains(r#""n":3"#), "{}", g.memory("alice"));
+    assert!(g.world.users["alice"].segments[&3].to_utf8_lossy().starts_with("kept 1 \u{e9}\u{20ac}"));
+}
+
+#[test]
+fn an_endless_loop_costs_only_its_own_player() {
+    let code = "module.exports.loop = () => { console.log(Game.time); if (Memory.spin) while (true) {} Memory.spin = 1; };";
+    let mut g = Game::new(&[("alice", COUNTER), ("eve", code)]);
+    g.tick();
+    let started = Instant::now();
+    let outs = g.tick();
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert!(outs["eve"].timed_out);
+    assert!(outs["eve"].console_error.as_ref().unwrap().contains("CPU time limit"));
+    assert_eq!(lines(&outs["alice"]), ["n 2"]);
+    assert_eq!(g.world.users["eve"].cpu_available, 9_600, "a timed out tick is billed in full");
+    g.set_code("eve", COUNTER);
+    assert_eq!(g.tick()["eve"].console_error, None, "new code runs again");
+}
+
+#[test]
+fn a_loop_with_a_short_loop_inside_can_be_stopped() {
+    let code = "let n = 0; module.exports.loop = () => { if (n++) while (true) new Array(1000).fill(0); };";
+    let mut g = Game::new(&[("eve", code)]);
+    g.tick();
+    assert!(g.tick()["eve"].timed_out);
+    g.set_code("eve", COUNTER);
+    assert_eq!(lines(&g.tick()["eve"]), ["n 1"]);
+    // It halted when told to, so its next tick is not refused.
+    let mut g = Game::new(&[("eve", code)]);
+    g.tick();
+    g.tick();
+    assert!(!g.tick()["eve"].console_error.as_ref().unwrap().contains("still busy"));
+}
+
+#[test]
+fn an_empty_bucket_shortens_the_time_a_loop_may_take() {
+    let mut g = Game::new(&[("eve", "let n = 0; module.exports.loop = () => { if (n++) while (true) {} };")]);
+    g.tick();
+    g.world.users.get_mut("eve").unwrap().cpu_available = 0;
+    let started = Instant::now();
+    assert!(g.tick()["eve"].timed_out);
+    assert!(started.elapsed() < Duration::from_millis(1200), "{:?}", started.elapsed());
+}
+
+#[test]
+fn filling_the_memory_restarts_only_that_bot() {
+    let code = "const all = []; module.exports.loop = () => { while (true) all.push(new Array(1000).fill({})); };";
+    let mut g = Game::new(&[("alice", COUNTER), ("eve", code)]);
+    let outs = g.tick();
+    assert!(outs["eve"].console_error.as_ref().unwrap().contains("128 MB"), "{:?}", outs["eve"].console_error);
+    assert_eq!(lines(&outs["alice"]), ["n 1"]);
+    let started = Instant::now();
+    for _ in 0..5 {
+        assert!(lines(&g.tick()["eve"]).is_empty(), "it rests");
+    }
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    g.set_code("eve", COUNTER);
+    assert_eq!(lines(&g.tick()["eve"]), ["n 1"], "new code starts at once");
+}
+
+#[test]
+fn buffers_outside_the_heap_are_limited_too() {
+    let code = "module.exports.loop = () => { const all = []; try { for (let i = 0; i < 64; i++) all.push(new Uint8Array(1 << 24)); } catch (e) { console.log(e.name, all.length < 10); } };";
+    let mut g = Game::new(&[("eve", code)]);
+    assert_eq!(lines(&g.tick()["eve"]), ["RangeError true"]);
+}
+
+#[test]
+fn a_bot_that_replaces_the_games_functions_harms_only_itself() {
+    let code = "module.exports.loop = () => {
+        for (const k of Object.getOwnPropertyNames(globalThis)) if (k.startsWith('__krebs')) globalThis[k] = () => '{\"intents\":5}';
+        JSON.stringify = () => '[';
+        Array.prototype.push = Array.prototype.map = () => { throw 1; };
+        String = undefined;
+    };";
+    let mut g = Game::new(&[("alice", COUNTER), ("eve", code)]);
+    for n in 1..=3 {
+        assert_eq!(lines(&g.tick()["alice"]), [format!("n {n}")]);
+    }
+}
+
+#[test]
+fn errors_and_broken_code_reach_the_player() {
+    let mut g = Game::new(&[("alice", "module.exports.loop = () => { Memory.a = 1; throw new Error('oops'); };"), ("bob", "this is not code")]);
+    let outs = g.tick();
+    assert!(outs["alice"].console_error.as_ref().unwrap().contains("oops"));
+    assert!(outs["bob"].console_error.as_ref().unwrap().contains("SyntaxError"), "{:?}", outs["bob"].console_error);
+    assert!(g.memory("alice").contains(r#""a":1"#));
+}
+
+#[test]
+fn too_much_memory_is_refused_and_the_old_memory_stays() {
+    let mut g = Game::new(&[("alice", "module.exports.loop = () => { if (Memory.ok) Memory.big = 'x'.repeat(3e6); Memory.ok = 1; };")]);
+    g.tick();
+    let out = g.tick().remove("alice").unwrap();
+    assert!(out.console_error.unwrap().contains("2 MB"));
+    assert_eq!(g.memory("alice"), r#"{"ok":1}"#);
+}
+
+#[test]
+fn inter_shard_memory_outlives_an_upload() {
+    let mut g = Game::new(&[("alice", "module.exports.loop = () => InterShardMemory.setLocal('kept');")]);
+    g.tick();
+    g.set_code("alice", "module.exports.loop = () => console.log(InterShardMemory.getLocal());");
+    assert_eq!(lines(&g.tick()["alice"]), ["kept"]);
+    assert_eq!(g.world.users["alice"].inter_shard_memory.to_utf8_lossy(), "kept");
+}
+
+#[test]
+fn a_binary_module_arrives_as_bytes() {
+    let mut g = Game::new(&[("alice", "")]);
+    let modules = HashMap::from([
+        ("main".to_string(), CodeModule::from("module.exports.loop = () => console.log(new WebAssembly.Module(require('lib')) instanceof WebAssembly.Module);")),
+        ("lib".to_string(), CodeModule::Binary("AGFzbQEAAAA=".into())),
+    ]);
+    g.world.users.get_mut("alice").unwrap().set_code(modules, 0);
+    let out = g.tick().remove("alice").unwrap();
+    assert_eq!((lines(&out), out.console_error.clone()), (vec!["true"], None));
+}

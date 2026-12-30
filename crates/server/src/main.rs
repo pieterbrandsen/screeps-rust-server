@@ -1,16 +1,19 @@
 //! `krebs` CLI entrypoint (`serve`, `new`, `import`, `export`, `user add`, `bench`).
 
-use backend::auth;
 use backend::broadcaster::{Broadcaster, Subscriber, TickReport};
 use backend::http::{read_request, HttpRequest, HttpResponse};
 use backend::sockjs;
 use backend::ws::{self, WsFrame};
 use engine::atom;
-use engine::doc::{Doc, Obj, Val};
+use engine::doc::{Doc, Val};
+#[cfg(feature = "v8-runtime")]
+use engine::doc::Obj;
 use engine::mapgen::{generate_world, MapGenOptions};
 use engine::policy::Policy;
 use engine::tick::{spawn_snapshot_drop_thread, TickEngine};
-use engine::world::{RoomSnapshot, UserState, World};
+use engine::world::{RoomSnapshot, World};
+#[cfg(feature = "v8-runtime")]
+use engine::world::UserState;
 use runtime::native_starter::StarterNativeBot;
 use runtime::{BotRunner, NativeBotRunner};
 use std::collections::HashSet;
@@ -20,6 +23,9 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod bots;
+mod player_api;
 
 struct AppState {
     world: World,
@@ -47,6 +53,7 @@ struct KrebsConfig {
     disabled_cronjobs: Vec<String>,
     tick_rate_ms: u64,
     runner_threads: usize,
+    bots: bots::BotsConfig,
     shard_name: Option<String>,
     client_dir: Option<String>,
 }
@@ -64,6 +71,7 @@ impl Default for KrebsConfig {
             disabled_cronjobs: Vec::new(),
             tick_rate_ms: 100,
             runner_threads: util::sys::physical_cores(),
+            bots: bots::BotsConfig::default(),
             shard_name: None,
             client_dir: None,
         }
@@ -131,6 +139,18 @@ fn load_krebs_config(path: &std::path::Path) -> Result<KrebsConfig, String> {
     {
         if threads >= 1.0 {
             cfg.runner_threads = threads as usize;
+        }
+    }
+
+    if let Some(runner) = root.get("runner") {
+        if let Some(path) = runner.get("apiBundle").and_then(|v| v.as_str()) {
+            cfg.bots.api_bundle = path.to_string();
+        }
+        if let Some(ms) = runner.get("timeoutMs").and_then(|v| v.as_f64()) {
+            cfg.bots.timeout_ms = ms.max(100.0) as u64;
+        }
+        if let Some(mb) = runner.get("heapMb").and_then(|v| v.as_f64()) {
+            cfg.bots.heap_mb = mb.max(64.0) as usize;
         }
     }
 
@@ -409,6 +429,11 @@ fn cmd_serve(args: &[String]) {
         },
     ));
 
+    let bots = bots::Bots::new(&cfg.bots, &shards[0]).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
+
     let mut secret = vec![0u8; 32];
     let _ = util::sys::os_random_bytes(&mut secret);
 
@@ -515,10 +540,19 @@ fn cmd_serve(args: &[String]) {
         let report = {
             let mut guard = state.lock().unwrap();
             let cmds = std::mem::take(&mut guard.pending_cmds);
+            let news = Mutex::new(Vec::new());
             let sum = engine.step(&mut guard.world, cmds, |w, job| {
-                let mut runner = NativeBotRunner::new(StarterNativeBot);
-                runner.run(w, job)
+                let out = bots.run(w, job);
+                let memory = out.memory.as_ref().unwrap_or(&job.input.memory).len_utf16();
+                let console = (out.console_log.clone(), out.console_error.clone());
+                news.lock().unwrap().push((out.user_id.clone(), console, out.billed_cpu(), memory));
+                out
             });
+            bots.forget_missing(&guard.world);
+            for (user_id, (log, error), cpu, memory) in news.into_inner().unwrap() {
+                guard.broadcaster.send_console(&user_id, &log, error.as_deref());
+                guard.broadcaster.send_cpu(&user_id, cpu, memory);
+            }
             let view = guard.world.latest_view.clone();
             let report = TickReport {
                 game_time: sum.game_time,
@@ -650,10 +684,8 @@ fn cmd_bench_sockets_1000() {
         sub_rooms.insert(rooms[(i as usize) % rooms.len()].clone());
         sub_rooms.insert(rooms[((i as usize) + 1) % rooms.len()].clone());
         bc.add_subscriber(Subscriber {
-            id: i + 1,
-            user_id: None,
             rooms: sub_rooms,
-            tx,
+            ..Subscriber::new(i + 1, tx)
         });
         rxs.push(rx);
     }
@@ -738,7 +770,7 @@ fn run_multishard_v8_bench(
         .unwrap_or_else(|_| "crates/runtime/js/api_bundle.js".to_string());
     let api_js = std::fs::read_to_string(&api_path).expect("read api_bundle.js");
     let mut code = HashMap::new();
-    code.insert("main".into(), bot_src.clone());
+    code.insert("main".into(), bot_src.as_str().into());
 
     let hub = MultiShardHub::new();
     struct ShardCtx {
@@ -777,7 +809,7 @@ fn run_multishard_v8_bench(
             .cloned()
             .unwrap_or_else(|| rooms[0].clone());
         let mut user = UserState::new("u1".into(), "Bench0".into(), 100, world.policy.vclock.now_ms());
-        user.code_modules.insert("main".into(), bot_src.clone());
+        Arc::make_mut(&mut user.code_modules).insert("main".into(), bot_src.as_str().into());
         world.users.insert("u1".into(), user);
         world.index.presence.entry("u1".into()).or_default().insert(home.clone());
         let prev = world.rooms.get(&home).unwrap().clone();
@@ -926,7 +958,7 @@ fn run_v8_bench(
     mod_reg.add(Box::new(modlist::builtins::DevtoolsMod));
     let _ = mod_reg.resolve_order();
     let mut user = UserState::new("u1".into(), "Bench0".into(), 100, world.policy.vclock.now_ms());
-    user.code_modules.insert("main".into(), bot_src.clone());
+    Arc::make_mut(&mut user.code_modules).insert("main".into(), bot_src.as_str().into());
     world.users.insert("u1".into(), user);
     // Give the bot visibility of home + its immediate room-name neighbors (if present).
     world
@@ -978,7 +1010,7 @@ fn run_v8_bench(
     let _ = world.publish_view();
 
     let mut code = HashMap::new();
-    code.insert("main".into(), bot_src);
+    code.insert("main".into(), bot_src.into());
     let mut v8_runner = V8BotRunner::new_with_shard(&api_js, world, &code, shard_name).expect("create V8BotRunner");
     v8_runner.set_fast_js(fast_js);
     let mode_label = if fast_js { "fast_js" } else { "strict" };
@@ -1252,21 +1284,21 @@ fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<AppState>>) {
             let _ = ws::write_text(&mut stream, "o");
         }
         let (tx, rx) = channel::<String>();
-        let sub_id = {
+        // A client may be quiet for as long as it likes.
+        let _ = stream.set_read_timeout(None);
+        let (sub_id, waiting) = {
             let mut g = state.lock().unwrap();
             let id = g.next_sub_id;
             g.next_sub_id += 1;
-            g.broadcaster.add_subscriber(Subscriber {
-                id,
-                user_id: None,
-                rooms: HashSet::new(),
-                tx,
-            });
-            id
+            let sub = Subscriber::new(id, tx);
+            let waiting = sub.waiting.clone();
+            g.broadcaster.add_subscriber(sub);
+            (id, waiting)
         };
         let mut writer = stream.try_clone().expect("clone ws stream");
         let w_handle = thread::spawn(move || {
             while let Ok(msg) = rx.recv() {
+                waiting.fetch_sub(msg.len(), std::sync::atomic::Ordering::Relaxed);
                 let frame = if is_sockjs {
                     sockjs::frame_array_msg(&msg)
                 } else {
@@ -1284,7 +1316,10 @@ fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<AppState>>) {
                     let _ = ws::write_frame(&mut stream, 0x0a, &p);
                 }
                 WsFrame::Text(t) => {
-                    let _ = t;
+                    let mut g = state.lock().unwrap();
+                    for line in player_api::socket_lines(&t) {
+                        player_api::socket_line(&mut g, sub_id, &line);
+                    }
                 }
                 _ => {}
             }
@@ -1320,6 +1355,9 @@ fn route_http(req: &HttpRequest, state: &Arc<Mutex<AppState>>) -> HttpResponse {
         .ok()
         .and_then(|s| util::json::parse(s).ok());
 
+    if let Some(resp) = player_api::route(req, body_json.as_ref(), state) {
+        return resp;
+    }
     match req.path.as_str() {
         "/api/version" => HttpResponse::json(
             200,
@@ -1337,107 +1375,6 @@ fn route_http(req: &HttpRequest, state: &Arc<Mutex<AppState>>) -> HttpResponse {
                 .collect::<Vec<_>>()
                 .join(",");
             HttpResponse::json(200, format!(r#"{{"ok":1,"rooms":[{list}]}}"#))
-        }
-        "/api/register/submit" => {
-            let Some(j) = body_json else {
-                return HttpResponse::json(400, r#"{"error":"invalid json"}"#);
-            };
-            let username = j.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let password = j.get("password").and_then(|v| v.as_str()).unwrap_or("");
-            if username.is_empty() || password.is_empty() {
-                return HttpResponse::json(400, r#"{"error":"missing username or password"}"#);
-            }
-            let mut g = state.lock().unwrap();
-            let uid = g.world.ids.next_id().to_string();
-            let now = g.world.policy.vclock.now_ms();
-            let mut user = UserState::new(uid.clone(), username, 20, now);
-            user.auth.password_salt = Some(uid.clone());
-            user.auth.password_algo = Some("pbkdf2-sha256".into());
-            user.auth.password_hash = Some(auth::hash_password_sha256(password, &uid, 4096));
-            g.world.users.insert(uid.clone(), user);
-            let tok = auth::issue_token(&g.secret, &uid, now / 1000);
-            HttpResponse::json(200, format!(r#"{{"ok":1,"token":"{tok}"}}"#))
-        }
-        "/api/auth/signin" => {
-            let Some(j) = body_json else {
-                return HttpResponse::json(400, r#"{"error":"invalid json"}"#);
-            };
-            let email = j.get("email").and_then(|v| v.as_str()).unwrap_or("");
-            let password = j.get("password").and_then(|v| v.as_str()).unwrap_or("");
-            let g = state.lock().unwrap();
-            let found = g
-                .world
-                .users
-                .values()
-                .find(|u| u.username == email || u.email.as_deref() == Some(email));
-            if let Some(u) = found {
-                if let (Some(salt), Some(algo), Some(hash)) = (
-                    u.auth.password_salt.as_deref(),
-                    u.auth.password_algo.as_deref(),
-                    u.auth.password_hash.as_deref(),
-                ) {
-                    if auth::verify_password(password, salt, algo, hash, 4096) {
-                        let tok = auth::issue_token(
-                            &g.secret,
-                            &u.id,
-                            g.world.policy.vclock.now_ms() / 1000,
-                        );
-                        return HttpResponse::json(200, format!(r#"{{"ok":1,"token":"{tok}"}}"#));
-                    }
-                }
-            }
-            HttpResponse::json(401, r#"{"error":"invalid credentials"}"#)
-        }
-        "/api/game/place-spawn" => {
-            let Some(j) = body_json else {
-                return HttpResponse::json(400, r#"{"error":"invalid json"}"#);
-            };
-            let room = j.get("room").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let x = j.get("x").and_then(|v| v.as_f64()).unwrap_or(25.0);
-            let y = j.get("y").and_then(|v| v.as_f64()).unwrap_or(25.0);
-            let name = j.get("name").and_then(|v| v.as_str()).unwrap_or("Spawn1").to_string();
-            let mut g = state.lock().unwrap();
-            let Some(uid) = g.world.users.keys().next().cloned() else {
-                return HttpResponse::json(401, r#"{"error":"no user"}"#);
-            };
-            let Some(prev) = g.world.rooms.get(&room).cloned() else {
-                return HttpResponse::json(404, r#"{"error":"room not found"}"#);
-            };
-            let mut docs = prev.objects.clone();
-            for d in &mut docs {
-                if d.get("type").and_then(Val::as_str) == Some("controller") {
-                    let mut o = d.obj.clone();
-                    o.set(atom!("user"), Val::str(uid.as_str()));
-                    o.set(atom!("level"), Val::Num(1.0));
-                    o.set(atom!("progress"), Val::Num(0.0));
-                    o.set(atom!("downgradeTime"), Val::Num(20_000.0));
-                    *d = Doc::new(d.seq, o);
-                }
-            }
-            let sid = g.world.ids.next_id();
-            let sseq = g.world.ids.next_seq();
-            let mut sp = Obj::new();
-            sp.set(atom!("_id"), Val::str(sid.as_str()));
-            sp.set(atom!("type"), Val::str("spawn"));
-            sp.set(atom!("name"), Val::str(name.as_str()));
-            sp.set(atom!("user"), Val::str(uid.as_str()));
-            sp.set(atom!("room"), Val::str(room.as_str()));
-            sp.set(atom!("x"), Val::Num(x));
-            sp.set(atom!("y"), Val::Num(y));
-            sp.set(atom!("hits"), Val::Num(5000.0));
-            sp.set(atom!("hitsMax"), Val::Num(5000.0));
-            let mut store = Obj::new();
-            store.set(atom!("energy"), Val::Num(300.0));
-            sp.set(atom!("store"), Val::Obj(store));
-            let mut cap = Obj::new();
-            cap.set(atom!("energy"), Val::Num(300.0));
-            sp.set(atom!("storeCapacityResource"), Val::Obj(cap));
-            docs.push(Doc::new(sseq, sp));
-            g.world.index.object_room.insert(sid.to_string(), room.clone());
-            g.world.index.presence.entry(uid).or_default().insert(room.clone());
-            g.world.rooms.insert(room.clone(), Arc::new(RoomSnapshot::new(room, docs)));
-            let _ = g.world.publish_view();
-            HttpResponse::json(200, r#"{"ok":1}"#)
         }
         _ => {
             if req.method == "GET" {

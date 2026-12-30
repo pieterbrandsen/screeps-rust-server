@@ -136,16 +136,8 @@ pub fn save_checkpoint(world: &World, dir: &Path) -> io::Result<()> {
         usrs.push_str(r#","memory":"#);
         json::write_json_string(&mut usrs, &u.memory.to_utf8_lossy());
         usrs.push_str(r#","code":"#);
-        usrs.push('{');
-        for (ci, (mname, src)) in u.code_modules.iter().enumerate() {
-            if ci > 0 {
-                usrs.push(',');
-            }
-            json::write_json_string(&mut usrs, mname);
-            usrs.push(':');
-            json::write_json_string(&mut usrs, src);
-        }
-        usrs.push_str("}}");
+        crate::runner::write_modules_json(&u.code_modules, &mut usrs);
+        usrs.push('}');
     }
     usrs.push(']');
     write_framed_section(&mut out, b"USRS", usrs.as_bytes());
@@ -292,12 +284,8 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
                         if let Some(mem) = uv.get("memory").and_then(|v| v.as_str()) {
                             u.memory = JsStr::from_utf8(mem);
                         }
-                        if let Some(code_obj) = uv.get("code").and_then(|v| v.as_obj()) {
-                            for (mname, msrc) in code_obj {
-                                if let Some(src) = msrc.as_str() {
-                                    u.code_modules.insert(mname.clone(), src.to_string());
-                                }
-                            }
+                        if let Some(code) = uv.get("code") {
+                            u.code_modules = Arc::new(crate::runner::read_modules_json(code));
                         }
                         world.users.insert(id, u);
                     }

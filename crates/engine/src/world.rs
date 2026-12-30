@@ -344,7 +344,7 @@ pub struct UserState {
     pub segments: HashMap<u8, JsStr>,
     pub inter_shard_memory: JsStr,
     pub code_branch: String,
-    pub code_modules: HashMap<String, String>,
+    pub code_modules: crate::runner::CodeModules,
     pub code_timestamp: u64,
     pub notify_prefs: Obj,
     pub skip_ticks_penalty: u32,
@@ -372,12 +372,20 @@ impl UserState {
             segments: HashMap::new(),
             inter_shard_memory: JsStr::empty(),
             code_branch: "default".to_string(),
-            code_modules: HashMap::new(),
+            code_modules: Default::default(),
             code_timestamp: now_ms,
             notify_prefs: Obj::new(),
             skip_ticks_penalty: 0,
             auth: UserAuth::default(),
         }
+    }
+}
+
+impl UserState {
+    /// Replaces the player's code. The timestamp always grows, so a running bot is restarted.
+    pub fn set_code(&mut self, modules: HashMap<String, crate::runner::CodeModule>, now_ms: u64) {
+        self.code_modules = Arc::new(modules);
+        self.code_timestamp = now_ms.max(self.code_timestamp + 1);
     }
 }
 
