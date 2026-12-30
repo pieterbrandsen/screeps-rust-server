@@ -213,6 +213,9 @@ fn scenes() {
         ("[{ username: 'Nobody', base: base('W2N2', 50000, 9000) }]", "there is no player Nobody"),
         ("[{ username: 'One', base: base('W3N3', 50000, 9000) }]", "One has no spawn in W3N3"),
         ("[{ username: 'One', base: base('W2N2', 50000, 1) }]", "no time is left for: controller in W2N2"),
+        ("[{ username: 'One', base: { ...base('W2N2', 50000, 9000), memory: null } }]", "has no memory"),
+        ("[{ username: 'One', base: { ...base('W2N2', 50000, 9000), objects: base('W3N3', 50000, 9000).objects } }]", "is not one room"),
+        ("[{ username: 'One', base: { ...base('W2N2', 50000, 9000), objects: base('W2N2', 50000, 9000).objects.map(o => ({ ...o, _id: 'same' })) } }]", "is in the world already"),
         ("[{ username: 'One', base: base('W2N2', 50000, 9000) }, { username: 'Two', base: base('W3N3', 50001, 9000) }]", "later tick"),
     ] {
         let said = cli.ask(&format!("scenes.layBases({bases})"));
@@ -229,12 +232,13 @@ fn scenes() {
             "Promise.all([storage.db.users.findOne({{ username: '{name}' }}), storage.db['rooms.objects'].find({{ room: '{room}' }})]).then(async ([u, os]) => {{ \
              const own = os.filter(o => o.user === u._id), one = t => own.find(o => o.type === t); \
              return JSON.stringify([own.map(o => o.type).sort().join(), one('controller').level, one('controller').downgradeTime, one('rampart').nextDecayTime, one('rampart').effects[0].endTime, \
-             'off' in one('tower'), one('spawn').name, JSON.parse(await storage.env.get('memory:' + u._id)).from, os.filter(o => o.type === 'source').length > 0, one('controller').x === 2]) }})"
+             'off' in one('tower'), one('spawn').name, JSON.parse(await storage.env.get('memory:' + u._id)).from, os.filter(o => o.type === 'source').length > 0, one('controller').x === 2, \
+             await storage.env.hget(storage.env.keys.MEMORY_SEGMENTS + u._id, 3), u.rooms, (await storage.db['users.code'].findOne({{ user: u._id }})).timestamp > 0]) }})"
         ))
     };
-    assert_eq!(read(&mut cli, "W2N2", "One"), "[\"controller,rampart,spawn,tower\",5,59000,50060,50070,false,\"Main\",\"W2N2\",true,false]");
+    assert_eq!(read(&mut cli, "W2N2", "One"), "[\"controller,rampart,spawn,tower\",5,59000,50060,50070,false,\"Main\",\"W2N2\",true,false,\"kept\",[\"W2N2\"],true]");
     // saved a thousand ticks earlier, with the same time left
-    assert_eq!(read(&mut cli, "W3N3", "Two"), "[\"controller,rampart,spawn,tower\",5,59000,50060,50070,false,\"Main\",\"W3N3\",true,false]");
+    assert_eq!(read(&mut cli, "W3N3", "Two"), "[\"controller,rampart,spawn,tower\",5,59000,50060,50070,false,\"Main\",\"W3N3\",true,false,\"kept\",[\"W3N3\"],true]");
     assert_eq!(cli.ask(&format!("storage.db['rooms.objects'].findOne({{ type: 'ruin', room: 'W7N3' }}).then(r => r.decayTime - 50000 === 5000 - {was})")), "true");
 
     // the squad: one step inside the top side, side by side, never on the wall or on each other

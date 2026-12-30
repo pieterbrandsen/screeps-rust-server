@@ -44,6 +44,8 @@
     const tick = entries[0].base.gameTime;
     const laid = [];
     for (const { username, base } of entries) {
+      if (!base.memory || typeof base.memory !== 'object') refuse(`the base in ${base.room} has no memory`);
+      if (base.objects.some((object) => object.room !== base.room) || !base.objects.some((object) => object.type === 'spawn')) refuse(`the base in ${base.room} is not one room with a spawn`);
       if (!Number.isInteger(base.gameTime) || base.gameTime > tick) refuse(`the base in ${base.room} was saved at a later tick than the first base`);
       if (laid.some((other) => other.room === base.room)) refuse(`two bases stand in ${base.room}`);
       const user = await db.users.findOne({ username });
@@ -65,6 +67,12 @@
     const at = (room) => laid.some((entry) => entry.room === room);
     const stays = (doc) => (at(doc.room) ? SEEDED.includes(doc.type) : !(doc.type === 'creep' && laid.some((entry) => entry.id === doc.user)));
     const world = (await objects.find({})).filter(stays);
+    const ids = new Set(world.map((doc) => doc._id));
+    for (const doc of laid.flatMap((entry) => entry.docs)) {
+      if (SEEDED.includes(doc.type) || doc._id === undefined) continue;
+      if (ids.has(doc._id)) refuse(`the ${doc.type} ${doc._id} of ${doc.room} is in the world already`);
+      ids.add(doc._id);
+    }
     // The engine takes these on the first tick it runs, so the base would start with a loss.
     const due = [
       ...laid.map(({ controller }) => ({ doc: controller, from: tick })),
@@ -75,9 +83,8 @@
     });
     if (due.length > 0) refuse(`no time is left for: ${due.map(({ doc }) => `${doc.type} in ${doc.room}`).join(', ')}`);
 
-    const ids = laid.map((entry) => entry.id);
     await objects.removeWhere({ room: { $in: laid.map((entry) => entry.room) }, type: { $nin: SEEDED } });
-    await objects.removeWhere({ user: { $in: ids }, type: 'creep' });
+    await objects.removeWhere({ user: { $in: laid.map((entry) => entry.id) }, type: 'creep' });
     const move = (collection, docs, fields, nested) => Promise.all(docs.map((doc) => {
       const set = later(doc, tick - now, fields, nested);
       return Object.keys(set).length > 0 ? collection.update({ _id: doc._id }, { $set: set }) : undefined;
