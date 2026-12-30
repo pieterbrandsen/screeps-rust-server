@@ -27,6 +27,212 @@ struct AppState {
     broadcaster: Broadcaster,
     next_sub_id: u64,
     shards: Vec<String>,
+    cli_cfg: backend::cli::CliConfig,
+    client_dir: Option<String>,
+    world_original: Option<String>,
+    pending_cmds: Vec<engine::world::Command>,
+    tick_rate_ms: u64,
+    paused: bool,
+}
+
+#[derive(Clone, Debug)]
+struct KrebsConfig {
+    http_host: String,
+    http_port: u16,
+    cli_cfg: backend::cli::CliConfig,
+    data_dir: Option<String>,
+    world_original: Option<String>,
+    history_chunk_size: u64,
+    history_keep_ticks: u64,
+    disabled_cronjobs: Vec<String>,
+    tick_rate_ms: u64,
+    runner_threads: usize,
+    shard_name: Option<String>,
+    client_dir: Option<String>,
+}
+
+impl Default for KrebsConfig {
+    fn default() -> Self {
+        Self {
+            http_host: "127.0.0.1".into(),
+            http_port: 21025,
+            cli_cfg: backend::cli::CliConfig::default(),
+            data_dir: None,
+            world_original: None,
+            history_chunk_size: 20,
+            history_keep_ticks: 100_000,
+            disabled_cronjobs: Vec::new(),
+            tick_rate_ms: 100,
+            runner_threads: util::sys::physical_cores(),
+            shard_name: None,
+            client_dir: None,
+        }
+    }
+}
+
+fn load_krebs_config(path: &std::path::Path) -> Result<KrebsConfig, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("read config {}: {e}", path.display()))?;
+    let root = util::json::parse(&raw)
+        .map_err(|e| format!("parse config {}: {e}", path.display()))?;
+    let mut cfg = KrebsConfig::default();
+
+    if let Some(http) = root.get("http") {
+        if let Some(h) = http.get("host").and_then(|v| v.as_str()) {
+            cfg.http_host = h.to_string();
+        }
+        if let Some(p) = http.get("port").and_then(|v| v.as_f64()) {
+            cfg.http_port = p as u16;
+        }
+    }
+    if let Some(cli) = root.get("cli") {
+        if let Some(p) = cli.get("port").and_then(|v| v.as_f64()) {
+            cfg.cli_cfg.port = p as u16;
+        }
+        if let Some(c) = cli.get("container").and_then(|v| v.as_bool()) {
+            cfg.cli_cfg.container = c;
+        }
+        if let Some(h) = cli.get("http").and_then(|v| v.as_bool()) {
+            cfg.cli_cfg.http_enabled = h;
+        }
+    }
+    if let Some(d) = root.get("data").and_then(|v| v.as_str()) {
+        cfg.data_dir = Some(d.to_string());
+    }
+    if let Some(orig) = root
+        .get("world")
+        .and_then(|w| w.get("original"))
+        .and_then(|v| v.as_str())
+    {
+        cfg.world_original = Some(orig.to_string());
+    }
+    if let Some(eng) = root.get("engine") {
+        if let Some(cs) = eng.get("historyChunkSize").and_then(|v| v.as_f64()) {
+            if cs >= 1.0 {
+                cfg.history_chunk_size = cs as u64;
+            }
+        }
+        if let Some(tr) = eng.get("tickRateMs").and_then(|v| v.as_f64()) {
+            if tr >= 0.0 {
+                cfg.tick_rate_ms = tr as u64;
+            }
+        }
+        if let Some(arr) = eng.get("disabledCronjobs").and_then(|v| v.as_arr()) {
+            cfg.disabled_cronjobs = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+        }
+    }
+    if let Some(threads) = root
+        .get("runner")
+        .and_then(|r| r.get("threads"))
+        .and_then(|v| v.as_f64())
+    {
+        if threads >= 1.0 {
+            cfg.runner_threads = threads as usize;
+        }
+    }
+
+    // Load companion `<data>/ucs.json` when present (shard name, history retention, clientDir).
+    if let Some(data_dir) = &cfg.data_dir {
+        let ucs_path = std::path::Path::new(data_dir).join("ucs.json");
+        if let Ok(ucs_raw) = std::fs::read_to_string(&ucs_path) {
+            if let Ok(ucs) = util::json::parse(&ucs_raw) {
+                if let Some(sn) = ucs.get("shardName").and_then(|v| v.as_str()) {
+                    cfg.shard_name = Some(sn.to_string());
+                }
+                if let Some(cd) = ucs.get("clientDir").and_then(|v| v.as_str()) {
+                    cfg.client_dir = Some(cd.to_string());
+                }
+                if let Some(hist) = ucs.get("history") {
+                    if let Some(cs) = hist.get("chunkSize").and_then(|v| v.as_f64()) {
+                        if cs >= 1.0 {
+                            cfg.history_chunk_size = cs as u64;
+                        }
+                    }
+                    if let Some(kt) = hist.get("keepTicks").and_then(|v| v.as_f64()) {
+                        if kt >= 1.0 {
+                            cfg.history_keep_ticks = kt as u64;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(cfg)
+}
+
+fn eval_cli_command(state: &Arc<Mutex<AppState>>, cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut g = state.lock().unwrap();
+    if trimmed.contains("system.pauseSimulation") {
+        g.paused = true;
+        g.pending_cmds.push(engine::world::Command::Pause);
+        return "ok".into();
+    }
+    if trimmed.contains("system.resumeSimulation") {
+        g.paused = false;
+        g.pending_cmds.push(engine::world::Command::Resume);
+        return "ok".into();
+    }
+    if trimmed.contains("system.getTickDuration") {
+        return g.tick_rate_ms.to_string();
+    }
+    if trimmed.contains("system.save") {
+        g.pending_cmds.push(engine::world::Command::Save);
+        return "ok".into();
+    }
+    if trimmed.contains("system.resetAllData") {
+        if let Some(orig) = g.world_original.clone() {
+            match engine::loki::import_db_json(std::path::Path::new(&orig)) {
+                Ok(mut w) => {
+                    w.policy.disabled_cronjobs = g.world.policy.disabled_cronjobs.clone();
+                    g.world = w;
+                    return "ok".into();
+                }
+                Err(e) => return format!("error: {e}"),
+            }
+        }
+        return "error: world.original not configured".into();
+    }
+    if trimmed.contains("storage.env.get('gameTime')")
+        || trimmed.contains("storage.env.get(\"gameTime\")")
+        || trimmed.contains("gameTime")
+    {
+        return g.world.game_time().to_string();
+    }
+    if trimmed == "help" || trimmed == "help()" {
+        return "commands: system.pauseSimulation(), system.resumeSimulation(), system.getTickDuration(), system.resetAllData(), system.save()".into();
+    }
+    format!("ok (ignored: {trimmed})")
+}
+
+fn serve_client_static(client_dir: &str, req_path: &str) -> Option<HttpResponse> {
+    if req_path.starts_with("/api/") || req_path.starts_with("/socket/") || req_path.starts_with("/assets/") {
+        return None;
+    }
+    let rel = req_path.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    if rel.contains("..") || rel.contains('\\') {
+        return Some(HttpResponse::text(403, "text/plain", "forbidden"));
+    }
+    let full = std::path::Path::new(client_dir).join(rel);
+    let data = std::fs::read(&full).ok()?;
+    let ctype = match full.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    };
+    Some(HttpResponse::text(200, ctype, data))
 }
 
 fn main() {
@@ -114,44 +320,165 @@ fn parse_shards(s: Option<&str>) -> Vec<String> {
 }
 
 fn cmd_serve(args: &[String]) {
+    let config_path = arg_val(args, "--config");
+    let cfg = if let Some(cp) = config_path {
+        load_krebs_config(std::path::Path::new(cp)).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        })
+    } else {
+        KrebsConfig::default()
+    };
+
     let port: u16 = arg_val(args, "--port")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(21025);
+        .unwrap_or(cfg.http_port);
+    let http_host = cfg.http_host.clone();
     let (w, h) = arg_val(args, "--world").map(parse_dims).unwrap_or((2, 2));
     let seed: u64 = arg_val(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
     let tick_rate_ms: u64 = arg_val(args, "--tick-rate")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(100);
+        .unwrap_or(cfg.tick_rate_ms);
     let max_ticks: Option<u64> = arg_val(args, "--ticks").and_then(|s| s.parse().ok());
-    let shards = parse_shards(arg_val(args, "--shards"));
+    let shards = if arg_val(args, "--shards").is_some() {
+        parse_shards(arg_val(args, "--shards"))
+    } else if let Some(sn) = &cfg.shard_name {
+        vec![sn.clone()]
+    } else {
+        vec!["shard0".to_string()]
+    };
 
-    let mut world = World::new(Policy::new(seed, engine::policy::Compat::Private));
-    let rooms = generate_world(
-        &mut world,
-        &MapGenOptions {
-            width: w,
-            height: h,
-            seed,
-            portals: false,
-            threads: util::sys::physical_cores(),
+    let (mut world, world_source) = if let Some(orig) = &cfg.world_original {
+        let p = std::path::Path::new(orig);
+        if p.exists() {
+            match engine::loki::import_db_json(p) {
+                Ok(w) => (w, format!("imported {orig}")),
+                Err(e) => {
+                    eprintln!("warning: failed to import {orig}: {e}; generating {w}x{h} world");
+                    let mut nw = World::new(Policy::new(seed, engine::policy::Compat::Private));
+                    let rooms = generate_world(
+                        &mut nw,
+                        &MapGenOptions {
+                            width: w,
+                            height: h,
+                            seed,
+                            portals: false,
+                            threads: cfg.runner_threads,
+                        },
+                    )
+                    .expect("mapgen failed");
+                    (nw, format!("generated {w}x{h} ({} rooms)", rooms.len()))
+                }
+            }
+        } else {
+            let mut nw = World::new(Policy::new(seed, engine::policy::Compat::Private));
+            let rooms = generate_world(
+                &mut nw,
+                &MapGenOptions {
+                    width: w,
+                    height: h,
+                    seed,
+                    portals: false,
+                    threads: cfg.runner_threads,
+                },
+            )
+            .expect("mapgen failed");
+            (nw, format!("generated {w}x{h} ({} rooms)", rooms.len()))
+        }
+    } else {
+        let mut nw = World::new(Policy::new(seed, engine::policy::Compat::Private));
+        let rooms = generate_world(
+            &mut nw,
+            &MapGenOptions {
+                width: w,
+                height: h,
+                seed,
+                portals: false,
+                threads: cfg.runner_threads,
+            },
+        )
+        .expect("mapgen failed");
+        (nw, format!("generated {w}x{h} ({} rooms)", rooms.len()))
+    };
+    world.policy.disabled_cronjobs = cfg.disabled_cronjobs.clone();
+
+    let history_store = Arc::new(modlist::builtins::HistoryStore::new(
+        modlist::builtins::HistoryConfig {
+            chunk_size: cfg.history_chunk_size,
+            keep_ticks: cfg.history_keep_ticks,
         },
-    )
-    .expect("mapgen failed");
+    ));
 
     let mut secret = vec![0u8; 32];
     let _ = util::sys::os_random_bytes(&mut secret);
 
+    let cli_cfg = cfg.cli_cfg.clone();
+    let start_cli_tcp = config_path.is_some();
     let state = Arc::new(Mutex::new(AppState {
         world,
         secret,
         broadcaster: Broadcaster::new(),
         next_sub_id: 1,
         shards,
+        cli_cfg: cli_cfg.clone(),
+        client_dir: cfg.client_dir.clone(),
+        world_original: cfg.world_original.clone(),
+        pending_cmds: Vec::new(),
+        tick_rate_ms,
+        paused: false,
     }));
 
-    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind HTTP port");
+    let listener = TcpListener::bind((http_host.as_str(), port)).expect("bind HTTP port");
     listener.set_nonblocking(true).ok();
-    println!("krebs serving on http://127.0.0.1:{port} (rooms: {})", rooms.join(", "));
+    println!(
+        "krebs serving on http://{http_host}:{port} ({world_source}, threads={})",
+        cfg.runner_threads
+    );
+
+    // Optional TCP CLI line server (enabled with --config; binds loopback unless cli.container: true).
+    if start_cli_tcp {
+        let (cli_host, cli_port) = cli_cfg.bind_addr();
+        match TcpListener::bind((cli_host, cli_port)) {
+            Ok(cli_listener) => {
+                cli_listener.set_nonblocking(true).ok();
+                println!("krebs CLI listening on tcp://{cli_host}:{cli_port}");
+                let cli_state = state.clone();
+                thread::Builder::new()
+                    .name("cli-accept".into())
+                    .spawn(move || {
+                        use std::io::BufRead;
+                        while !util::sys::is_shutdown_requested() {
+                            match cli_listener.accept() {
+                                Ok((stream, _)) => {
+                                    let st = cli_state.clone();
+                                    thread::spawn(move || {
+                                        let Ok(read_stream) = stream.try_clone() else { return };
+                                        let mut reader = BufReader::new(read_stream);
+                                        let mut writer = stream;
+                                        let _ = writer.write_all(b"krebs-rs CLI\n");
+                                        let mut line = String::new();
+                                        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                                            let resp = eval_cli_command(&st, &line);
+                                            let _ = writeln!(writer, "{resp}");
+                                            let _ = writer.flush();
+                                            line.clear();
+                                        }
+                                    });
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    thread::sleep(Duration::from_millis(10));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    })
+                    .expect("spawn cli-accept");
+            }
+            Err(e) => {
+                eprintln!("warning: could not bind CLI tcp://{cli_host}:{cli_port}: {e}");
+            }
+        }
+    }
 
     // Spawn HTTP/SockJS accept loop thread.
     let http_state = state.clone();
@@ -175,14 +502,20 @@ fn cmd_serve(args: &[String]) {
 
     // Tick loop (P0-P7 + snapshot-drop thread).
     let (drop_tx, drop_h) = spawn_snapshot_drop_thread();
-    let mut engine = TickEngine::new(util::sys::physical_cores(), Some(drop_tx));
+    let mut engine = TickEngine::new(cfg.runner_threads, Some(drop_tx));
+    engine.history_chunk_size = cfg.history_chunk_size;
+    let hmod = modlist::builtins::HistoryMod {
+        store: history_store,
+    };
+    modlist::Mod::register(&hmod, &mut engine.engine_hooks, &mut engine.processor_hooks);
     let mut ticks_done = 0u64;
 
     while !util::sys::is_shutdown_requested() {
         let t0 = Instant::now();
         let report = {
             let mut guard = state.lock().unwrap();
-            let sum = engine.step(&mut guard.world, Vec::new(), |w, job| {
+            let cmds = std::mem::take(&mut guard.pending_cmds);
+            let sum = engine.step(&mut guard.world, cmds, |w, job| {
                 let mut runner = NativeBotRunner::new(StarterNativeBot);
                 runner.run(w, job)
             });
@@ -211,6 +544,10 @@ fn cmd_serve(args: &[String]) {
         }
     }
     util::sys::request_shutdown();
+    {
+        let guard = state.lock().unwrap();
+        engine.flush_history(&guard.world);
+    }
     drop(engine);
     let _ = drop_h.join();
 }
@@ -966,6 +1303,10 @@ fn route_http(req: &HttpRequest, state: &Arc<Mutex<AppState>>) -> HttpResponse {
     if req.method == "OPTIONS" {
         return HttpResponse::empty(204);
     }
+    if req.path == "/greeting" || req.path == "/cli" {
+        let cli_cfg = state.lock().unwrap().cli_cfg.clone();
+        return backend::cli::handle_http_cli(&cli_cfg, req, |cmd| eval_cli_command(state, cmd));
+    }
     if req.path == "/socket/info" {
         return HttpResponse::json(200, sockjs::info_json());
     }
@@ -1098,6 +1439,53 @@ fn route_http(req: &HttpRequest, state: &Arc<Mutex<AppState>>) -> HttpResponse {
             let _ = g.world.publish_view();
             HttpResponse::json(200, r#"{"ok":1}"#)
         }
-        _ => HttpResponse::json(404, r#"{"error":"not found"}"#),
+        _ => {
+            if req.method == "GET" {
+                let cdir = state.lock().unwrap().client_dir.clone();
+                if let Some(dir) = cdir {
+                    if let Some(resp) = serve_client_static(&dir, &req.path) {
+                        return resp;
+                    }
+                }
+            }
+            HttpResponse::json(404, r#"{"error":"not found"}"#)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_krebs_lane_config_and_handles_cli_commands() {
+        let dir = std::env::temp_dir().join(format!("krebs_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("krebs.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+                "http": {"host": "0.0.0.0", "port": 21025},
+                "cli": {"host": "0.0.0.0", "port": 21026, "http": true, "container": true},
+                "data": "/nonexistent_test_data",
+                "world": {"original": "/krebs/seed-db.json"},
+                "engine": {"historyChunkSize": 100, "disabledCronjobs": ["genInvaders"], "tickRateMs": 0},
+                "runner": {"threads": 4}
+            }"#,
+        )
+        .unwrap();
+        let cfg = load_krebs_config(&cfg_path).unwrap();
+        assert_eq!(cfg.http_host, "0.0.0.0");
+        assert_eq!(cfg.http_port, 21025);
+        assert!(cfg.cli_cfg.http_enabled);
+        assert!(cfg.cli_cfg.container);
+        assert_eq!(cfg.cli_cfg.bind_addr(), ("0.0.0.0", 21026));
+        assert_eq!(cfg.history_chunk_size, 100);
+        assert_eq!(cfg.disabled_cronjobs, vec!["genInvaders"]);
+        assert_eq!(cfg.tick_rate_ms, 0);
+        assert_eq!(cfg.runner_threads, 4);
+        assert_eq!(cfg.world_original.as_deref(), Some("/krebs/seed-db.json"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
