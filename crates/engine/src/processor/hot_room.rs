@@ -5,11 +5,14 @@
 use crate::atom;
 use crate::common::{chebyshev_dist, offsets_by_direction};
 use crate::constants::{
-    CONTROLLER_DOWNGRADE, CONTROLLER_LEVELS, HARVEST_POWER, UPGRADE_CONTROLLER_POWER,
+    CONTROLLER_DOWNGRADE, CONTROLLER_DOWNGRADE_RESTORE, CONTROLLER_LEVELS, HARVEST_POWER, SPAWN_ENERGY_CAPACITY,
+    UPGRADE_CONTROLLER_POWER,
 };
 use crate::doc::{Doc, DocRef, Id, Obj, Val};
 use crate::intents::TypedIntent;
+use crate::processor::source::{room_capacity, SourceState};
 use crate::world::{RoomSnapshot, RoomTerrain};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default)]
 pub struct CreepColumns {
@@ -75,6 +78,8 @@ pub struct SourceColumns {
     pub energy: Vec<f32>,
     pub energy_cap: Vec<f32>,
     pub next_regen: Vec<u64>,
+    /// `invaderHarvested`
+    pub harvested: Vec<f64>,
     pub raw_docs: Vec<DocRef>,
 }
 
@@ -86,6 +91,7 @@ impl SourceColumns {
         self.energy.clear();
         self.energy_cap.clear();
         self.next_regen.clear();
+        self.harvested.clear();
         self.raw_docs.clear();
     }
 
@@ -175,6 +181,8 @@ pub struct HotRoomState {
     pub spawns: SpawnColumns,
     pub controller: Option<ControllerState>,
     pub static_docs: Vec<DocRef>,
+    /// `Doc::seq` of every loaded object in the room's order, which intents and ties depend on.
+    pub order: Vec<u64>,
     pub dirty: bool,
     pub last_active: u64,
 }
@@ -190,49 +198,62 @@ impl HotRoomState {
         self.spawns.clear();
         self.controller = None;
         self.static_docs.clear();
+        self.order.clear();
         self.dirty = false;
     }
 
-    /// Returns `true` if a `RoomSnapshot` can be simulated safely on the typed SoA fast-path.
+    /// Whether the columns hold everything that decides what happens in this room. Whatever has a
+    /// rule of its own that `process_tick` does not know, keeps the room on the vanilla path.
     pub fn is_eligible(snap: &RoomSnapshot) -> bool {
-        let mut spawn_count = 0usize;
-        for doc in &snap.objects {
-            if doc.get("effects").is_some_and(|v| !matches!(v, Val::Null)) {
-                return false;
-            }
-            match doc.get("type").and_then(Val::as_str) {
-                Some("creep") => {
-                    if matches!(doc.get("spawning"), Some(Val::Bool(true) | Val::Obj(_))) {
-                        return false;
+        let of_type = |kind: &'static str| snap.objects.iter().filter(move |d| d.get("type").and_then(Val::as_str) == Some(kind));
+        let num = |d: &DocRef, key: &str| d.get(key).and_then(Val::as_f64).unwrap_or(0.0);
+        let is_unset = |d: &DocRef, key: &str| matches!(d.get(key), None | Some(Val::Null | Val::Bool(false)));
+        let owner = of_type("controller").next().and_then(|c| c.get("user")).and_then(Val::as_str);
+        let is_plain_controller = |c: &DocRef| {
+            is_unset(c, "reservation")
+                && is_unset(c, "upgradeBlocked")
+                && (owner.is_none() || num(c, "downgradeTime") > 0.0 && (1.0..8.0).contains(&num(c, "level")))
+        };
+        let is_plain_creep = |c: &DocRef| {
+            let stored = c.get("store").and_then(Val::as_obj);
+            let holds_other = |(k, v): &(crate::doc::Atom, Val)| k.as_str() != "energy" && v.as_f64().unwrap_or(0.0) > 0.0;
+            let is_boosted = |p: &Val| p.as_obj().and_then(|p| p.get("boost")).is_some_and(|b| !b.is_null());
+            let (x, y) = (num(c, "x"), num(c, "y"));
+            ["spawning", "tutorial", "userSummoned", "interRoom"].iter().all(|key| is_unset(c, key))
+                && num(c, "ageTime") > 0.0
+                && num(c, "hits") == num(c, "hitsMax")
+                && (1.0..49.0).contains(&x)
+                && (1.0..49.0).contains(&y)
+                && !stored.is_some_and(|s| s.entries.iter().any(holds_other))
+                && !c.get("body").and_then(Val::as_arr).is_some_and(|b| b.iter().any(is_boosted))
+                && (owner.is_none() || c.get("user").and_then(Val::as_str) == owner)
+        };
+        let is_plain_spawn = |s: &DocRef| {
+            is_unset(s, "spawning")
+                && is_unset(s, "tutorial")
+                && matches!(s.get("off"), Some(Val::Bool(false)))
+                && owner.is_some()
+                && s.get("user").and_then(Val::as_str) == owner
+        };
+        of_type("spawn").count() <= 1
+            && snap.objects.iter().all(|d| {
+                is_unset(d, "effects")
+                    && match d.get("type").and_then(Val::as_str) {
+                        Some("creep") => is_plain_creep(d),
+                        Some("controller") => is_plain_controller(d),
+                        Some("spawn") => is_plain_spawn(d),
+                        Some("mineral") => num(d, "mineralAmount") > 0.0 && is_unset(d, "nextRegenerationTime"),
+                        Some("source") => true,
+                        _ => false,
                     }
-                    if let Some(st) = doc.get("store").and_then(Val::as_obj) {
-                        for (k, v) in st.entries.iter() {
-                            if k.as_str() != "energy" && v.as_f64().unwrap_or(0.0) > 0.0 {
-                                return false;
-                            }
-                        }
-                    }
-                }
-                Some("source") | Some("controller") | Some("mineral") => {}
-                Some("spawn") => {
-                    spawn_count += 1;
-                    if spawn_count > 1 {
-                        return false;
-                    }
-                    if matches!(doc.get("spawning"), Some(Val::Bool(true) | Val::Obj(_))) {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
-        }
-        true
+            })
     }
 
     /// Populates typed columns from a `RoomSnapshot` in a single linear pass, reusing capacity.
     pub fn load_from_snapshot(&mut self, snap: &RoomSnapshot) {
         self.clear();
         self.last_active = snap.last_active;
+        self.order.extend(snap.objects.iter().map(|d| d.seq));
         for doc in &snap.objects {
             let Some(id) = doc.id().and_then(Id::try_from_str) else {
                 self.static_docs.push(doc.clone());
@@ -309,6 +330,7 @@ impl HotRoomState {
                     self.sources.energy.push(doc.get("energy").and_then(Val::as_f64).unwrap_or(0.0) as f32);
                     self.sources.energy_cap.push(doc.get("energyCapacity").and_then(Val::as_f64).unwrap_or(0.0) as f32);
                     self.sources.next_regen.push(doc.get("nextRegenerationTime").and_then(Val::as_f64).unwrap_or(0.0) as u64);
+                    self.sources.harvested.push(doc.get("invaderHarvested").and_then(Val::as_f64).unwrap_or(0.0));
                     self.sources.raw_docs.push(doc.clone());
                 }
                 Some("spawn") => {
@@ -384,6 +406,10 @@ impl HotRoomState {
             let raw = &self.sources.raw_docs[i];
             let mut o = raw.obj.clone();
             o.set(atom!("energy"), Val::Num(self.sources.energy[i] as f64));
+            o.set(atom!("energyCapacity"), Val::Num(self.sources.energy_cap[i] as f64));
+            if self.sources.harvested[i] > 0.0 {
+                o.set(atom!("invaderHarvested"), Val::Num(self.sources.harvested[i]));
+            }
             if self.sources.next_regen[i] > 0 {
                 o.set(
                     atom!("nextRegenerationTime"),
@@ -416,6 +442,16 @@ impl HotRoomState {
             docs.push(Doc::new(c.raw_doc.seq, o));
         }
         docs.extend(self.static_docs.iter().cloned());
+        // Only the vanilla path logs actions, so what is still there is from an earlier tick.
+        for doc in &mut docs {
+            if matches!(doc.get("actionLog"), Some(Val::Obj(_))) {
+                let mut o = doc.obj.clone();
+                o.set(atom!("actionLog"), Val::Null);
+                *doc = Doc::new(doc.seq, o);
+            }
+        }
+        let place: HashMap<u64, usize> = self.order.iter().enumerate().map(|(i, &seq)| (seq, i)).collect();
+        docs.sort_by_key(|d| place.get(&d.seq).copied().unwrap_or(usize::MAX));
         self.dirty = false;
         let mut snap = RoomSnapshot::new(room_name.to_string(), docs);
         snap.last_active = self.last_active;
@@ -437,7 +473,7 @@ impl HotRoomState {
                 return HotRoomResult::Fallback;
             }
             let age = self.creeps.age_time[i];
-            if age > 0 && game_time >= age {
+            if game_time + 1 >= age {
                 return HotRoomResult::Fallback;
             }
         }
@@ -447,129 +483,100 @@ impl HotRoomState {
             }
         }
         if let Some(c) = &self.controller {
-            if c.level > 0 && c.downgrade_time > 0 && game_time >= c.downgrade_time {
+            if c.level > 0 && game_time + 1 >= c.downgrade_time {
                 return HotRoomResult::Fallback;
             }
         }
+        if intents.iter().any(|intent| self.needs_vanilla(intent)) || self.is_contested(intents) {
+            return HotRoomResult::Fallback;
+        }
+        let mut upgrade = 0.0;
         for intent in intents {
-            match intent {
-                TypedIntent::Move { .. }
-                | TypedIntent::Harvest { .. }
-                | TypedIntent::UpgradeController { .. } => {}
-                TypedIntent::Transfer { resource, .. } if resource.as_str() == "energy" => {}
-                _ => return HotRoomResult::Fallback,
+            if let TypedIntent::UpgradeController { actor, .. } = intent {
+                upgrade += self.creeps.find_by_id(actor).map_or(0.0, |i| self.creeps.work_parts[i] as f64);
             }
+        }
+        // Gaining a level changes more than the columns hold.
+        if self.controller.as_ref().is_some_and(|c| {
+            c.level > 0 && upgrade > 0.0 && c.progress + upgrade * UPGRADE_CONTROLLER_POWER >= CONTROLLER_LEVELS[c.level as usize]
+        }) {
+            return HotRoomResult::Fallback;
         }
 
         let mut changed = false;
-        let mut gcl_owner: Option<Id> = None;
-        let mut gcl_amt = 0.0f64;
+        let mut upgraded = 0.0f64;
 
-        // 1. Apply non-move intents directly on SoA columns.
+        // 1. Every creep in the room's order carries out its orders in the official order; the last
+        //    of two orders with the same name counts.
+        let mut ordered: Vec<(usize, u8, &TypedIntent)> = Vec::with_capacity(intents.len());
         for intent in intents {
-            match intent {
-                TypedIntent::Harvest { actor, target } => {
-                    let Some(ci) = self.creeps.find_by_id(actor) else { continue };
-                    let Some(si) = self.sources.find_by_id(target) else { continue };
-                    if chebyshev_dist(
-                        self.creeps.x[ci] as i32,
-                        self.creeps.y[ci] as i32,
-                        self.sources.x[si] as i32,
-                        self.sources.y[si] as i32,
-                    ) > 1
-                    {
-                        continue;
-                    }
-                    let work = self.creeps.work_parts[ci] as f64;
-                    let avail = self.sources.energy[si] as f64;
-                    let free = (self.creeps.energy_cap[ci] - self.creeps.energy[ci]).max(0.0) as f64;
-                    let amt = (work * HARVEST_POWER).min(avail).min(free);
-                    if amt > 0.0 {
-                        self.sources.energy[si] -= amt as f32;
-                        self.creeps.energy[ci] += amt as f32;
-                        if self.sources.next_regen[si] == 0 {
-                            self.sources.next_regen[si] = game_time + 300;
-                        }
-                        changed = true;
-                    }
-                }
-                TypedIntent::Transfer {
-                    actor,
-                    target,
-                    amount,
-                    ..
-                } => {
-                    let Some(ci) = self.creeps.find_by_id(actor) else { continue };
-                    let Some(si) = self.spawns.find_by_id(target) else { continue };
-                    if chebyshev_dist(
-                        self.creeps.x[ci] as i32,
-                        self.creeps.y[ci] as i32,
-                        self.spawns.x[si] as i32,
-                        self.spawns.y[si] as i32,
-                    ) > 1
-                    {
-                        continue;
-                    }
-                    let have = self.creeps.energy[ci] as f64;
-                    let free = (self.spawns.energy_cap[si] - self.spawns.energy[si]).max(0.0) as f64;
-                    let amt = amount.max(0.0).min(have).min(free);
-                    if amt > 0.0 {
-                        self.creeps.energy[ci] -= amt as f32;
-                        self.spawns.energy[si] += amt as f32;
-                        changed = true;
-                    }
-                }
-                TypedIntent::UpgradeController { actor, target } => {
-                    let Some(ci) = self.creeps.find_by_id(actor) else { continue };
-                    let Some(ctrl) = &mut self.controller else { continue };
-                    if &ctrl.id != target {
-                        continue;
-                    }
-                    if ctrl.user.as_ref() != Some(&self.creeps.user[ci]) {
-                        continue;
-                    }
-                    if chebyshev_dist(
-                        self.creeps.x[ci] as i32,
-                        self.creeps.y[ci] as i32,
-                        ctrl.x as i32,
-                        ctrl.y as i32,
-                    ) > 3
-                    {
-                        continue;
-                    }
-                    let work = self.creeps.work_parts[ci] as f64;
-                    let have = self.creeps.energy[ci] as f64;
-                    let amt = (work * UPGRADE_CONTROLLER_POWER).min(have);
-                    if amt > 0.0 {
-                        self.creeps.energy[ci] -= amt as f32;
-                        ctrl.progress += amt;
-                        if ctrl.level >= 1 && ctrl.level <= 8 {
-                            let cap = game_time + CONTROLLER_DOWNGRADE[ctrl.level as usize];
-                            if ctrl.downgrade_time < cap {
-                                ctrl.downgrade_time = cap;
-                            }
-                        }
-                        while ctrl.level >= 1 && ctrl.level < 8 {
-                            let needed = CONTROLLER_LEVELS[ctrl.level as usize];
-                            if ctrl.progress >= needed {
-                                ctrl.progress -= needed;
-                                ctrl.level += 1;
-                                ctrl.downgrade_time =
-                                    game_time + CONTROLLER_DOWNGRADE[ctrl.level as usize];
-                            } else {
-                                break;
-                            }
-                        }
-                        if let Some(u) = ctrl.user {
-                            gcl_owner = Some(u);
-                            gcl_amt += amt;
-                        }
-                        changed = true;
-                    }
-                }
-                TypedIntent::Move { .. } => {}
-                _ => return HotRoomResult::Fallback,
+            let rank = match intent {
+                TypedIntent::Transfer { .. } => 0,
+                TypedIntent::Harvest { .. } => 1,
+                TypedIntent::UpgradeController { .. } => 2,
+                _ => continue,
+            };
+            let Some(ci) = self.creeps.find_by_id(&intent.actor_id()) else { continue };
+            match ordered.iter_mut().find(|o| (o.0, o.1) == (ci, rank)) {
+                Some(slot) => slot.2 = intent,
+                None => ordered.push((ci, rank, intent)),
             }
+        }
+        ordered.sort_by_key(|o| (o.0, o.1));
+        for (ci, _, intent) in ordered {
+            let (x, y) = (self.creeps.x[ci] as i32, self.creeps.y[ci] as i32);
+            let energy = self.creeps.energy[ci] as f64;
+            match intent {
+                TypedIntent::Harvest { target, .. } => {
+                    let Some(si) = self.sources.find_by_id(target) else { continue };
+                    if chebyshev_dist(x, y, self.sources.x[si] as i32, self.sources.y[si] as i32) > 1 {
+                        continue;
+                    }
+                    let work = self.creeps.work_parts[ci] as f64;
+                    let amount = (work * HARVEST_POWER).min(self.sources.energy[si] as f64);
+                    if amount > 0.0 {
+                        self.sources.energy[si] -= amount as f32;
+                        self.sources.harvested[si] += amount;
+                        self.creeps.energy[ci] += amount as f32;
+                        changed = true;
+                    }
+                }
+                TypedIntent::Transfer { target, amount, .. } => {
+                    let Some(si) = self.spawns.find_by_id(target) else { continue };
+                    if *amount > energy
+                        || chebyshev_dist(x, y, self.spawns.x[si] as i32, self.spawns.y[si] as i32) > 1
+                    {
+                        continue;
+                    }
+                    let amount = amount.min((self.spawns.energy_cap[si] - self.spawns.energy[si]) as f64);
+                    if amount > 0.0 {
+                        self.creeps.energy[ci] -= amount as f32;
+                        self.spawns.energy[si] += amount as f32;
+                        changed = true;
+                    }
+                }
+                TypedIntent::UpgradeController { target, .. } => {
+                    let Some(ctrl) = &mut self.controller else { continue };
+                    if &ctrl.id != target
+                        || ctrl.user.as_ref() != Some(&self.creeps.user[ci])
+                        || chebyshev_dist(x, y, ctrl.x as i32, ctrl.y as i32) > 3
+                    {
+                        continue;
+                    }
+                    let amount = (self.creeps.work_parts[ci] as f64 * UPGRADE_CONTROLLER_POWER).min(energy);
+                    if amount > 0.0 {
+                        self.creeps.energy[ci] -= amount as f32;
+                        ctrl.progress += amount;
+                        upgraded += amount;
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(ctrl) = self.controller.as_mut().filter(|_| upgraded > 0.0) {
+            let full = game_time + CONTROLLER_DOWNGRADE[ctrl.level as usize] + 1;
+            ctrl.downgrade_time = (ctrl.downgrade_time + CONTROLLER_DOWNGRADE_RESTORE as u64 + 1).min(full);
         }
 
         // 2. Apply movement intents simultaneously so head-on swaps and follow trains work
@@ -589,11 +596,9 @@ impl HotRoomState {
             let Some((dx, dy)) = offsets_by_direction(direction) else {
                 continue;
             };
+            // Never outside the room: a step onto its edge has fallen back already.
             let nx = self.creeps.x[ci] as i32 + dx;
             let ny = self.creeps.y[ci] as i32 + dy;
-            if !(0..=49).contains(&nx) || !(0..=49).contains(&ny) {
-                continue;
-            }
             let t = terrain.at(nx as usize, ny as usize);
             if t & 1 != 0 {
                 continue;
@@ -659,19 +664,29 @@ impl HotRoomState {
         }
 
         // 4. Passive source regeneration.
+        let held = |c: &ControllerState| {
+            c.user.is_some() || !matches!(c.raw_doc.get("reservation"), None | Some(Val::Null))
+        };
+        let room_capacity = room_capacity(self.controller.as_ref().map(held));
         for i in 0..self.sources.len() {
-            let nr = self.sources.next_regen[i];
-            if nr > 0 && game_time >= nr {
-                self.sources.energy[i] = self.sources.energy_cap[i];
-                self.sources.next_regen[i] = 0;
+            let before = SourceState {
+                energy: self.sources.energy[i] as f64,
+                capacity: self.sources.energy_cap[i] as f64,
+                timer: Some(self.sources.next_regen[i]).filter(|&t| t > 0),
+            };
+            let after = before.tick(room_capacity, game_time);
+            if after != before {
+                self.sources.energy[i] = after.energy as f32;
+                self.sources.energy_cap[i] = after.capacity as f32;
+                self.sources.next_regen[i] = after.timer.unwrap_or(0);
                 changed = true;
             }
         }
 
         // 5. Passive spawn energy regeneration (< 300).
         for i in 0..self.spawns.len() {
-            if self.spawns.energy[i] < self.spawns.energy_cap[i] {
-                self.spawns.energy[i] = (self.spawns.energy[i] + 1.0).min(self.spawns.energy_cap[i]);
+            if self.spawns.energy[i] < SPAWN_ENERGY_CAPACITY as f32 {
+                self.spawns.energy[i] += 1.0;
                 changed = true;
             }
         }
@@ -681,9 +696,58 @@ impl HotRoomState {
             self.last_active = game_time;
         }
         HotRoomResult::Processed {
-            gcl_delta: gcl_owner.map(|u| (u, gcl_amt)),
+            gcl_delta: self.controller.as_ref().and_then(|c| c.user).filter(|_| upgraded > 0.0).map(|u| (u, upgraded)),
             changed,
         }
+    }
+
+    /// Whether an order can only be carried out on the vanilla path, which knows every rule.
+    fn needs_vanilla(&self, intent: &TypedIntent) -> bool {
+        match intent {
+            // What a full creep harvests becomes a pile, which has no column here.
+            TypedIntent::Harvest { actor, target } => {
+                self.sources.find_by_id(target).is_none() || self.overflows(actor, target)
+            }
+            TypedIntent::Transfer { target, resource, .. } => {
+                resource.as_str() != "energy" || self.spawns.find_by_id(target).is_none()
+            }
+            TypedIntent::UpgradeController { .. } => false,
+            // The edge leads into another room, and who gets a contested tile depends on more than order.
+            TypedIntent::Move { actor, direction } => self.step(actor, *direction).is_some_and(|(x, y)| {
+                x <= 0 || y <= 0 || x >= 49 || y >= 49
+            }),
+            _ => true,
+        }
+    }
+
+    fn step(&self, actor: &Id, direction: u8) -> Option<(i32, i32)> {
+        let i = self.creeps.find_by_id(actor)?;
+        let (dx, dy) = offsets_by_direction(direction)?;
+        Some((self.creeps.x[i] as i32 + dx, self.creeps.y[i] as i32 + dy))
+    }
+
+    /// Whether two creeps want the same tile.
+    fn is_contested(&self, intents: &[TypedIntent]) -> bool {
+        let mut wanted: Vec<(Id, (i32, i32))> = Vec::new();
+        for intent in intents {
+            let TypedIntent::Move { actor, direction } = intent else { continue };
+            let Some(tile) = self.step(actor, *direction) else { continue };
+            if wanted.iter().any(|(other, t)| other != actor && *t == tile) {
+                return true;
+            }
+            wanted.push((*actor, tile));
+        }
+        false
+    }
+
+    /// Whether this harvest takes more than the creep has room for (at most: an earlier harvest this
+    /// tick may leave the source with less).
+    fn overflows(&self, actor: &Id, target: &Id) -> bool {
+        let (Some(ci), Some(si)) = (self.creeps.find_by_id(actor), self.sources.find_by_id(target)) else {
+            return false;
+        };
+        let work = self.creeps.work_parts[ci] as f32 * HARVEST_POWER as f32;
+        work.min(self.sources.energy[si]) > self.creeps.energy_cap[ci] - self.creeps.energy[ci]
     }
 
     /// Passive fatigue & energy-regen tick directly on compact SoA columns.
@@ -778,7 +842,7 @@ mod tests {
         ctrl.set(atom!("x"), Val::Num(12.0));
         ctrl.set(atom!("y"), Val::Num(10.0));
         ctrl.set(atom!("level"), Val::Num(1.0));
-        ctrl.set(atom!("progress"), Val::Num(199.0));
+        ctrl.set(atom!("progress"), Val::Num(100.0));
         ctrl.set(atom!("downgradeTime"), Val::Num(10_000.0));
 
         let snap = RoomSnapshot::new(
@@ -819,7 +883,8 @@ mod tests {
                 changed: true,
             }
         );
-        assert_eq!(hot.controller.as_ref().unwrap().level, 2);
+        assert_eq!(hot.controller.as_ref().unwrap().progress, 101.0);
+        assert_eq!(hot.controller.as_ref().unwrap().downgrade_time, 10_101);
         assert_eq!(hot.creeps.x[0], 9);
         assert_eq!(hot.creeps.energy[0], 1.0);
         // Move with 1 work + 1 carrying carry part (weight 2) on plain (factor 2) = 4, minus 2*1 move = 2.
@@ -836,6 +901,6 @@ mod tests {
         assert_eq!(f_creep.get("x").and_then(Val::as_f64), Some(9.0));
         assert_eq!(f_creep.get("fatigue").and_then(Val::as_f64), Some(2.0));
         let f_ctrl = flushed.objects.iter().find(|d| d.id() == Some("ct1")).unwrap();
-        assert_eq!(f_ctrl.get("level").and_then(Val::as_f64), Some(2.0));
+        assert_eq!(f_ctrl.get("progress").and_then(Val::as_f64), Some(101.0));
     }
 }

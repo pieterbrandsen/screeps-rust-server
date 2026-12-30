@@ -19,7 +19,7 @@ use engine::intents::UserIntents;
 use engine::runner::{RunJob, RunOutput};
 use engine::world::{RoomSnapshot, RoomTerrain, World};
 use engine::doc::{Atom, Obj, Val};
-use engine::system::{intent_schema, sanitize_intent};
+use engine::system::{intent_schema, sanitize_intent, UNSUPPORTED_INTENTS};
 use std::sync::Arc;
 use util::json::Json;
 
@@ -71,25 +71,11 @@ impl<'a> BotView<'a> {
     }
 
     pub fn visible_rooms(&self) -> Vec<&'a str> {
-        self.world
-            .index
-            .presence
-            .get(self.user_id)
-            .map(|set| {
-                let mut v: Vec<&str> = set.iter().map(String::as_str).collect();
-                v.sort_unstable();
-                v
-            })
-            .unwrap_or_default()
+        self.world.visible_rooms(self.user_id).into_iter().collect()
     }
 
     pub fn room(&self, name: &str) -> Option<&'a Arc<RoomSnapshot>> {
-        let visible = self
-            .world
-            .index
-            .presence
-            .get(self.user_id)
-            .is_some_and(|s| s.contains(name));
+        let visible = self.world.is_visible(self.user_id, name);
         if visible {
             self.world.rooms.get(name)
         } else {
@@ -389,7 +375,14 @@ pub fn read_intents(result: &Json) -> UserIntents {
     for (id, by_name) in result.get("intents").and_then(|v| v.as_obj()).into_iter().flatten() {
         let Some(by_name) = by_name.as_obj() else { continue };
         for (name, payload) in by_name {
+            // No part of the game API sends these, and nothing would carry them out.
+            if UNSUPPORTED_INTENTS.contains(&name.as_str()) {
+                continue;
+            }
             if id == "global" {
+                let orders = payload.as_arr().into_iter().flatten().filter_map(|item| known_fields(name, item));
+                let orders = orders.map(|order| sanitize_intent(name, &order, &no_custom_orders)).collect();
+                intents.global.insert(name.clone(), orders);
                 continue;
             }
             if id != "room" {
@@ -469,6 +462,41 @@ mod tests {
         em.create_creep("sp1", "Harvester1", &["work", "carry", "move"]);
         assert_eq!(intents.objects["c1"]["move"].get("direction").and_then(Val::as_f64), Some(3.0));
         assert!(intents.objects["sp1"].contains_key("createCreep"));
+    }
+
+    #[test]
+    fn an_observed_room_is_visible_to_the_observer_only() {
+        let object = |text: &str| match Val::from_json(&util::json::parse(text).unwrap()) {
+            Val::Obj(o) => o,
+            _ => unreachable!(),
+        };
+        let mut world = World::new(Policy::default());
+        let observer = object(r#"{"_id":"o1","type":"observer","user":"u1","observeRoom":"W5N0"}"#);
+        let guest = object(r#"{"_id":"c2","type":"creep","user":"u2"}"#);
+        for (room, docs) in [("W0N0", vec![Doc::new(1, observer), Doc::new(2, guest)]), ("W5N0", Vec::new())] {
+            world.rooms.insert(room.into(), Arc::new(RoomSnapshot::new(room.into(), docs)));
+        }
+        for user in ["u1", "u2"] {
+            world.index.presence.entry(user.into()).or_default().insert("W0N0".into());
+        }
+        assert_eq!(BotView::new(&world, "u1").visible_rooms(), ["W0N0", "W5N0"]);
+        assert!(BotView::new(&world, "u1").room("W5N0").is_some());
+        assert_eq!(BotView::new(&world, "u2").visible_rooms(), ["W0N0"]);
+        assert!(BotView::new(&world, "u2").room("W5N0").is_none());
+    }
+
+    #[test]
+    fn market_and_power_creep_orders_are_read() {
+        let result = util::json::parse(
+            r#"{"intents":{"global":{"createOrder":[{"type":"buy","resourceType":"H","price":0.25,"totalAmount":9,"roomName":"E1N1"}],
+                "createPowerCreep":[{"name":"a","className":"operator"},{"name":"b","className":"operator"}]},
+                "s1":{"destroy":{}}}}"#,
+        )
+        .unwrap();
+        let intents = read_intents(&result);
+        assert_eq!(intents.global["createOrder"][0].get("price").and_then(Val::as_f64), Some(250.0));
+        assert_eq!(intents.global["createPowerCreep"].len(), 2);
+        assert!(intents.objects.is_empty(), "an order nothing carries out is not accepted");
     }
 
     #[test]

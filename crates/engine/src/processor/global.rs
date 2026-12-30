@@ -1,229 +1,123 @@
 // mirror: @screeps/engine/src/processor/global.js
-// mirror: @screeps/engine/src/processor/global-intents/market.js
-// mirror: @screeps/engine/src/processor/global-intents/power.js
 // parity: FAITHFUL
-//! P5 serial global processor: inter-room terminal sends, market order lifecycle
-//! (`createOrder`, `cancelOrder`, `changeOrderPrice`, `extendOrder`, `deal`), and
-//! power creep global intents (`createPowerCreep`, `deletePowerCreep`, `renamePowerCreep`).
+//! What reaches beyond one room, after every room has had its tick: creeps that cross into another
+//! room, the power creeps of each player (`global_power`) and the market (`global_market`).
 
 use crate::atom;
-use crate::common::calc_rooms_distance;
-use crate::doc::{Atom, Doc, DocRef, Obj, Val};
+use crate::doc::{Doc, DocRef, Obj, Val};
 use crate::intents::UserIntents;
-use crate::processor::market::{calc_market_fee, calc_transaction_cost, TERMINAL_COOLDOWN};
-use crate::world::{RoomSnapshot, World};
+use crate::processor::{global_market, global_power};
+use crate::world::{RoomSnapshot, RoomStatus, World};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Processes P5 global intents and pending `terminal.send` transfers serially.
-pub fn process_global(world: &mut World, global_intents: &[(String, UserIntents)], tick: u64) {
-    if !world.index.terminal_sends.is_empty() {
-        process_terminal_sends(world, tick);
-        world.index.terminal_sends.clear();
-    }
-    if !global_intents.is_empty() {
-        process_market_intents(world, global_intents, tick);
-        process_power_intents(world, global_intents, tick);
-    }
+/// One object that the global step changed: its room, its id, and what it is now, if it is still there.
+pub type LateChange = (String, String, Option<DocRef>);
+
+pub fn process_global(world: &mut World, orders: &[(String, UserIntents)], tick: u64) -> Vec<LateChange> {
+    let mut rooms = RoomEdits::default();
+    cross_rooms(world, &mut rooms);
+    global_power::process(world, &mut rooms, orders, tick);
+    global_market::process(world, &mut rooms, orders, tick);
+    rooms.install(world)
 }
 
-fn find_terminals_by_room(world: &World) -> HashMap<String, (String, DocRef)> {
-    let mut map = HashMap::new();
-    for (rname, snap) in &world.rooms {
-        for doc in &snap.objects {
-            if doc.get("type").and_then(Val::as_str) == Some("terminal") {
-                if let Some(id) = doc.id() {
-                    map.insert(rname.clone(), (id.to_string(), doc.clone()));
-                }
+fn cross_rooms(world: &mut World, rooms: &mut RoomEdits) {
+    let mut waiting = Vec::new();
+    for id in std::mem::take(&mut world.index.movers) {
+        let Some(from) = world.index.object_room.get(&id).cloned() else { continue };
+        let Some(creep) = rooms.find(world, &from, &id) else { continue };
+        let Some(to) = creep.get("interRoom").and_then(Val::as_obj).cloned() else { continue };
+        let room = text(&to, "room").to_string();
+        if !text(&to, "shard").is_empty() {
+            continue;
+        }
+        if !is_accessible(world, &room) {
+            waiting.push(id);
+            continue;
+        }
+        let mut moved = creep.obj.clone();
+        moved.set(atom!("room"), Val::str(room.as_str()));
+        moved.set(atom!("x"), Val::Num(num(&to, "x")));
+        moved.set(atom!("y"), Val::Num(num(&to, "y")));
+        moved.set(atom!("interRoom"), Val::Null);
+        rooms.remove(world, &from, &id);
+        rooms.put(world, &room, Doc::new(creep.seq, moved));
+    }
+    world.index.movers = waiting;
+}
+
+fn is_accessible(world: &World, room: &str) -> bool {
+    let Some(i) = world.meta.index_of(room) else { return false };
+    world.rooms.contains_key(room)
+        && world.meta.statuses[i] == RoomStatus::Normal
+        && world.meta.open_times[i].is_none_or(|opens| opens < world.policy.vclock.now_ms())
+}
+
+/// The rooms this step changes, installed together at its end.
+#[derive(Default)]
+pub struct RoomEdits {
+    rooms: HashMap<String, Vec<DocRef>>,
+    changes: Vec<LateChange>,
+}
+
+impl RoomEdits {
+    pub fn docs(&mut self, world: &mut World, room: &str) -> &mut Vec<DocRef> {
+        if !self.rooms.contains_key(room) {
+            world.flush_hot_room(room);
+            let docs = world.rooms.get(room).map(|r| r.objects.clone()).unwrap_or_default();
+            self.rooms.insert(room.to_string(), docs);
+        }
+        self.rooms.get_mut(room).expect("inserted above")
+    }
+
+    pub fn find(&mut self, world: &mut World, room: &str, id: &str) -> Option<DocRef> {
+        self.docs(world, room).iter().find(|d| d.id() == Some(id)).cloned()
+    }
+
+    /// Replaces the object with this id, or adds it in the order of creation.
+    pub fn put(&mut self, world: &mut World, room: &str, doc: DocRef) {
+        let Some(id) = doc.id().map(String::from) else { return };
+        let docs = self.docs(world, room);
+        if let Some(slot) = docs.iter_mut().find(|d| d.id() == Some(id.as_str())) {
+            *slot = doc.clone();
+        } else {
+            let at = docs.iter().position(|d| d.seq > doc.seq).unwrap_or(docs.len());
+            docs.insert(at, doc.clone());
+            world.index.object_room.insert(id.clone(), room.to_string());
+        }
+        self.changes.push((room.to_string(), id, Some(doc)));
+    }
+
+    pub fn remove(&mut self, world: &mut World, room: &str, id: &str) {
+        self.docs(world, room).retain(|d| d.id() != Some(id));
+        world.index.object_room.remove(id);
+        self.changes.push((room.to_string(), id.to_string(), None));
+    }
+
+    fn install(self, world: &mut World) -> Vec<LateChange> {
+        let changed: std::collections::HashSet<&String> = self.changes.iter().map(|(room, ..)| room).collect();
+        for (room, docs) in self.rooms {
+            if !changed.contains(&room) {
+                continue;
             }
+            let mut snap = RoomSnapshot::new(room.clone(), docs);
+            snap.last_active = world.rooms.get(&room).map_or(0, |r| r.last_active);
+            world.install_room(Arc::new(snap));
         }
-    }
-    map
-}
-
-fn replace_doc_in_room(world: &mut World, room: &str, new_doc: DocRef) {
-    let Some(id) = new_doc.id().map(String::from) else { return };
-    let Some(prev) = world.rooms.get(room).cloned() else { return };
-    let mut docs = prev.objects.clone();
-    for slot in &mut docs {
-        if slot.id() == Some(id.as_str()) {
-            *slot = new_doc;
-            break;
-        }
-    }
-    world
-        .rooms
-        .insert(room.to_string(), Arc::new(RoomSnapshot::new(room.to_string(), docs)));
-}
-
-fn process_terminal_sends(world: &mut World, tick: u64) {
-    let terminals = find_terminals_by_room(world);
-    let mut pending: Vec<(String, Obj)> = Vec::new();
-    let mut rooms: Vec<&String> = terminals.keys().collect();
-    rooms.sort();
-    for rname in rooms {
-        let (_, doc) = &terminals[rname];
-        if let Some(Val::Obj(send)) = doc.get("send") {
-            pending.push((rname.clone(), send.clone()));
-        }
-    }
-    let world_size = world.meta.width.max(world.meta.height) as i32;
-    for (from_room, send) in pending {
-        let Some((_, from_doc)) = terminals.get(&from_room).cloned() else { continue };
-        let mut from_obj = from_doc.obj.clone();
-        from_obj.remove("send");
-
-        let target_room = send.get("targetRoomName").and_then(Val::as_str).unwrap_or("");
-        let res = send.get("resourceType").and_then(Val::as_str).unwrap_or("energy");
-        let amount = send.get("amount").and_then(Val::as_f64).unwrap_or(0.0);
-        let cd = from_obj.get("cooldownTime").and_then(Val::as_f64).unwrap_or(0.0);
-
-        if cd <= tick as f64 && amount > 0.0 {
-            if let Some((_, to_doc)) = terminals.get(target_room).cloned() {
-                if to_doc.get("user").and_then(Val::as_str).is_some() {
-                    let range = calc_rooms_distance(&from_room, target_room, world_size, true).unwrap_or(0);
-                    let cost = calc_transaction_cost(amount, range);
-                    let have = from_obj
-                        .get("store")
-                        .and_then(Val::as_obj)
-                        .and_then(|s| s.get(res))
-                        .and_then(Val::as_f64)
-                        .unwrap_or(0.0);
-                    let energy = from_obj
-                        .get("store")
-                        .and_then(Val::as_obj)
-                        .and_then(|s| s.get("energy"))
-                        .and_then(Val::as_f64)
-                        .unwrap_or(0.0);
-                    let ok = if res == "energy" {
-                        energy >= amount + cost
-                    } else {
-                        have >= amount && energy >= cost
-                    };
-                    if ok {
-                        let mut f_store = from_obj
-                            .get("store")
-                            .and_then(Val::as_obj)
-                            .cloned()
-                            .unwrap_or_default();
-                        if res == "energy" {
-                            f_store.set(atom!("energy"), Val::Num(energy - amount - cost));
-                        } else {
-                            f_store.set(Atom::new(res), Val::Num(have - amount));
-                            f_store.set(atom!("energy"), Val::Num(energy - cost));
-                        }
-                        from_obj.set(atom!("store"), Val::Obj(f_store));
-                        from_obj.set(atom!("cooldownTime"), Val::Num((tick + TERMINAL_COOLDOWN) as f64));
-
-                        let mut to_obj = to_doc.obj.clone();
-                        let mut t_store = to_obj
-                            .get("store")
-                            .and_then(Val::as_obj)
-                            .cloned()
-                            .unwrap_or_default();
-                        let t_have = t_store.get(res).and_then(Val::as_f64).unwrap_or(0.0);
-                        t_store.set(Atom::new(res), Val::Num(t_have + amount));
-                        to_obj.set(atom!("store"), Val::Obj(t_store));
-                        replace_doc_in_room(world, target_room, Doc::new(to_doc.seq, to_obj));
-                    }
-                }
-            }
-        }
-        replace_doc_in_room(world, &from_room, Doc::new(from_doc.seq, from_obj));
+        self.changes
     }
 }
 
-fn process_market_intents(world: &mut World, global_intents: &[(String, UserIntents)], tick: u64) {
-    let mut cancelled_ids: Vec<String> = Vec::new();
-    for (uid, ui) in global_intents {
-        if let Some(co) = ui.global.get("createOrder") {
-            let price = co.get("price").and_then(Val::as_f64).unwrap_or(0.0);
-            let total = co.get("totalAmount").and_then(Val::as_f64).unwrap_or(0.0);
-            let otype = co.get("type").and_then(Val::as_str).unwrap_or("buy");
-            let res = co.get("resourceType").and_then(Val::as_str).unwrap_or("energy");
-            let room = co.get("roomName").and_then(Val::as_str).unwrap_or("");
-            if price > 0.0 && total > 0.0 {
-                let fee = calc_market_fee(price, total);
-                let has_money = world.users.get(uid).is_some_and(|u| u.money >= fee);
-                if has_money {
-                    world.users.get_mut(uid).unwrap().money -= fee;
-                    let id = world.ids.next_id();
-                    let seq = world.ids.next_seq();
-                    let mut o = Obj::new();
-                    o.set(atom!("_id"), Val::str(id.as_str()));
-                    o.set(atom!("created"), Val::Num(tick as f64));
-                    o.set(atom!("user"), Val::str(uid.as_str()));
-                    o.set(atom!("active"), Val::Bool(true));
-                    o.set(atom!("type"), Val::str(if otype == "sell" { "sell" } else { "buy" }));
-                    o.set(atom!("resourceType"), Val::str(res));
-                    o.set(atom!("roomName"), Val::str(room));
-                    o.set(atom!("price"), Val::Num(price));
-                    o.set(atom!("totalAmount"), Val::Num(total));
-                    o.set(atom!("remainingAmount"), Val::Num(total));
-                    o.set(atom!("amount"), Val::Num(total));
-                    world.market.orders.push(Doc::new(seq, o));
-                }
-            }
-        }
-        if let Some(cancel) = ui.global.get("cancelOrder") {
-            if let Some(oid) = cancel.get("orderId").and_then(Val::as_str) {
-                let owned = world
-                    .market
-                    .orders
-                    .iter()
-                    .any(|o| o.id() == Some(oid) && o.get("user").and_then(Val::as_str) == Some(uid.as_str()));
-                if owned {
-                    cancelled_ids.push(oid.to_string());
-                }
-            }
-        }
-    }
-    if !cancelled_ids.is_empty() {
-        world
-            .market
-            .orders
-            .retain(|o| o.id().is_none_or(|id| !cancelled_ids.iter().any(|c| c == id)));
-    }
+pub fn num(o: &Obj, key: &str) -> f64 {
+    o.get(key).and_then(Val::as_f64).unwrap_or(0.0)
 }
 
-fn process_power_intents(_world: &mut World, _global_intents: &[(String, UserIntents)], _tick: u64) {
-    // Power creep global mutations hook directly into `world.users`/`world.rooms` as power creeps are placed.
+pub fn text<'o>(o: &'o Obj, key: &str) -> &'o str {
+    o.get(key).and_then(Val::as_str).unwrap_or("")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::mapgen::{generate_world, MapGenOptions};
-    use crate::policy::{Compat, Policy};
-    use crate::world::UserState;
-
-    #[test]
-    fn global_market_create_and_cancel_order_charges_fee() {
-        let mut world = World::new(Policy::new(1, Compat::Private));
-        let _ = generate_world(&mut world, &MapGenOptions::default()).unwrap();
-        let mut u = UserState::new("u1".into(), "alice".into(), 20, world.policy.vclock.now_ms());
-        u.money = 100_000.0;
-        world.users.insert("u1".into(), u);
-
-        let mut ui = UserIntents::new();
-        let mut co = Obj::new();
-        co.set(atom!("type"), Val::str("buy"));
-        co.set(atom!("resourceType"), Val::str("energy"));
-        co.set(atom!("price"), Val::Num(1000.0));
-        co.set(atom!("totalAmount"), Val::Num(100.0));
-        co.set(atom!("roomName"), Val::str("E0N0"));
-        ui.global.insert("createOrder".into(), co);
-        process_global(&mut world, &[("u1".into(), ui)], 1);
-
-        assert_eq!(world.market.orders.len(), 1);
-        assert_eq!(world.users["u1"].money, 95_000.0); // 5% fee
-        let oid = world.market.orders[0].id().unwrap().to_string();
-
-        let mut ui2 = UserIntents::new();
-        let mut ca = Obj::new();
-        ca.set(atom!("orderId"), Val::str(oid.as_str()));
-        ui2.global.insert("cancelOrder".into(), ca);
-        process_global(&mut world, &[("u1".into(), ui2)], 2);
-        assert!(world.market.orders.is_empty());
-    }
+/// The orders with this name that a player gave.
+pub fn given<'i>(intents: &'i UserIntents, name: &str) -> &'i [Obj] {
+    intents.global.get(name).map_or(&[], Vec::as_slice)
 }

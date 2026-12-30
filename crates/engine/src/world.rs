@@ -5,8 +5,9 @@
 use crate::doc::{DocRef, Obj, Val};
 use crate::ids::IdGen;
 use crate::policy::Policy;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::cmp::Reverse;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use util::jsstr::JsStr;
 
@@ -260,133 +261,61 @@ pub struct RoomSnapshot {
     pub map_view: Option<Arc<str>>,
     pub controller_user: Option<String>,
     pub controller_level: u8,
-    /// Earliest tick at which any object in this room can mutate without intents
-    /// (`0` = ticks every tick, `u64::MAX` = permanently static without intents).
-    pub next_wake_tick: u64,
+    /// The first tick on which one of the room's timers runs out.
+    next_timer: u64,
+    /// Whether a tick without orders left everything as it was. Until then the room has to run,
+    /// because one change can lead to the next.
+    settled: AtomicBool,
     pub last_active: u64,
+    /// `(player, room)` for every room an observer here looks into.
+    pub observed: Vec<(String, String)>,
     blob: OnceLock<Arc<RoomBlob>>,
 }
 
-/// Computes the earliest tick at which any object in `objects` can mutate without intents.
-pub fn compute_next_wake_tick(objects: &[DocRef]) -> u64 {
-    let mut wake = u64::MAX;
-    for d in objects {
-        let w = object_next_wake_tick(d);
-        if w == 0 {
-            return 0;
-        }
-        wake = wake.min(w);
-    }
-    wake
-}
-
-/// Computes the earliest tick at which a single `DocRef` can mutate without intents.
-/// Matches the exact rules of `processor::room_tick` conservatively.
-fn object_next_wake_tick(d: &DocRef) -> u64 {
-    if let Some(v) = d.get("actionLog") {
-        if !matches!(v, Val::Null | Val::Bool(false)) {
-            return 0;
-        }
-    }
-    if d.get("_damageToApply").and_then(Val::as_f64).unwrap_or(0.0) > 0.0
-        || d.get("_healToApply").and_then(Val::as_f64).unwrap_or(0.0) > 0.0
+/// The earliest tick on which a timer of this object runs out by itself. Every rule acts on the tick
+/// before the time that its timer shows.
+fn next_timer(doc: &DocRef) -> u64 {
+    let time = |v: Option<&Val>| match v.and_then(Val::as_f64) {
+        Some(t) if t > 0.0 => (t as u64).saturating_sub(1),
+        _ => u64::MAX,
+    };
+    let inner = |key: &str, timer: &str| time(doc.get(key).and_then(Val::as_obj).and_then(|o| o.get(timer)));
+    const TIMERS: [&str; 7] =
+        ["ageTime", "nextRegenerationTime", "downgradeTime", "decayTime", "nextDecayTime", "nextSpawnTime", "landTime"];
+    let mut next = TIMERS.iter().map(|key| time(doc.get(key))).min().unwrap_or(u64::MAX);
+    next = next.min(inner("spawning", "spawnTime")).min(inner("reservation", "endTime"));
+    // These follow the clock or a period instead of one moment.
+    let has_effects = match doc.get("effects") {
+        Some(Val::Arr(all)) => !all.is_empty(),
+        Some(Val::Obj(all)) => !all.is_empty(),
+        _ => false,
+    };
+    if has_effects
+        || matches!(doc.get("observeRoom"), Some(Val::Str(_)))
+        || doc.get("unstableDate").and_then(Val::as_f64).is_some()
+        || matches!(doc.get("decayTime"), Some(Val::Obj(_)))
     {
         return 0;
     }
-    let Some(t) = d.get("type").and_then(Val::as_str) else {
-        return 0;
-    };
-    let finite_pos = |key: &str| -> u64 {
-        d.get(key)
-            .and_then(Val::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| v as u64)
-            .unwrap_or(u64::MAX)
-    };
-    match t {
-        "creep" => {
-            if matches!(d.get("spawning"), Some(Val::Bool(true) | Val::Obj(_))) {
-                return 0;
-            }
-            if d.get("fatigue").and_then(Val::as_f64).is_some_and(|f| f.is_finite() && f > 0.0) {
-                return 0;
-            }
-            finite_pos("ageTime")
-        }
-        "source" => finite_pos("nextRegenerationTime"),
-        "spawn" => {
-            if matches!(d.get("spawning"), Some(Val::Bool(true) | Val::Obj(_))) {
-                return 0;
-            }
-            let energy = d
-                .get("store")
-                .and_then(Val::as_obj)
-                .and_then(|s| s.get("energy"))
-                .and_then(Val::as_f64)
-                .unwrap_or(0.0);
-            if energy < crate::constants::SPAWN_ENERGY_START {
-                0
-            } else {
-                u64::MAX
-            }
-        }
-        "controller" => {
-            let has_user = match d.get("user") {
-                Some(Val::Str(s)) => !s.is_empty(),
-                Some(Val::Null | Val::Bool(false)) | None => false,
-                _ => true,
-            };
-            if has_user {
-                finite_pos("downgradeTime")
-            } else if matches!(d.get("reservation"), Some(Val::Obj(_))) {
-                0
-            } else {
-                u64::MAX
-            }
-        }
-        "link" => {
-            if d.get("cooldown").and_then(Val::as_f64).unwrap_or(0.0) > 0.0 {
-                0
-            } else {
-                u64::MAX
-            }
-        }
-        "tombstone" | "ruin" => d
-            .get("deathTime")
-            .and_then(Val::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| v as u64)
-            .unwrap_or(0),
-        "road" | "container" => d
-            .get("nextDecayTime")
-            .and_then(Val::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| v as u64)
-            .unwrap_or(0),
-        "keeperLair" => finite_pos("nextSpawnTime"),
-        "energy" => 0,
-        "mineral" | "constructedWall" | "rampart" | "storage" | "terminal" | "extension"
-        | "tower" | "lab" | "factory" | "powerSpawn" | "nuker" | "observer" | "portal"
-        | "deposit" | "constructionSite" => u64::MAX,
-        _ => 0,
-    }
+    next
 }
 
 impl RoomSnapshot {
     pub fn new(name: String, objects: Vec<DocRef>) -> Self {
         let mut controller_user = None;
         let mut controller_level = 0u8;
-        let mut next_wake_tick = u64::MAX;
+        let mut timer = u64::MAX;
+        let mut observed = Vec::new();
         for d in &objects {
             if controller_user.is_none() && d.get("type").and_then(Val::as_str) == Some("controller") {
                 controller_user = d.get("user").and_then(Val::as_str).map(String::from);
                 controller_level = d.get("level").and_then(Val::as_f64).unwrap_or(0.0) as u8;
             }
-            if next_wake_tick != 0 {
-                let obj_wake = object_next_wake_tick(d);
-                if obj_wake < next_wake_tick {
-                    next_wake_tick = obj_wake;
-                }
+            timer = timer.min(next_timer(d));
+            if let (Some(user), Some(room)) =
+                (d.get("user").and_then(Val::as_str), d.get("observeRoom").and_then(Val::as_str))
+            {
+                observed.push((user.to_string(), room.to_string()));
             }
         }
         Self {
@@ -396,10 +325,22 @@ impl RoomSnapshot {
             map_view: None,
             controller_user,
             controller_level,
-            next_wake_tick,
+            next_timer: timer,
+            settled: AtomicBool::new(false),
             last_active: 0,
+            observed,
             blob: OnceLock::new(),
         }
+    }
+
+    /// The first tick from `next` on in which something can change here without orders.
+    pub fn due(&self, next: u64) -> u64 {
+        if self.settled.load(Ordering::Relaxed) { self.next_timer.max(next) } else { next }
+    }
+
+    /// Records that a tick without orders changed nothing.
+    pub fn settle(&self) {
+        self.settled.store(true, Ordering::Relaxed);
     }
 
     /// Lazily builds the room JSON array blob + per-object byte offsets.
@@ -447,6 +388,10 @@ pub struct UserState {
     pub gcl: f64,
     pub power: f64,
     pub money: f64,
+    /// Goods that belong to the player instead of a terminal, such as pixels.
+    pub resources: std::collections::BTreeMap<String, f64>,
+    /// The player's power creeps, whether they are spawned or not.
+    pub power_creeps: Vec<Obj>,
     pub active: u32,
     pub registered_date: u64,
     pub last_used_cpu: u32,
@@ -475,6 +420,8 @@ impl UserState {
             gcl: 0.0,
             power: 0.0,
             money: 0.0,
+            resources: Default::default(),
+            power_creeps: Vec::new(),
             active: 10_000,
             registered_date: now_ms,
             last_used_cpu: 0,
@@ -504,6 +451,7 @@ impl UserState {
 #[derive(Clone, Debug, Default)]
 pub struct MarketState {
     pub orders: Vec<DocRef>,
+    pub transactions: Vec<Obj>,
     pub stats: HashMap<String, Vec<Obj>>,
     pub money_history: HashMap<String, Vec<Obj>>,
 }
@@ -586,9 +534,9 @@ pub fn vision_owner(obj: &Obj) -> Option<&str> {
 pub struct WorldIndex {
     pub presence: HashMap<String, HashSet<String>>,      // userId -> rooms
     pub object_room: HashMap<String, String>,            // objId -> room
+    /// Creeps that wait to cross into another room.
     pub movers: Vec<String>,
     pub terminal_sends: Vec<(String, String)>,
-    pub power_creep_rooms: HashMap<String, String>,
     pub force_update: BinaryHeap<Reverse<(u64, String)>>,
     pub room_cost_ns: HashMap<String, u64>,
 }
@@ -682,6 +630,63 @@ impl World {
 
     pub fn game_time(&self) -> u64 {
         self.policy.vclock.game_time
+    }
+
+    /// Notes that a tick without orders changed nothing in this room, which sleeps until its next timer.
+    pub fn settle_room(&mut self, name: &str) {
+        let Some(room) = self.rooms.get(name) else { return };
+        room.settle();
+        let due = room.due(self.game_time() + 1);
+        if due != u64::MAX && !self.index.presence.values().any(|rooms| rooms.contains(name)) {
+            self.index.force_update.push(Reverse((due, name.to_string())));
+        }
+    }
+
+    /// The rooms a player sees: those with something of theirs, and those they observe.
+    pub fn visible_rooms(&self, user: &str) -> BTreeSet<&str> {
+        let present = self.index.presence.get(user).into_iter().flatten();
+        present.map(String::as_str).chain(self.observed_rooms(user)).collect()
+    }
+
+    pub fn is_visible(&self, user: &str, room: &str) -> bool {
+        self.index.presence.get(user).is_some_and(|own| own.contains(room))
+            || self.observed_rooms(user).any(|r| r == room)
+    }
+
+    fn observed_rooms<'a, 'u>(&'a self, user: &'u str) -> impl Iterator<Item = &'a str> + use<'a, 'u> {
+        let own = self.index.presence.get(user).into_iter().flatten();
+        let observed = own.filter_map(|r| self.rooms.get(r)).flat_map(|r| &r.observed);
+        let observed = observed.filter(move |(u, room)| u == user && self.rooms.contains_key(room));
+        observed.map(|(_, room)| room.as_str())
+    }
+
+    /// Puts a room's new state in place, and brings up to date who sees it and when it is due.
+    pub fn install_room(&mut self, snap: Arc<RoomSnapshot>) {
+        let name = snap.name.clone();
+        for doc in &snap.objects {
+            let Some(user) = vision_owner(&doc.obj) else { continue };
+            if !self.index.presence.get(user).is_some_and(|rooms| rooms.contains(&name)) {
+                self.index.presence.entry(user.to_string()).or_default().insert(name.clone());
+            }
+        }
+        let mut is_seen = false;
+        for (user, rooms) in &mut self.index.presence {
+            if rooms.contains(&name) {
+                if snap.objects.iter().any(|d| vision_owner(&d.obj) == Some(user.as_str())) {
+                    is_seen = true;
+                } else {
+                    rooms.remove(&name);
+                }
+            }
+        }
+        self.index.presence.retain(|_, rooms| !rooms.is_empty());
+        // Nobody's presence wakes this room, so its own timers have to.
+        if !is_seen {
+            self.index.force_update.push(Reverse((snap.due(self.game_time() + 1), name.clone())));
+        }
+        self.rooms.insert(name, snap);
+        self.rooms_dirty = true;
+        self.access.dirty = true;
     }
 
     /// Materializes one room's resident `HotRoomState` back into `self.rooms`.

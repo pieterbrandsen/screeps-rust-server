@@ -71,7 +71,7 @@ pub struct V8TickStats {
 mod imp {
     use super::{RawRun, V8TickStats};
     use engine::intents::UserIntents;
-    use engine::doc::Val;
+    use engine::doc::{Obj, Val};
     use engine::runner::CodeModule;
     use engine::world::{RoomStatus, RoomTerrain, TerrainStore, World};
     use pathfinder::{Goal, MapPos, PathFinder, PfTerrain, RoomCbResult, SearchOptions, WorldPos};
@@ -880,7 +880,7 @@ mod imp {
     }
 
     /// The other players whose names the game shows on the objects in these rooms.
-    fn others_in_sight<'a>(world: &'a World, user_id: &str, rooms: &[&String]) -> BTreeSet<&'a str> {
+    fn others_in_sight<'a>(world: &'a World, user_id: &str, rooms: &BTreeSet<&str>) -> BTreeSet<&'a str> {
         let mut ids = BTreeSet::new();
         for room in rooms {
             let objects = world.rooms.get(*room).map_or(&[][..], |r| &r.objects);
@@ -894,6 +894,58 @@ mod imp {
         }
         ids.remove(user_id);
         ids
+    }
+
+    /// The market and the player's last transactions, as the official driver hands them to a bot.
+    /// Returns the players they traded with.
+    fn write_trade_json<'a>(world: &'a World, user_id: &str, out: &mut String) -> Vec<&'a str> {
+        let is = |o: &Obj, key: &str, value: &str| o.get(key).and_then(Val::as_str) == Some(value);
+        let mut partners = Vec::new();
+        out.push_str(r#""transactions":{"#);
+        for (name, me, other) in [("outgoing", "sender", "recipient"), ("incoming", "recipient", "sender")] {
+            out.push_str(if name == "incoming" { "]," } else { "" });
+            out.push_str(&format!(r#""{name}":["#));
+            let mine = world.market.transactions.iter().rev().filter(|t| is(t, me, user_id));
+            for (i, sent) in mine.take(engine::constants::MARKET_TRANSACTIONS_KEPT).enumerate() {
+                out.push_str(if i > 0 { "," } else { "" });
+                sent.write_json(out);
+                partners.extend(sent.get(other).and_then(Val::as_str));
+            }
+        }
+        out.push_str(r#"]},"market":{"orders":{"#);
+        let mut by_resource: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+        by_resource.insert("all", Vec::new());
+        for order in world.market.orders.iter().filter(|o| o.get("active").and_then(Val::as_bool) == Some(true)) {
+            let mut shown = order.obj.clone();
+            let Some(id) = shown.remove("_id") else { continue };
+            shown.set(engine::atom!("id"), id.clone());
+            let entry = format!("{}:{}", id.to_json_string(), shown.to_json_string());
+            let resource = order.get("resourceType").and_then(Val::as_str).unwrap_or("");
+            by_resource.entry(resource).or_default().push(entry.clone());
+            by_resource.entry("all").or_default().push(entry);
+        }
+        for (i, (resource, entries)) in by_resource.iter().enumerate() {
+            out.push_str(if i > 0 { "," } else { "" });
+            json::write_json_string(out, resource);
+            out.push_str(&format!(":{{{}}}", entries.join(",")));
+        }
+        out.push_str(r#"},"history":{"all":["#);
+        let days = |days: &[Obj]| days.iter().map(Obj::to_json_string).collect::<Vec<_>>().join(",");
+        let all: Vec<String> = world.market.stats.values().filter(|d| !d.is_empty()).map(|d| days(d)).collect();
+        out.push_str(&all.join(","));
+        out.push(']');
+        for (resource, stats) in &world.market.stats {
+            out.push(',');
+            json::write_json_string(out, resource);
+            out.push_str(&format!(":[{}]", days(stats)));
+        }
+        out.push_str(r#"},"myOrders":["#);
+        for (i, order) in world.market.orders.iter().filter(|o| is(&o.obj, "user", user_id)).enumerate() {
+            out.push_str(if i > 0 { "," } else { "" });
+            out.push_str(order.json());
+        }
+        out.push_str("]}");
+        partners
     }
 
     /// The rooms that are not open to everyone, as `Game.map.getRoomStatus` reads them.
@@ -931,13 +983,7 @@ mod imp {
             None => (user_id, 20, 10_000, 0.0, 0.0, 0.0),
         };
 
-        let mut visible: Vec<&String> = world
-            .index
-            .presence
-            .get(user_id)
-            .map(|s| s.iter().collect())
-            .unwrap_or_default();
-        visible.sort();
+        let visible = world.visible_rooms(user_id);
 
         let mut out = String::with_capacity(64 * 1024);
         out.push_str(&format!(
@@ -950,9 +996,15 @@ mod imp {
         out.push_str(r#","username":"#);
         json::write_json_string(&mut out, username);
         out.push_str(&format!(
-            r#","cpu":{},"gcl":{},"power":{},"money":{}}},"rooms":{{"#,
+            r#","cpu":{},"gcl":{},"power":{},"money":{},"resources":{{"#,
             cpu, gcl, power, money
         ));
+        for (i, (resource, amount)) in u.iter().flat_map(|u| &u.resources).enumerate() {
+            out.push_str(if i > 0 { "," } else { "" });
+            json::write_json_string(&mut out, resource);
+            out.push_str(&format!(":{amount}"));
+        }
+        out.push_str(r#"}},"rooms":{"#);
         for (i, rn) in visible.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -982,14 +1034,26 @@ mod imp {
         // player object twice on every tick.
         out.push_str(r#"},"flags":"#);
         world.flags.write_user_json(user_id, &mut out);
-        out.push_str(r#","userPowerCreeps":{},"roomEventLog":{},"transactions":{"incoming":[],"outgoing":[]},"market":{"orders":{"my":{},"all":{"sell":{},"buy":{}}},"incomingTransactions":[],"outgoingTransactions":[]},"users":{"#);
+        out.push_str(r#","userPowerCreeps":{"#);
+        for (i, creep) in u.iter().flat_map(|u| &u.power_creeps).enumerate() {
+            out.push_str(if i > 0 { "," } else { "" });
+            json::write_json_string(&mut out, creep.get("_id").and_then(Val::as_str).unwrap_or(""));
+            out.push(':');
+            creep.write_json(&mut out);
+        }
+        out.push_str(r#"},"roomEventLog":{},"#);
+        let partners = write_trade_json(world, user_id, &mut out);
+        out.push_str(r#","users":{"#);
         json::write_json_string(&mut out, user_id);
         out.push_str(r#":{"_id":"#);
         json::write_json_string(&mut out, user_id);
         out.push_str(r#","username":"#);
         json::write_json_string(&mut out, username);
         out.push('}');
-        for id in others_in_sight(world, user_id, &visible) {
+        let mut others = others_in_sight(world, user_id, &visible);
+        others.extend(partners);
+        others.remove(user_id);
+        for id in others {
             let name = match (world.users.get(id), id) {
                 (Some(u), _) => u.username.as_str(),
                 (None, "2") => "Invader",
@@ -1013,6 +1077,33 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_bot_is_given_its_market_and_power_creeps() {
+            let object = |text: &str| match Val::from_json(&json::parse(text).unwrap()) {
+                Val::Obj(o) => o,
+                _ => unreachable!(),
+            };
+            let mut world = World::new(engine::policy::Policy::default());
+            let mut user = engine::world::UserState::new("u1".into(), "alice".into(), 20, 0);
+            user.resources.insert("pixel".into(), 3.0);
+            user.power_creeps.push(object(r#"{"_id":"p1","name":"Op","level":0}"#));
+            world.users.insert("u1".into(), user);
+            for (id, owner, active) in [("o1", "u1", false), ("o2", "u2", true)] {
+                let order = format!(r#"{{"_id":"{id}","user":"{owner}","active":{active},"resourceType":"H","price":5}}"#);
+                world.market.orders.push(engine::doc::Doc::new(1, object(&order)));
+            }
+            world.market.transactions.push(object(r#"{"_id":"t1","time":1,"sender":"u2","recipient":"u1"}"#));
+            let data = json::parse(&build_runtime_data_json(&world, "u1")).unwrap();
+            let at = |path: &[&str]| path.iter().try_fold(&data, |j, key| j.get(key)).map(|j| j.to_json_string());
+            assert_eq!(at(&["user", "resources", "pixel"]).as_deref(), Some("3"));
+            assert_eq!(at(&["userPowerCreeps", "p1", "name"]).as_deref(), Some("\"Op\""));
+            assert_eq!(at(&["market", "orders", "H", "o2", "id"]).as_deref(), Some("\"o2\""));
+            assert!(at(&["market", "orders", "all", "o1"]).is_none(), "an inactive order is not for sale");
+            assert!(at(&["market", "myOrders"]).unwrap().contains("o1"));
+            assert!(at(&["transactions", "incoming"]).unwrap().contains("t1"));
+            assert!(at(&["users", "u2"]).is_some(), "the other party has a name");
+        }
 
         #[test]
         fn a_bot_is_given_its_own_flags() {

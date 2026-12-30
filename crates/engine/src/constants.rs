@@ -105,6 +105,77 @@ pub const MAX_CREEP_SIZE: usize = 50;
 pub const MAX_CONSTRUCTION_SITES: usize = 100;
 pub const INTER_SHARD_MEMORY_LIMIT: usize = 102_400;
 
+pub const CREEP_CLAIM_LIFE_TIME: u64 = 600;
+pub const CREEP_CORPSE_RATE: f64 = 0.2;
+pub const CREEP_PART_MAX_ENERGY: f64 = 125.0;
+pub const SPAWN_RENEW_RATIO: f64 = 1.2;
+pub const HARVEST_MINERAL_POWER: f64 = 1.0;
+pub const HARVEST_DEPOSIT_POWER: f64 = 1.0;
+pub const EXTRACTOR_COOLDOWN: f64 = 5.0;
+pub const DEPOSIT_EXHAUST_MULTIPLY: f64 = 0.001;
+pub const DEPOSIT_EXHAUST_POW: f64 = 1.2;
+pub const DEPOSIT_DECAY_TIME: u64 = 50_000;
+pub const MINERAL_REGEN_TIME: u64 = 50_000;
+pub const MINERAL_DENSITY_CHANGE: f64 = 0.05;
+pub const PORTAL_DECAY: u64 = 30_000;
+pub const KEEPER_HITS: f64 = 5000.0;
+
+pub const LAB_BOOST_MINERAL: f64 = 30.0;
+pub const LAB_BOOST_ENERGY: f64 = 20.0;
+pub const LAB_UNBOOST_MINERAL: f64 = 15.0;
+pub const LAB_REACTION_AMOUNT: f64 = 5.0;
+
+pub const CONTROLLER_RESERVE: f64 = 1.0;
+pub const CONTROLLER_RESERVE_MAX: f64 = 5000.0;
+pub const CONTROLLER_CLAIM_DOWNGRADE: f64 = 300.0;
+pub const CONTROLLER_ATTACK_BLOCKED_UPGRADE: u64 = 1000;
+pub const CONTROLLER_NUKE_BLOCKED_UPGRADE: u64 = 200;
+pub const CONTROLLER_DOWNGRADE_RESTORE: f64 = 100.0;
+pub const CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD: f64 = 5000.0;
+pub const CONTROLLER_MAX_UPGRADE_PER_TICK: f64 = 15.0;
+pub const SAFE_MODE_DURATION: u64 = 20_000;
+pub const SAFE_MODE_COOLDOWN: u64 = 50_000;
+pub const SAFE_MODE_COST: f64 = 1000.0;
+
+pub const NUKE_RANGE: i32 = 10;
+pub const NUKE_DAMAGE_CENTRE: f64 = 10_000_000.0;
+pub const NUKE_DAMAGE_AROUND: f64 = 5_000_000.0;
+pub const POWER_BANK_HIT_BACK: f64 = 0.5;
+pub const POWER_SPAWN_ENERGY_RATIO: f64 = 50.0;
+
+/// Transactions a player sees in each direction; older ones are thrown away.
+pub const MARKET_TRANSACTIONS_KEPT: usize = 100;
+pub const POWER_CREEP_LIFE_TIME: u64 = 5000;
+pub const POWER_CREEP_SPAWN_COOLDOWN_MS: u64 = 8 * 3600 * 1000;
+pub const POWER_CREEP_DELETE_COOLDOWN_MS: u64 = 24 * 3600 * 1000;
+pub const POWER_CREEP_MAX_LEVEL: f64 = 25.0;
+pub const POWER_LEVEL_MULTIPLY: f64 = 1000.0;
+pub const POWER_LEVEL_POW: f64 = 2.0;
+pub const TOMBSTONE_DECAY_POWER_CREEP: u64 = 500;
+
+pub const EFFECT_INVULNERABILITY: f64 = 1001.0;
+pub const EFFECT_COLLAPSE_TIMER: f64 = 1002.0;
+
+pub const PWR_GENERATE_OPS: u32 = 1;
+pub const PWR_OPERATE_SPAWN: u32 = 2;
+pub const PWR_OPERATE_TOWER: u32 = 3;
+pub const PWR_OPERATE_STORAGE: u32 = 4;
+pub const PWR_OPERATE_LAB: u32 = 5;
+pub const PWR_OPERATE_EXTENSION: u32 = 6;
+pub const PWR_OPERATE_OBSERVER: u32 = 7;
+pub const PWR_OPERATE_TERMINAL: u32 = 8;
+pub const PWR_DISRUPT_SPAWN: u32 = 9;
+pub const PWR_DISRUPT_TOWER: u32 = 10;
+pub const PWR_DISRUPT_SOURCE: u32 = 11;
+pub const PWR_SHIELD: u32 = 12;
+pub const PWR_REGEN_SOURCE: u32 = 13;
+pub const PWR_REGEN_MINERAL: u32 = 14;
+pub const PWR_DISRUPT_TERMINAL: u32 = 15;
+pub const PWR_OPERATE_POWER: u32 = 16;
+pub const PWR_FORTIFY: u32 = 17;
+pub const PWR_OPERATE_CONTROLLER: u32 = 18;
+pub const PWR_OPERATE_FACTORY: u32 = 19;
+
 pub const BODYPARTS_ALL: &[&str] = &[
     "move",
     "work",

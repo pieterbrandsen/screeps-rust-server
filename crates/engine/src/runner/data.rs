@@ -13,16 +13,12 @@ pub fn build_input(world: &World, user_id: &str) -> RunInput {
     let mut room_blobs = Vec::new();
     let mut event_logs = Vec::new();
 
-    if let Some(rooms) = world.index.presence.get(user_id) {
-        let mut names: Vec<String> = rooms.iter().cloned().collect();
-        names.sort();
-        for name in names {
-            if let Some(snap) = world.rooms.get(&name) {
-                visible_rooms.push(name.clone());
-                room_blobs.push((name.clone(), snap.blob().clone()));
-                if let Some(ev) = &snap.event_log {
-                    event_logs.push((name, ev.clone()));
-                }
+    for name in world.visible_rooms(user_id) {
+        if let Some(snap) = world.rooms.get(name) {
+            visible_rooms.push(name.to_string());
+            room_blobs.push((name.to_string(), snap.blob().clone()));
+            if let Some(ev) = &snap.event_log {
+                event_logs.push((name.to_string(), ev.clone()));
             }
         }
     }

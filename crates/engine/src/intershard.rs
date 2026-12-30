@@ -329,7 +329,7 @@ pub fn extract_portal_transfers(
                 if let Some(dest) = portals.get(&(x, y)) {
                     // Do not immediately bounce a creep back through the arrival
                     // portal before it has stepped off the tile.
-                    if doc.get("_portalArrived").and_then(Val::as_bool) == Some(true) {
+                    if doc.get("portalArrived").and_then(Val::as_bool) == Some(true) {
                         kept.push(doc.clone());
                         continue;
                     }
@@ -409,7 +409,7 @@ pub fn install_incoming_transfers(
         obj.set(atom!("y"), Val::Num(spawn_pos.1 as f64));
         obj.set(atom!("spawning"), Val::Bool(false));
         obj.set(atom!("fatigue"), Val::Num(0.0));
-        obj.set(atom!("_portalArrived"), Val::Bool(true));
+        obj.set(atom!("portalArrived"), Val::Bool(true));
         // Ensure ageTime is valid against the destination shard's independent clock.
         let needs_age = match obj.get("ageTime").and_then(Val::as_f64) {
             Some(at) if at.is_finite() && (at as u64) > game_time => false,
