@@ -712,29 +712,18 @@ fn process_room_inner(
                     });
                     if !has_keeper {
                         let mut body_parts = Vec::with_capacity(50);
-                        for _ in 0..17 {
-                            let pv = V::empty_obj();
-                            pv.set(atom!("type"), V::str("tough"));
-                            pv.set(atom!("hits"), V::Num(100.0));
-                            body_parts.push(pv);
-                        }
-                        for _ in 0..13 {
-                            let pv = V::empty_obj();
-                            pv.set(atom!("type"), V::str("move"));
-                            pv.set(atom!("hits"), V::Num(100.0));
-                            body_parts.push(pv);
-                        }
-                        for _ in 0..10 {
-                            let pv = V::empty_obj();
-                            pv.set(atom!("type"), V::str("attack"));
-                            pv.set(atom!("hits"), V::Num(100.0));
-                            body_parts.push(pv);
-                        }
-                        for _ in 0..10 {
-                            let pv = V::empty_obj();
-                            pv.set(atom!("type"), V::str("ranged_attack"));
-                            pv.set(atom!("hits"), V::Num(100.0));
-                            body_parts.push(pv);
+                        for (part, count) in [
+                            ("tough", 17),
+                            ("move", 13),
+                            ("attack", 10),
+                            ("ranged_attack", 10),
+                        ] {
+                            for _ in 0..count {
+                                let pv = V::empty_obj();
+                                pv.set(atom!("type"), V::str(part));
+                                pv.set(atom!("hits"), V::Num(100.0));
+                                body_parts.push(pv);
+                            }
                         }
                         let k = V::empty_obj();
                         k.set(atom!("type"), V::str("creep"));

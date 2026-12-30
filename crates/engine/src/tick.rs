@@ -209,42 +209,25 @@ impl TickEngine {
         let hooks_ref = &self.processor_hooks;
         let empty_intents = RoomIntents::new();
 
+        let run_p3_room = |rname: &String| {
+            let snap = rooms_ref.get(rname).unwrap();
+            let terrain = terrain_ref.get(rname).unwrap();
+            let r_intents = intents_ref.get(rname).unwrap_or(&empty_intents);
+            let mut gcl_delta: HashMap<String, f64> = HashMap::new();
+            let res = process_room_m1(
+                snap,
+                terrain,
+                r_intents,
+                &mut gcl_delta,
+                game_time,
+                hooks_ref,
+            );
+            (res, gcl_delta)
+        };
         let p3_results = if active_rooms.len() <= 2 {
-            active_rooms
-                .iter()
-                .map(|rname| {
-                    let snap = rooms_ref.get(rname).unwrap();
-                    let terrain = terrain_ref.get(rname).unwrap();
-                    let r_intents = intents_ref.get(rname).unwrap_or(&empty_intents);
-                    let mut gcl_delta: HashMap<String, f64> = HashMap::new();
-                    let res = process_room_m1(
-                        snap,
-                        terrain,
-                        r_intents,
-                        &mut gcl_delta,
-                        game_time,
-                        hooks_ref,
-                    );
-                    (res, gcl_delta)
-                })
-                .collect()
+            active_rooms.iter().map(run_p3_room).collect()
         } else {
-            self.pool.map_dyn(active_rooms.len(), |i| {
-                let rname = &active_rooms[i];
-                let snap = rooms_ref.get(rname).unwrap();
-                let terrain = terrain_ref.get(rname).unwrap();
-                let r_intents = intents_ref.get(rname).unwrap_or(&empty_intents);
-                let mut gcl_delta: HashMap<String, f64> = HashMap::new();
-                let res = process_room_m1(
-                    snap,
-                    terrain,
-                    r_intents,
-                    &mut gcl_delta,
-                    game_time,
-                    hooks_ref,
-                );
-                (res, gcl_delta)
-            })
+            self.pool.map_dyn(active_rooms.len(), |i| run_p3_room(&active_rooms[i]))
         };
 
         let p3_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p3);

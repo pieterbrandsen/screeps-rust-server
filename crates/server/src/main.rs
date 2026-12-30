@@ -348,44 +348,7 @@ fn cmd_serve(args: &[String]) {
         vec!["shard0".to_string()]
     };
 
-    let (mut world, world_source) = if let Some(orig) = &cfg.world_original {
-        let p = std::path::Path::new(orig);
-        if p.exists() {
-            match engine::loki::import_db_json(p) {
-                Ok(w) => (w, format!("imported {orig}")),
-                Err(e) => {
-                    eprintln!("warning: failed to import {orig}: {e}; generating {w}x{h} world");
-                    let mut nw = World::new(Policy::new(seed, engine::policy::Compat::Private));
-                    let rooms = generate_world(
-                        &mut nw,
-                        &MapGenOptions {
-                            width: w,
-                            height: h,
-                            seed,
-                            portals: false,
-                            threads: cfg.runner_threads,
-                        },
-                    )
-                    .expect("mapgen failed");
-                    (nw, format!("generated {w}x{h} ({} rooms)", rooms.len()))
-                }
-            }
-        } else {
-            let mut nw = World::new(Policy::new(seed, engine::policy::Compat::Private));
-            let rooms = generate_world(
-                &mut nw,
-                &MapGenOptions {
-                    width: w,
-                    height: h,
-                    seed,
-                    portals: false,
-                    threads: cfg.runner_threads,
-                },
-            )
-            .expect("mapgen failed");
-            (nw, format!("generated {w}x{h} ({} rooms)", rooms.len()))
-        }
-    } else {
+    let gen_default = || -> (World, String) {
         let mut nw = World::new(Policy::new(seed, engine::policy::Compat::Private));
         let rooms = generate_world(
             &mut nw,
@@ -399,6 +362,18 @@ fn cmd_serve(args: &[String]) {
         )
         .expect("mapgen failed");
         (nw, format!("generated {w}x{h} ({} rooms)", rooms.len()))
+    };
+    let (mut world, world_source) = match cfg.world_original.as_deref() {
+        Some(orig) if std::path::Path::new(orig).exists() => {
+            match engine::loki::import_db_json(std::path::Path::new(orig)) {
+                Ok(w) => (w, format!("imported {orig}")),
+                Err(e) => {
+                    eprintln!("warning: failed to import {orig}: {e}; generating {w}x{h} world");
+                    gen_default()
+                }
+            }
+        }
+        _ => gen_default(),
     };
     world.policy.disabled_cronjobs = cfg.disabled_cronjobs.clone();
 

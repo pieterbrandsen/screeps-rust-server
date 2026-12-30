@@ -292,6 +292,7 @@ mod imp {
         context: v8::Global<v8::Context>,
         run_tick_fn: Option<v8::Global<v8::Function>>,
         pf_terrain: Arc<PfTerrain>,
+        data_json_buf: String,
         api_loaded: bool,
         shard_name: String,
     }
@@ -401,6 +402,7 @@ mod imp {
                 context,
                 run_tick_fn,
                 pf_terrain,
+                data_json_buf: String::with_capacity(64 * 1024),
                 api_loaded: true,
                 shard_name: shard_name.to_string(),
             })
@@ -452,7 +454,7 @@ mod imp {
             TL_TERRAIN.with(|t| *t.borrow_mut() = self.pf_terrain.clone());
 
             let t_in0 = util::sys::thread_cpu_time_ns();
-            let data_json = build_runtime_data_json(world, user_id);
+            build_runtime_data_json_into(world, user_id, &mut self.data_json_buf);
             let t_in1 = util::sys::thread_cpu_time_ns();
 
             let mut stats = V8TickStats {
@@ -477,7 +479,7 @@ mod imp {
                     stats.error = Some("missing __krebs_run_tick".into());
                     break 'run;
                 };
-                let arg_str = v8::String::new(tc, &data_json).unwrap();
+                let arg_str = v8::String::new(tc, &self.data_json_buf).unwrap();
                 let arg = v8::json::parse(tc, arg_str)
                     .map(|v| v.into())
                     .unwrap_or_else(|| arg_str.into());
@@ -572,7 +574,9 @@ mod imp {
         s
     }
 
-    fn build_runtime_data_json(world: &World, user_id: &str) -> String {
+    fn build_runtime_data_json_into(world: &World, user_id: &str, out: &mut String) {
+        use std::fmt::Write;
+        out.clear();
         let u = world.users.get(user_id);
         let (username, cpu, cpu_avail, gcl, power, money) = match u {
             Some(u) => (u.username.as_str(), u.cpu, u.cpu_available, u.gcl, u.power, u.money),
@@ -587,27 +591,28 @@ mod imp {
             .unwrap_or_default();
         visible.sort();
 
-        let mut out = String::with_capacity(64 * 1024);
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             r#"{{"time":{},"cpu":{},"cpuBucket":{},"user":{{"_id":"#,
             world.game_time(),
             (cpu as i64 + cpu_avail).min(500),
             cpu_avail
-        ));
-        json::write_json_string(&mut out, user_id);
+        );
+        json::write_json_string(out, user_id);
         out.push_str(r#","username":"#);
-        json::write_json_string(&mut out, username);
-        out.push_str(&format!(
+        json::write_json_string(out, username);
+        let _ = write!(
+            out,
             r#","cpu":{},"gcl":{},"power":{},"money":{}}},"rooms":{{"#,
             cpu, gcl, power, money
-        ));
+        );
         for (i, rn) in visible.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            json::write_json_string(&mut out, rn);
+            json::write_json_string(out, rn);
             out.push_str(r#":{"_id":"#);
-            json::write_json_string(&mut out, rn);
+            json::write_json_string(out, rn);
             out.push_str(r#","status":"normal"}"#);
         }
         out.push_str(r#"},"roomObjects":{"#);
@@ -620,7 +625,7 @@ mod imp {
                         out.push(',');
                     }
                     first_obj = false;
-                    json::write_json_string(&mut out, id);
+                    json::write_json_string(out, id);
                     out.push(':');
                     out.push_str(doc.json());
                 }
@@ -629,13 +634,12 @@ mod imp {
         // Populate `userObjects` inside JS from `roomObjects` to avoid serializing every
         // player object twice on every tick.
         out.push_str(r#"},"flags":[],"userPowerCreeps":{},"roomEventLog":{},"transactions":{"incoming":[],"outgoing":[]},"market":{"orders":{"my":{},"all":{"sell":{},"buy":{}}},"incomingTransactions":[],"outgoingTransactions":[]},"users":{"#);
-        json::write_json_string(&mut out, user_id);
+        json::write_json_string(out, user_id);
         out.push_str(r#":{"_id":"#);
-        json::write_json_string(&mut out, user_id);
+        json::write_json_string(out, user_id);
         out.push_str(r#","username":"#);
-        json::write_json_string(&mut out, username);
+        json::write_json_string(out, username);
         out.push_str(r#"}},"roomHistory":{}}"#);
-        out
     }
 }
 

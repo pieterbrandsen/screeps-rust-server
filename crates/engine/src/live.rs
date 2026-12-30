@@ -561,6 +561,24 @@ impl RoomObjects {
             .map(|(_, v)| v.clone())
     }
 
+    #[inline]
+    fn push_tile_index(&mut self, idx: usize, node: &Node) -> bool {
+        match valid_tile_coords(node) {
+            Some((x, y)) => {
+                let ti = (y as usize) * 50 + (x as usize);
+                if self.tiles[ti].is_empty() {
+                    self.dirty_tiles.push(ti as u16);
+                }
+                self.tiles[ti].push(idx as u32);
+                true
+            }
+            None => {
+                self.index_poisoned = true;
+                false
+            }
+        }
+    }
+
     pub fn insert(&mut self, id: Atom, node: Rc<Node>) {
         if let Some(&idx) = self.by_id.get(id.as_str()) {
             self.entries[idx].1 = node;
@@ -569,16 +587,7 @@ impl RoomObjects {
         }
         let idx = self.entries.len();
         if !self.index_poisoned {
-            match valid_tile_coords(&node) {
-                Some((x, y)) => {
-                    let ti = (y as usize) * 50 + (x as usize);
-                    if self.tiles[ti].is_empty() {
-                        self.dirty_tiles.push(ti as u16);
-                    }
-                    self.tiles[ti].push(idx as u32);
-                }
-                None => self.index_poisoned = true,
-            }
+            self.push_tile_index(idx, &node);
         }
         self.by_id.insert(id.as_str().to_string(), idx);
         self.entries.push((id, node));
@@ -613,19 +622,10 @@ impl RoomObjects {
             self.tiles[tile as usize].clear();
         }
         self.dirty_tiles.clear();
-        for (idx, (_, node)) in self.entries.iter().enumerate() {
-            match valid_tile_coords(node) {
-                Some((x, y)) => {
-                    let ti = (y as usize) * 50 + (x as usize);
-                    if self.tiles[ti].is_empty() {
-                        self.dirty_tiles.push(ti as u16);
-                    }
-                    self.tiles[ti].push(idx as u32);
-                }
-                None => {
-                    self.index_poisoned = true;
-                    break;
-                }
+        for idx in 0..self.entries.len() {
+            let node = self.entries[idx].1.clone();
+            if !self.push_tile_index(idx, &node) {
+                break;
             }
         }
     }

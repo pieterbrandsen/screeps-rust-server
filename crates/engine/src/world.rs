@@ -269,128 +269,127 @@ pub struct RoomSnapshot {
 }
 
 /// Computes the earliest tick at which any object in `objects` can mutate without intents.
-/// Matches the exact rules of `processor::room_tick` conservatively.
 pub fn compute_next_wake_tick(objects: &[DocRef]) -> u64 {
     let mut wake = u64::MAX;
     for d in objects {
-        if let Some(v) = d.get("actionLog") {
-            if !matches!(v, Val::Null | Val::Bool(false)) {
-                return 0;
-            }
-        }
-        if let Some(dmg) = d.get("_damageToApply").and_then(Val::as_f64) {
-            if dmg > 0.0 {
-                return 0;
-            }
-        }
-        if let Some(heal) = d.get("_healToApply").and_then(Val::as_f64) {
-            if heal > 0.0 {
-                return 0;
-            }
-        }
-        let Some(t) = d.get("type").and_then(Val::as_str) else {
+        let w = object_next_wake_tick(d);
+        if w == 0 {
             return 0;
-        };
-        match t {
-            "creep" => {
-                if matches!(d.get("spawning"), Some(Val::Bool(true) | Val::Obj(_))) {
-                    return 0;
-                }
-                if let Some(f) = d.get("fatigue").and_then(Val::as_f64) {
-                    if f.is_finite() && f > 0.0 {
-                        return 0;
-                    }
-                }
-                if let Some(age) = d.get("ageTime").and_then(Val::as_f64) {
-                    if age.is_finite() && age > 0.0 {
-                        wake = wake.min(age as u64);
-                    }
-                }
-            }
-            "source" => {
-                if let Some(nr) = d.get("nextRegenerationTime").and_then(Val::as_f64) {
-                    if nr.is_finite() && nr > 0.0 {
-                        wake = wake.min(nr as u64);
-                    }
-                }
-            }
-            "spawn" => {
-                if matches!(d.get("spawning"), Some(Val::Bool(true) | Val::Obj(_))) {
-                    return 0;
-                }
-                let energy = d
-                    .get("store")
-                    .and_then(Val::as_obj)
-                    .and_then(|s| s.get("energy"))
-                    .and_then(Val::as_f64)
-                    .unwrap_or(0.0);
-                if energy < crate::constants::SPAWN_ENERGY_START {
-                    return 0;
-                }
-            }
-            "controller" => {
-                let has_user = match d.get("user") {
-                    Some(Val::Str(s)) => !s.is_empty(),
-                    Some(Val::Null | Val::Bool(false)) | None => false,
-                    _ => true,
-                };
-                if has_user {
-                    if let Some(dt) = d.get("downgradeTime").and_then(Val::as_f64) {
-                        if dt.is_finite() && dt > 0.0 {
-                            wake = wake.min(dt as u64);
-                        }
-                    }
-                } else if matches!(d.get("reservation"), Some(Val::Obj(_))) {
-                    return 0;
-                }
-            }
-            "link" => {
-                if let Some(cd) = d.get("cooldown").and_then(Val::as_f64) {
-                    if cd > 0.0 {
-                        return 0;
-                    }
-                }
-            }
-            "tombstone" | "ruin" => {
-                let dt = d.get("deathTime").and_then(Val::as_f64).unwrap_or(0.0);
-                wake = wake.min(if dt.is_finite() && dt > 0.0 { dt as u64 } else { 0 });
-            }
-            "road" | "container" => {
-                let nd = d.get("nextDecayTime").and_then(Val::as_f64).unwrap_or(0.0);
-                wake = wake.min(if nd.is_finite() && nd > 0.0 { nd as u64 } else { 0 });
-            }
-            "keeperLair" => {
-                if let Some(nst) = d.get("nextSpawnTime").and_then(Val::as_f64) {
-                    if nst.is_finite() && nst > 0.0 {
-                        wake = wake.min(nst as u64);
-                    }
-                }
-            }
-            "energy" => return 0,
-            "mineral" | "constructedWall" | "rampart" | "storage" | "terminal" | "extension"
-            | "tower" | "lab" | "factory" | "powerSpawn" | "nuker" | "observer" | "portal"
-            | "deposit" | "constructionSite" => {}
-            _ => return 0,
         }
+        wake = wake.min(w);
     }
     wake
+}
+
+/// Computes the earliest tick at which a single `DocRef` can mutate without intents.
+/// Matches the exact rules of `processor::room_tick` conservatively.
+fn object_next_wake_tick(d: &DocRef) -> u64 {
+    if let Some(v) = d.get("actionLog") {
+        if !matches!(v, Val::Null | Val::Bool(false)) {
+            return 0;
+        }
+    }
+    if d.get("_damageToApply").and_then(Val::as_f64).unwrap_or(0.0) > 0.0
+        || d.get("_healToApply").and_then(Val::as_f64).unwrap_or(0.0) > 0.0
+    {
+        return 0;
+    }
+    let Some(t) = d.get("type").and_then(Val::as_str) else {
+        return 0;
+    };
+    let finite_pos = |key: &str| -> u64 {
+        d.get(key)
+            .and_then(Val::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v as u64)
+            .unwrap_or(u64::MAX)
+    };
+    match t {
+        "creep" => {
+            if matches!(d.get("spawning"), Some(Val::Bool(true) | Val::Obj(_))) {
+                return 0;
+            }
+            if d.get("fatigue").and_then(Val::as_f64).is_some_and(|f| f.is_finite() && f > 0.0) {
+                return 0;
+            }
+            finite_pos("ageTime")
+        }
+        "source" => finite_pos("nextRegenerationTime"),
+        "spawn" => {
+            if matches!(d.get("spawning"), Some(Val::Bool(true) | Val::Obj(_))) {
+                return 0;
+            }
+            let energy = d
+                .get("store")
+                .and_then(Val::as_obj)
+                .and_then(|s| s.get("energy"))
+                .and_then(Val::as_f64)
+                .unwrap_or(0.0);
+            if energy < crate::constants::SPAWN_ENERGY_START {
+                0
+            } else {
+                u64::MAX
+            }
+        }
+        "controller" => {
+            let has_user = match d.get("user") {
+                Some(Val::Str(s)) => !s.is_empty(),
+                Some(Val::Null | Val::Bool(false)) | None => false,
+                _ => true,
+            };
+            if has_user {
+                finite_pos("downgradeTime")
+            } else if matches!(d.get("reservation"), Some(Val::Obj(_))) {
+                0
+            } else {
+                u64::MAX
+            }
+        }
+        "link" => {
+            if d.get("cooldown").and_then(Val::as_f64).unwrap_or(0.0) > 0.0 {
+                0
+            } else {
+                u64::MAX
+            }
+        }
+        "tombstone" | "ruin" => d
+            .get("deathTime")
+            .and_then(Val::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v as u64)
+            .unwrap_or(0),
+        "road" | "container" => d
+            .get("nextDecayTime")
+            .and_then(Val::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v as u64)
+            .unwrap_or(0),
+        "keeperLair" => finite_pos("nextSpawnTime"),
+        "energy" => 0,
+        "mineral" | "constructedWall" | "rampart" | "storage" | "terminal" | "extension"
+        | "tower" | "lab" | "factory" | "powerSpawn" | "nuker" | "observer" | "portal"
+        | "deposit" | "constructionSite" => u64::MAX,
+        _ => 0,
+    }
 }
 
 impl RoomSnapshot {
     pub fn new(name: String, objects: Vec<DocRef>) -> Self {
         let mut controller_user = None;
         let mut controller_level = 0u8;
-        for doc in &objects {
-            if doc.get("type").and_then(Val::as_str) == Some("controller") {
-                controller_user = doc.get("user").and_then(Val::as_str).map(String::from);
-                controller_level = doc
-                    .get("level")
-                    .and_then(Val::as_f64)
-                    .unwrap_or(0.0) as u8;
-                break;
+        let mut next_wake_tick = u64::MAX;
+        for d in &objects {
+            if controller_user.is_none() && d.get("type").and_then(Val::as_str) == Some("controller") {
+                controller_user = d.get("user").and_then(Val::as_str).map(String::from);
+                controller_level = d.get("level").and_then(Val::as_f64).unwrap_or(0.0) as u8;
+            }
+            if next_wake_tick != 0 {
+                let obj_wake = object_next_wake_tick(d);
+                if obj_wake < next_wake_tick {
+                    next_wake_tick = obj_wake;
+                }
             }
         }
-        let next_wake_tick = compute_next_wake_tick(&objects);
         Self {
             name,
             objects,
