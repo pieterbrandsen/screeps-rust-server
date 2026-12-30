@@ -44,6 +44,9 @@ that begins there shows the room as it was before.
 | Parse it, build `Game`, run the loop, write `Memory` and the orders as text | `__krebs_run_tick` in `tools/bundle-api.js` |
 | Read the orders back | `crates/runtime/src/v8_host.rs::read_run` |
 
+The objects go in the official order (`v8_host.rs::objects_in_order`): others' objects first, then the bot's own over all
+rooms, oldest first. A bot that goes through `Game.creeps` acts in that order, so another order plays another game.
+
 What came from outside since the bot's last tick goes along: console commands, and `Memory` or segments that the console or
 the API replaced. The commands run after the loop, each one time, and their answers come back with the orders. A bot that calls
 `Game.cpu.halt()` loses that tick and starts afresh in the next.
