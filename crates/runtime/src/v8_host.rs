@@ -75,10 +75,10 @@ pub struct V8TickStats {
 mod imp {
     use super::{RawRun, V8TickStats};
     use engine::intents::UserIntents;
-    use engine::doc::{Obj, Val};
+    use engine::doc::{DocRef, Obj, Val};
     use engine::runner::CodeModule;
     use engine::world::{RoomStatus, RoomTerrain, TerrainStore, World};
-    use pathfinder::{Goal, MapPos, PathFinder, PfTerrain, RoomCbResult, SearchOptions, WorldPos};
+    use pathfinder::{Goal, LiveMatrix, MapPos, PathFinder, PfTerrain, RoomCbResult, SearchOptions, WorldPos};
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeSet, HashMap};
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -286,9 +286,16 @@ mod imp {
                     }
                     if let Ok(u8a) = v8::Local::<v8::Uint8Array>::try_from(ret) {
                         if u8a.byte_length() == 2500 {
-                            let mut buf = vec![0u8; 2500];
-                            u8a.copy_contents(&mut buf);
-                            return Ok(RoomCbResult::CostMatrix(buf));
+                            let store = u8a.buffer(scope).map(|buffer| buffer.get_backing_store());
+                            if let Some((start, store)) = store.and_then(|s| Some((s.data()?, s))) {
+                                // SAFETY: V8 keeps the view within its buffer, the reference keeps the buffer
+                                // alive, and a bot has no other thread.
+                                let live = unsafe {
+                                    let tiles = start.as_ptr().cast::<u8>().add(u8a.byte_offset());
+                                    LiveMatrix::new(tiles, Box::new(store))
+                                };
+                                return Ok(RoomCbResult::LiveMatrix(live));
+                            }
                         }
                     }
                     Ok(RoomCbResult::Default)
@@ -890,6 +897,32 @@ mod imp {
         s
     }
 
+    /// The objects a bot is given, in the order of the official driver: first what others or nobody owns, room by
+    /// room as the player's oldest objects lie, then the player's own over all rooms, oldest first. A bot that
+    /// goes through `Game.creeps` or picks the first of equals depends on it. The player's sites are there even
+    /// in a room they do not see.
+    fn objects_in_order<'a>(world: &'a World, user_id: &str, visible: &BTreeSet<&'a str>) -> Vec<&'a DocRef> {
+        let own = world.objects_of(user_id);
+        let mut rooms: Vec<&str> = Vec::new();
+        let mut listed = BTreeSet::new();
+        for (room, doc) in &own {
+            if doc.get("type").and_then(Val::as_str) == Some("constructionSite") {
+                continue;
+            }
+            let observed = doc.get("observeRoom").and_then(Val::as_str);
+            for name in [Some(*room), observed].into_iter().flatten() {
+                if let Some(name) = visible.get(name) {
+                    if listed.insert(*name) {
+                        rooms.push(name);
+                    }
+                }
+            }
+        }
+        let others = rooms.into_iter().filter_map(|name| world.rooms.get(name)).flat_map(|room| &room.objects);
+        let others = others.filter(|d| d.get("user").and_then(Val::as_str) != Some(user_id));
+        others.chain(own.into_iter().map(|(_, d)| d)).filter(|d| d.id().is_some()).collect()
+    }
+
     /// The other players whose names the game shows on the objects in these rooms.
     fn others_in_sight<'a>(world: &'a World, user_id: &str, rooms: &BTreeSet<&str>) -> BTreeSet<&'a str> {
         let mut ids = BTreeSet::new();
@@ -1041,7 +1074,9 @@ mod imp {
             out.push_str(&format!(":{amount}"));
         }
         out.push_str(r#"}},"rooms":{"#);
-        for (i, rn) in visible.iter().enumerate() {
+        let mut shown: Vec<&str> = visible.iter().copied().collect();
+        shown.sort_by_key(|name| world.meta.index_of(name));
+        for (i, rn) in shown.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
@@ -1051,20 +1086,11 @@ mod imp {
             out.push_str(r#","status":"normal"}"#);
         }
         out.push_str(r#"},"roomObjects":{"#);
-        let mut first_obj = true;
-        for rn in &visible {
-            if let Some(snap) = world.rooms.get(*rn) {
-                for doc in &snap.objects {
-                    let Some(id) = doc.id() else { continue };
-                    if !first_obj {
-                        out.push(',');
-                    }
-                    first_obj = false;
-                    json::write_json_string(&mut out, id);
-                    out.push(':');
-                    out.push_str(doc.json());
-                }
-            }
+        for (i, doc) in objects_in_order(world, user_id, &visible).into_iter().enumerate() {
+            out.push_str(if i > 0 { "," } else { "" });
+            json::write_json_string(&mut out, doc.id().unwrap_or(""));
+            out.push(':');
+            out.push_str(doc.json());
         }
         // Populate `userObjects` inside JS from `roomObjects` to avoid serializing every
         // player object twice on every tick.
@@ -1150,6 +1176,36 @@ mod imp {
             assert!(at(&["market", "myOrders"]).unwrap().contains("o1"));
             assert!(at(&["transactions", "incoming"]).unwrap().contains("t1"));
             assert!(at(&["users", "u2"]).is_some(), "the other party has a name");
+        }
+
+        #[test]
+        fn a_bot_is_given_its_objects_as_the_official_server_orders_them() {
+            let object = |id: &str, kind: &str, user: &str, more: &str| {
+                let user = if user.is_empty() { String::new() } else { format!(r#","user":"{user}""#) };
+                match Val::from_json(&json::parse(&format!(r#"{{"_id":"{id}","type":"{kind}"{user}{more}}}"#)).unwrap()) {
+                    Val::Obj(o) => o,
+                    _ => unreachable!(),
+                }
+            };
+            let mut world = World::new(engine::policy::Policy::default());
+            let rooms = [
+                ("E1N1", vec![(1, "s1", "source", "", ""), (6, "c6", "creep", "u1", ""), (9, "c9", "creep", "u1", "")]),
+                ("E2N1", vec![
+                    (2, "s2", "source", "", ""), (3, "o3", "observer", "u1", r#","observeRoom":"E9N9""#),
+                    (4, "x4", "creep", "u2", ""), (7, "c7", "creep", "u1", ""),
+                ]),
+                ("E3N1", vec![(5, "s5", "source", "", ""), (8, "b8", "constructionSite", "u1", "")]),
+                ("E9N9", vec![(10, "sa", "source", "", "")]),
+            ];
+            for (room, docs) in rooms {
+                let docs = docs.into_iter().map(|(seq, id, kind, user, more)| engine::doc::Doc::new(seq, object(id, kind, user, more)));
+                world.install_room(std::sync::Arc::new(engine::world::RoomSnapshot::new(room.into(), docs.collect())));
+            }
+            let data = json::parse(&build_runtime_data_json(&world, "u1")).unwrap();
+            let keys = |key: &str| data.get(key).and_then(|v| v.as_obj()).unwrap().iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>();
+            // The site in E3N1 is there, the source beside it is not, because that room is out of sight.
+            assert_eq!(keys("roomObjects"), ["s2", "x4", "sa", "s1", "o3", "c6", "c7", "b8", "c9"]);
+            assert_eq!(keys("rooms").len(), 3);
         }
 
         #[test]

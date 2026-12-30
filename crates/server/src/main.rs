@@ -1115,7 +1115,7 @@ fn run_v8_bench(
             }
             {
                 let mut ic = intent_counts.lock().unwrap();
-                for m in intents.objects.values() {
+                for (_, m) in intents.objects.iter() {
                     for k in m.keys() {
                         *ic.entry(k.clone()).or_insert(0) += 1;
                     }

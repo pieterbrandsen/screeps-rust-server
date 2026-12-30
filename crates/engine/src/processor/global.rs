@@ -101,6 +101,7 @@ impl RoomEdits {
             if !changed.contains(&room) {
                 continue;
             }
+            world.remember_room(&room);
             let mut snap = RoomSnapshot::new(room.clone(), docs);
             if let Some(old) = world.rooms.get(&room) {
                 (snap.last_active, snap.event_log) = (old.last_active, old.event_log.clone());
