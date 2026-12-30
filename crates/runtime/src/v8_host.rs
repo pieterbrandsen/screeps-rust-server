@@ -78,7 +78,7 @@ mod imp {
     use engine::doc::{Obj, Val};
     use engine::runner::CodeModule;
     use engine::world::{RoomStatus, RoomTerrain, TerrainStore, World};
-    use pathfinder::{Goal, MapPos, PathFinder, PfTerrain, RoomCbResult, SearchOptions, WorldPos};
+    use pathfinder::{Goal, LiveMatrix, MapPos, PathFinder, PfTerrain, RoomCbResult, SearchOptions, WorldPos};
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeSet, HashMap};
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -286,9 +286,16 @@ mod imp {
                     }
                     if let Ok(u8a) = v8::Local::<v8::Uint8Array>::try_from(ret) {
                         if u8a.byte_length() == 2500 {
-                            let mut buf = vec![0u8; 2500];
-                            u8a.copy_contents(&mut buf);
-                            return Ok(RoomCbResult::CostMatrix(buf));
+                            let store = u8a.buffer(scope).map(|buffer| buffer.get_backing_store());
+                            if let Some((start, store)) = store.and_then(|s| Some((s.data()?, s))) {
+                                // SAFETY: V8 keeps the view within its buffer, the reference keeps the buffer
+                                // alive, and a bot has no other thread.
+                                let live = unsafe {
+                                    let tiles = start.as_ptr().cast::<u8>().add(u8a.byte_offset());
+                                    LiveMatrix::new(tiles, Box::new(store))
+                                };
+                                return Ok(RoomCbResult::LiveMatrix(live));
+                            }
                         }
                     }
                     Ok(RoomCbResult::Default)
