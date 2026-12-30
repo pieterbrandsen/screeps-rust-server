@@ -605,7 +605,7 @@ impl HotRoomState {
             }
             let nux = nx as u8;
             let nuy = ny as u8;
-            if (0..self.spawns.len()).any(|j| self.spawns.x[j] == nux && self.spawns.y[j] == nuy) {
+            if self.is_blocked(nux, nuy) {
                 continue;
             }
             let factor = if t & 2 != 0 { 10.0 } else { 2.0 };
@@ -718,6 +718,19 @@ impl HotRoomState {
             }),
             _ => true,
         }
+    }
+
+    /// Whether something other than a creep stands in the way: every other kind of object that this
+    /// room can have is an obstacle.
+    fn is_blocked(&self, x: u8, y: u8) -> bool {
+        let is_at = |d: &DocRef| {
+            let at = |key| d.get(key).and_then(Val::as_f64);
+            (at("x"), at("y")) == (Some(x as f64), Some(y as f64))
+        };
+        (0..self.spawns.len()).any(|j| (self.spawns.x[j], self.spawns.y[j]) == (x, y))
+            || (0..self.sources.len()).any(|j| (self.sources.x[j], self.sources.y[j]) == (x, y))
+            || self.controller.as_ref().is_some_and(|c| (c.x, c.y) == (x, y))
+            || self.static_docs.iter().any(is_at)
     }
 
     fn step(&self, actor: &Id, direction: u8) -> Option<(i32, i32)> {
