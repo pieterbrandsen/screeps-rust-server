@@ -138,6 +138,7 @@ impl JsHost {
             place.replace_code(job.code.timestamp);
         }
         if job.game_time < place.rests_until {
+            out.is_resting = true;
             return out;
         }
         let bot = match &mut place.bot {
@@ -146,6 +147,7 @@ impl JsHost {
                 Ok(bot) => empty.insert(bot),
                 Err(e) => {
                     out.console_error = Some(e);
+                    out.is_resting = true;
                     place.crashed(job.game_time);
                     return out;
                 }

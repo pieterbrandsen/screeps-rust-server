@@ -45,8 +45,9 @@ impl LaneRules {
     }
 }
 
-/// What has to happen to a world before its first tick, also after a restart.
-pub fn at_start(rules: &LaneRules, world: &mut World) {
+/// What has to happen to a world before the server's first tick with it. A saved world keeps its bots: the
+/// lane's own player is one.
+pub fn at_start(rules: &LaneRules, world: &mut World, is_new: bool) {
     if rules.notes_watched_rooms {
         // Nobody has a room open yet, whatever was noted before the restart.
         for u in world.users.values_mut() {
@@ -55,7 +56,7 @@ pub fn at_start(rules: &LaneRules, world: &mut World) {
             }
         }
     }
-    if rules.removes_bots {
+    if rules.removes_bots && is_new {
         let is_bot = |id: &&String| db::extra(world, "users", id, "bot").is_some();
         let bots: Vec<String> = world.users.keys().filter(is_bot).cloned().collect();
         for id in bots {
@@ -144,7 +145,8 @@ pub fn write_watched(state: &mut AppState, user: &str) {
     };
     let Some(u) = state.world.users.get_mut(user) else { return };
     let old = u.segments.get(&WATCHED_SEGMENT).map(|s| s.to_utf8_lossy()).unwrap_or_default();
-    if old != note {
+    // Without a room open, only a note of ours goes away and not what the bot keeps there.
+    if old != note && (!note.is_empty() || is_watched_note(&old)) {
         u.set_segment(WATCHED_SEGMENT, JsStr::from_utf8(&note));
     }
 }
@@ -180,9 +182,12 @@ mod tests {
     #[test]
     fn a_speedrun_starts_without_the_bots_of_the_seed_world() {
         let mut world = world_with(r#"[{"_id":"a","username":"a","bot":"simplebot"},{"_id":"b","username":"b"}]"#);
-        at_start(&LaneRules::default(), &mut world);
+        at_start(&LaneRules::default(), &mut world, true);
         assert_eq!(world.users.len(), 2);
-        at_start(&LaneRules { removes_bots: true, ..Default::default() }, &mut world);
+        let rules = LaneRules { removes_bots: true, ..Default::default() };
+        at_start(&rules, &mut world, false);
+        assert_eq!(world.users.len(), 2, "a restart keeps the lane's own bot");
+        at_start(&rules, &mut world, true);
         assert_eq!(world.users.keys().collect::<Vec<_>>(), ["b"]);
     }
 

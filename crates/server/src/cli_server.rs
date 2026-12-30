@@ -9,10 +9,11 @@ use engine::db::{self, Write};
 use engine::doc::{Obj, Val};
 use engine::world::Command;
 use runtime::cli_js::CliHost;
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use util::json::{self, Json};
@@ -25,7 +26,7 @@ pub fn eval_cli_command(state: &Arc<Shared>, cmd: &str) -> String {
         return String::new();
     }
     #[cfg(feature = "v8-runtime")]
-    return runtime::cli_js::run_console_command(cmd, &Console(state));
+    return runtime::cli_js::run_console_command(cmd, &Console::new(state));
     #[cfg(not(feature = "v8-runtime"))]
     {
         let _ = state;
@@ -33,9 +34,26 @@ pub fn eval_cli_command(state: &Arc<Shared>, cmd: &str) -> String {
     }
 }
 
-/// The console's way to the server. Each call takes the lock for itself.
+/// The console's way to the server. Each call takes the lock for itself, or uses the one `hold` took.
 #[cfg_attr(not(feature = "v8-runtime"), allow(dead_code))]
-pub struct Console<'a>(pub &'a Arc<Shared>);
+pub struct Console<'a> {
+    state: &'a Arc<Shared>,
+    held: RefCell<Option<MutexGuard<'a, AppState>>>,
+}
+
+#[cfg_attr(not(feature = "v8-runtime"), allow(dead_code))]
+impl<'a> Console<'a> {
+    pub fn new(state: &'a Arc<Shared>) -> Self {
+        Self { state, held: RefCell::new(None) }
+    }
+
+    fn with<R>(&self, ask: impl FnOnce(&mut AppState) -> R) -> R {
+        match self.held.borrow_mut().as_mut() {
+            Some(state) => ask(state),
+            None => ask(&mut self.state.lock().unwrap()),
+        }
+    }
+}
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -58,6 +76,15 @@ fn env_key(key: &str) -> String {
 fn is_of_world(key: &str) -> bool {
     matches!(key, "gameTime" | "mainLoopPaused" | "tickRate" | "activeRooms" | "roomEventLog:")
         || ["memory:", "memorySegments:", "mapView:"].iter().any(|p| key.starts_with(p))
+}
+
+/// When a value that is kept for a while ends, in milliseconds of real time. It is saved with the value.
+fn expiry_key(key: &str) -> String {
+    format!("expiry:{key}")
+}
+
+fn ends_at(g: &AppState, key: &str) -> Option<u64> {
+    g.world.custom_data.get(&expiry_key(key))?.as_f64().map(|ms| ms as u64)
 }
 
 fn env_get(g: &mut AppState, key: &str) -> Option<Json> {
@@ -87,8 +114,8 @@ fn env_get(g: &mut AppState, key: &str) -> Option<Json> {
     if let Some(room) = key.strip_prefix("mapView:") {
         return g.world.rooms.get(room)?.map_view.as_ref().map(|v| Json::Str(v.to_string()));
     }
-    if g.env_expiry.get(key).is_some_and(|at| *at < now_ms()) {
-        g.env_expiry.remove(key);
+    if ends_at(g, key).is_some_and(|at| at < now_ms()) {
+        g.world.custom_data.remove(&expiry_key(key));
         g.world.custom_data.remove(&env_key(key));
     }
     let val = g.world.custom_data.get(&env_key(key))?;
@@ -167,7 +194,7 @@ fn env_del(g: &mut AppState, key: &str) -> bool {
         }
         return false;
     }
-    g.env_expiry.remove(key);
+    g.world.custom_data.remove(&expiry_key(key));
     g.world.custom_data.remove(&env_key(key)).is_some()
 }
 
@@ -234,15 +261,136 @@ fn reset_all_data(g: &mut AppState) -> Result<(), String> {
     world.policy.disabled_cronjobs = g.world.policy.disabled_cronjobs.clone();
     g.world = world;
     (g.paused, g.run_ticks) = (false, 0);
-    g.env_expiry.clear();
     g.history.clear();
-    lane_rules::at_start(&g.rules, &mut g.world);
+    lane_rules::at_start(&g.rules, &mut g.world, true);
     Ok(())
+}
+
+fn env_op(g: &mut AppState, op: &str, args: &str) -> Result<Option<String>, String> {
+    let args = json::parse(args).map_err(|e| e.to_string())?;
+    let arg = |i: usize| args.as_arr().and_then(|a| a.get(i)).cloned().unwrap_or(Json::Null);
+    let key = text(Some(&arg(0)));
+    let list_of = |v: Json| match v {
+        Json::Arr(items) => items,
+        Json::Null => Vec::new(),
+        one => vec![one],
+    };
+    let answer = match op {
+        "get" | "smembers" => env_get(g, &key),
+        "mget" => Some(Json::Arr(list_of(arg(0)).iter().map(|k| env_get(g, &text(Some(k))).unwrap_or(Json::Null)).collect())),
+        "set" => {
+            env_set(g, &key, &arg(1))?;
+            g.world.custom_data.remove(&expiry_key(&key));
+            Some(arg(1))
+        }
+        "setex" | "expire" => {
+            if op == "setex" {
+                env_set(g, &key, &arg(2))?;
+            }
+            if g.world.custom_data.contains_key(&env_key(&key)) {
+                let ms = arg(1).as_f64().unwrap_or(0.0).max(0.0) * 1000.0;
+                g.world.custom_data.insert(expiry_key(&key), Val::Num(now_ms() as f64 + ms));
+            }
+            None
+        }
+        "ttl" => Some(Json::Num(match ends_at(g, &key) {
+            Some(at) if at >= now_ms() => (at - now_ms()) as f64 / 1000.0,
+            _ => -1.0,
+        })),
+        "del" => Some(Json::Num(env_del(g, &key) as u8 as f64)),
+        "hget" => env_get(g, &key).and_then(|h| h.get(&text(Some(&arg(1)))).cloned()),
+        "hmget" => {
+            let h = env_get(g, &key).unwrap_or(Json::Null);
+            Some(Json::Arr(list_of(arg(1)).iter().map(|f| h.get(&text(Some(f))).cloned().unwrap_or(Json::Null)).collect()))
+        }
+        "hset" | "hmset" => {
+            let new = if op == "hset" { vec![(text(Some(&arg(1))), arg(2))] } else { arg(1).as_obj().unwrap_or_default().to_vec() };
+            let mut h = match env_get(g, &key) {
+                Some(h @ Json::Obj(_)) => h,
+                _ => Json::Obj(Vec::new()),
+            };
+            new.into_iter().for_each(|(field, val)| h.set(field, val));
+            env_set(g, &key, &h)?;
+            Some(if op == "hset" { arg(2) } else { h })
+        }
+        "sadd" => {
+            let mut all = env_get(g, &key).map(list_of).unwrap_or_default();
+            for item in list_of(arg(1)) {
+                if !all.contains(&item) {
+                    all.push(item);
+                }
+            }
+            let all = Json::Arr(all);
+            env_set(g, &key, &all)?;
+            Some(all)
+        }
+        _ => return Err(format!("env.{op} is not a function")),
+    };
+    Ok(answer.map(|a| a.to_json_string()))
+}
+
+fn server_call(g: &mut AppState, name: &str, args: &str) -> Result<String, String> {
+    let args = json::parse(args).map_err(|e| e.to_string())?;
+    let arg = |i: usize| args.as_arr().and_then(|a| a.get(i));
+    let first = text(arg(0));
+    let answer = match name {
+        "bots" => {
+            let all = bot_folders(g.data_dir.as_ref()).into_iter();
+            Json::Obj(all.map(|(name, path)| (name, Json::Str(path.display().to_string()))).collect())
+        }
+        "respawnUser" => {
+            db::respawn(&mut g.world, &first);
+            Json::Null
+        }
+        "openRoom" => set_room_open(g, &first, true, arg(1).and_then(Json::as_f64))?,
+        "closeRoom" => set_room_open(g, &first, false, None)?,
+        // The pictures of rooms are drawn from the terrain when somebody asks for them.
+        "updateRoomImageAssets" | "removeRoomImage" | "updateTerrainData" => Json::Null,
+        "resetAllData" => {
+            reset_all_data(g)?;
+            Json::Null
+        }
+        "publish" => {
+            if first == "serverMessage" {
+                g.broadcaster.send_all("server-message", &Json::Str(text(arg(1))).to_json_string());
+            }
+            Json::Null
+        }
+        "runTicks" => {
+            let n = arg(0).and_then(Json::as_f64).filter(|n| n.is_finite() && *n > 0.0).unwrap_or(0.0);
+            g.run_ticks += n as u64;
+            Json::Null
+        }
+        "save" => {
+            g.pending_cmds.push(Command::Save);
+            Json::Null
+        }
+        "resetUserRuntime" => {
+            let user = g.world.users.values().find(|u| u.username.eq_ignore_ascii_case(&first));
+            let id = user.map(|u| u.id.clone()).ok_or_else(|| format!("User {first} not found"))?;
+            g.pending_cmds.push(Command::ResetUserRuntime(id));
+            Json::Null
+        }
+        "cronjobs" => Json::Arr(engine::cron::cronjobs::ALL_CRONJOBS.iter().map(|j| Json::Str(j.to_string())).collect()),
+        "strongholdTemplates" => Json::Obj(Vec::new()),
+        "ucs.randomToken" => Json::Str(new_uuid()?),
+        "ucs.whitelist" => Json::Arr(lane_rules::whitelist(&g.rules, &g.world).into_iter().map(Json::Str).collect()),
+        "ucs.whitelistAdd" => {
+            lane_rules::whitelist_add(&mut g.world, &first);
+            Json::Null
+        }
+        "ucs.whitelistRemove" => {
+            lane_rules::whitelist_remove(&mut g.rules, &mut g.world, &first);
+            Json::Null
+        }
+        other => return Err(format!("{other} is not available on this server yet")),
+    };
+    Ok(answer.to_json_string())
 }
 
 impl CliHost for Console<'_> {
     fn docs(&self, collection: &str) -> Option<String> {
-        Some(db::docs(&mut self.0.lock().unwrap().world, collection))
+        Some(self.with(|g| db::docs(&mut g.world, collection)))
     }
 
     fn write(&self, collection: &str, writes: &str) -> Result<String, String> {
@@ -260,139 +408,31 @@ impl CliHost for Console<'_> {
                 _ => Write::Remove(id()),
             });
         }
-        let inserted = db::write(&mut self.0.lock().unwrap().world, collection, list)?;
+        let inserted = self.with(|g| db::write(&mut g.world, collection, list))?;
         Ok(format!("[{}]", inserted.iter().map(Obj::to_json_string).collect::<Vec<_>>().join(",")))
     }
 
+    fn hold(&self) {
+        let guard = self.state.lock().unwrap();
+        *self.held.borrow_mut() = Some(guard);
+    }
+
+    fn release(&self) {
+        *self.held.borrow_mut() = None;
+    }
+
     fn env(&self, op: &str, args: &str) -> Result<Option<String>, String> {
-        let args = json::parse(args).map_err(|e| e.to_string())?;
-        let arg = |i: usize| args.as_arr().and_then(|a| a.get(i)).cloned().unwrap_or(Json::Null);
-        let key = text(Some(&arg(0)));
-        let mut guard = self.0.lock().unwrap();
-        let g = &mut *guard;
-        let list_of = |v: Json| match v {
-            Json::Arr(items) => items,
-            Json::Null => Vec::new(),
-            one => vec![one],
-        };
-        let answer = match op {
-            "get" | "smembers" => env_get(g, &key),
-            "mget" => Some(Json::Arr(list_of(arg(0)).iter().map(|k| env_get(g, &text(Some(k))).unwrap_or(Json::Null)).collect())),
-            "set" => {
-                env_set(g, &key, &arg(1))?;
-                g.env_expiry.remove(&key);
-                Some(arg(1))
-            }
-            "setex" | "expire" => {
-                if op == "setex" {
-                    env_set(g, &key, &arg(2))?;
-                }
-                if g.world.custom_data.contains_key(&env_key(&key)) {
-                    let ms = arg(1).as_f64().unwrap_or(0.0).max(0.0) * 1000.0;
-                    g.env_expiry.insert(key, now_ms() + ms as u64);
-                }
-                None
-            }
-            "ttl" => Some(Json::Num(match g.env_expiry.get(&key) {
-                Some(at) if *at >= now_ms() => (at - now_ms()) as f64 / 1000.0,
-                _ => -1.0,
-            })),
-            "del" => Some(Json::Num(env_del(g, &key) as u8 as f64)),
-            "hget" => env_get(g, &key).and_then(|h| h.get(&text(Some(&arg(1)))).cloned()),
-            "hmget" => {
-                let h = env_get(g, &key).unwrap_or(Json::Null);
-                Some(Json::Arr(list_of(arg(1)).iter().map(|f| h.get(&text(Some(f))).cloned().unwrap_or(Json::Null)).collect()))
-            }
-            "hset" | "hmset" => {
-                let new = if op == "hset" { vec![(text(Some(&arg(1))), arg(2))] } else { arg(1).as_obj().unwrap_or_default().to_vec() };
-                let mut h = match env_get(g, &key) {
-                    Some(h @ Json::Obj(_)) => h,
-                    _ => Json::Obj(Vec::new()),
-                };
-                new.into_iter().for_each(|(field, val)| h.set(field, val));
-                env_set(g, &key, &h)?;
-                Some(if op == "hset" { arg(2) } else { h })
-            }
-            "sadd" => {
-                let mut all = env_get(g, &key).map(list_of).unwrap_or_default();
-                for item in list_of(arg(1)) {
-                    if !all.contains(&item) {
-                        all.push(item);
-                    }
-                }
-                let all = Json::Arr(all);
-                env_set(g, &key, &all)?;
-                Some(all)
-            }
-            _ => return Err(format!("env.{op} is not a function")),
-        };
-        Ok(answer.map(|a| a.to_json_string()))
+        self.with(|g| env_op(g, op, args))
     }
 
     fn call(&self, name: &str, args: &str) -> Result<String, String> {
-        let args = json::parse(args).map_err(|e| e.to_string())?;
-        let arg = |i: usize| args.as_arr().and_then(|a| a.get(i));
-        let first = text(arg(0));
-        let mut guard = self.0.lock().unwrap();
-        let g = &mut *guard;
-        let answer = match name {
-            "bots" => {
-                let all = bot_folders(g.data_dir.as_ref()).into_iter();
-                Json::Obj(all.map(|(name, path)| (name, Json::Str(path.display().to_string()))).collect())
-            }
-            "loadBot" => {
-                let data = g.data_dir.clone();
-                drop(guard);
-                load_bot(data.as_ref(), &first)?
-            }
-            "respawnUser" => {
-                db::respawn(&mut g.world, &first);
-                Json::Null
-            }
-            "openRoom" => set_room_open(g, &first, true, arg(1).and_then(Json::as_f64))?,
-            "closeRoom" => set_room_open(g, &first, false, None)?,
-            // The pictures of rooms are drawn from the terrain when somebody asks for them.
-            "updateRoomImageAssets" | "removeRoomImage" | "updateTerrainData" => Json::Null,
-            "resetAllData" => {
-                reset_all_data(g)?;
-                Json::Null
-            }
-            "publish" => {
-                if first == "serverMessage" {
-                    g.broadcaster.send_all("server-message", &Json::Str(text(arg(1))).to_json_string());
-                }
-                Json::Null
-            }
-            "runTicks" => {
-                let n = arg(0).and_then(Json::as_f64).filter(|n| n.is_finite() && *n > 0.0).unwrap_or(0.0);
-                g.run_ticks += n as u64;
-                Json::Null
-            }
-            "save" => {
-                g.pending_cmds.push(Command::Save);
-                Json::Null
-            }
-            "resetUserRuntime" => {
-                let user = g.world.users.values().find(|u| u.username.eq_ignore_ascii_case(&first));
-                let id = user.map(|u| u.id.clone()).ok_or_else(|| format!("User {first} not found"))?;
-                g.pending_cmds.push(Command::ResetUserRuntime(id));
-                Json::Null
-            }
-            "cronjobs" => Json::Arr(engine::cron::cronjobs::ALL_CRONJOBS.iter().map(|j| Json::Str(j.to_string())).collect()),
-            "strongholdTemplates" => Json::Obj(Vec::new()),
-            "ucs.randomToken" => Json::Str(new_uuid()?),
-            "ucs.whitelist" => Json::Arr(lane_rules::whitelist(&g.rules, &g.world).into_iter().map(Json::Str).collect()),
-            "ucs.whitelistAdd" => {
-                lane_rules::whitelist_add(&mut g.world, &first);
-                Json::Null
-            }
-            "ucs.whitelistRemove" => {
-                lane_rules::whitelist_remove(&mut g.rules, &mut g.world, &first);
-                Json::Null
-            }
-            other => return Err(format!("{other} is not available on this server yet")),
-        };
-        Ok(answer.to_json_string())
+        if name == "loadBot" {
+            // Reading files must not stop the game.
+            let args = json::parse(args).map_err(|e| e.to_string())?;
+            let data = self.with(|g| g.data_dir.clone());
+            return Ok(load_bot(data.as_ref(), &text(args.as_arr().and_then(|a| a.first())))?.to_json_string());
+        }
+        self.with(|g| server_call(g, name, args))
     }
 }
 

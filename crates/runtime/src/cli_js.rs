@@ -1,5 +1,5 @@
 //! The admin console: the official console's own JavaScript (`js/cli`), run in an isolate of its own for
-//! each request. It reaches the server through the five calls of `CliHost`, which keeps `runtime` free of
+//! each request. It reaches the server through the calls of `CliHost`, which keeps `runtime` free of
 //! the server's state.
 
 /// What the console asks of the server.
@@ -8,6 +8,9 @@ pub trait CliHost {
     fn docs(&self, collection: &str) -> Option<String>;
     /// `[{op: 'insert', doc} | {op: 'replace', id, doc} | {op: 'remove', id}]`; answers the inserted documents.
     fn write(&self, collection: &str, writes: &str) -> Result<String, String>;
+    /// Keeps the world as it is until `release`, so that what is read is still true when it is written back.
+    fn hold(&self);
+    fn release(&self);
     /// `storage.env[op](...args)`; nothing stands for `undefined`.
     fn env(&self, op: &str, args: &str) -> Result<Option<String>, String>;
     /// A command of the server by name, with a JSON answer.
@@ -134,6 +137,14 @@ mod imp {
         answer(scope, &mut rv, with_host(|h| h.call(&name, &values).map(Some)));
     }
 
+    fn hold(_: &mut v8::HandleScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+        with_host(|h| h.hold());
+    }
+
+    fn release(_: &mut v8::HandleScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+        with_host(|h| h.release());
+    }
+
     fn out(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
         let line = text(scope, &args, 0);
         print(&line);
@@ -165,11 +176,13 @@ mod imp {
         let source = v8::String::new(tc, bundle())?;
         v8::Script::compile(tc, source, None)?.run(tc)?;
         let natives = v8::Object::new(tc);
-        let functions: [(&str, v8::Local<v8::Function>); 5] = [
+        let functions: [(&str, v8::Local<v8::Function>); 7] = [
             ("docs", v8::Function::new(tc, docs)?),
             ("write", v8::Function::new(tc, write)?),
             ("env", v8::Function::new(tc, env)?),
             ("call", v8::Function::new(tc, call)?),
+            ("hold", v8::Function::new(tc, hold)?),
+            ("release", v8::Function::new(tc, release)?),
             ("out", v8::Function::new(tc, out)?),
         ];
         for (name, function) in functions {
@@ -202,3 +215,46 @@ mod imp {
 
 #[cfg(feature = "v8-runtime")]
 pub use imp::run_console_command;
+
+#[cfg(all(test, feature = "v8-runtime"))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Recorder(RefCell<Vec<&'static str>>);
+
+    impl CliHost for Recorder {
+        fn docs(&self, _: &str) -> Option<String> {
+            self.0.borrow_mut().push("docs");
+            Some(r#"[{"_id":"a","n":1}]"#.into())
+        }
+        fn write(&self, _: &str, _: &str) -> Result<String, String> {
+            self.0.borrow_mut().push("write");
+            Err("refused".into())
+        }
+        fn hold(&self) {
+            self.0.borrow_mut().push("hold");
+        }
+        fn release(&self) {
+            self.0.borrow_mut().push("release");
+        }
+        fn env(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn call(&self, name: &str, _: &str) -> Result<String, String> {
+            Ok(if name == "bots" || name == "strongholdTemplates" { "{}" } else { "null" }.into())
+        }
+    }
+
+    /// A tick between the reading and the writing would be undone by the write.
+    #[test]
+    fn a_change_holds_the_world_from_its_reading_to_its_writing() {
+        for change in ["users.update({_id:'a'},{$set:{n:2}})", "users.removeWhere({_id:'a'})", "users.bulk([{op:'update',id:'a',update:{$set:{n:2}}}])"] {
+            let host = Recorder::default();
+            let answer = run_console_command(&format!("storage.db.{change}"), &host);
+            assert!(answer.contains("refused"), "{answer}");
+            assert_eq!(*host.0.borrow(), ["hold", "docs", "write", "release"], "{change}");
+        }
+    }
+}

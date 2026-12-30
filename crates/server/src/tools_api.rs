@@ -204,7 +204,9 @@ pub fn find_user(query: &str, world: &World) -> Answer {
     };
     fields.push(("gcl".into(), Json::Num(u.gcl)));
     fields.push(("power".into(), Json::Num(u.power)));
-    if let Some(steam) = &u.auth.steam_id {
+    let steam = db::extra(world, "users", &u.id, "steam").and_then(Val::as_obj);
+    let is_hidden = steam.and_then(|s| s.get("steamProfileLinkHidden")).and_then(Val::as_bool) == Some(true);
+    if let Some(steam) = u.auth.steam_id.as_ref().filter(|_| !is_hidden) {
         fields.push(("steam".into(), object(vec![("id", Json::Str(steam.clone()))])));
     }
     Ok(ok(object(vec![("user", Json::Obj(fields))])))

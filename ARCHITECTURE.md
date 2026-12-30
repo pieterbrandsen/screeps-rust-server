@@ -107,7 +107,8 @@ rate.
 A command runs the official console code (`crates/runtime/js/cli`) in a V8 of its own, made for that command
 (`crates/runtime/src/cli_js.rs::run_console_command`). It reaches the server only through
 `crates/runtime/src/cli_js.rs::CliHost`, answered by `crates/server/src/cli_server.rs::Console`, which takes the lock for one call at a
-time:
+time, or from the reading to the writing of a change, so that no tick is undone. The console has a port of its own and is not
+on the port of the game:
 
 - **The database.** `storage.db.users`, `rooms.objects` and the rest are views of the world, made and written back by
   `crates/engine/src/db.rs::docs` and `crates/engine/src/db.rs::write`. A field the world does not know is kept beside it and comes back

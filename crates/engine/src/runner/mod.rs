@@ -106,6 +106,8 @@ pub struct RunOutput {
     pub memory_segments: HashMap<u8, JsStr>,
     pub inter_shard_memory: Option<JsStr>,
     pub console_log: Vec<(String, bool)>,
+    /// The bot was not asked anything, because it rests after a crash or could not start.
+    pub is_resting: bool,
     /// The outcome of each console command of the player that is not hidden.
     pub console_results: Vec<String>,
     pub console_error: Option<String>,

@@ -23,7 +23,7 @@ use engine::world::UserState;
 use modlist::builtins::{HistoryConfig, HistoryStore};
 use runtime::native_starter::StarterNativeBot;
 use runtime::{BotRunner, NativeBotRunner};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -47,7 +47,6 @@ pub struct AppState {
     pub broadcaster: Broadcaster,
     pub next_sub_id: u64,
     pub shards: Vec<String>,
-    pub cli_cfg: backend::cli::CliConfig,
     pub client: tools_api::ClientFiles,
     pub world_original: Option<String>,
     pub data_dir: Option<PathBuf>,
@@ -56,8 +55,6 @@ pub struct AppState {
     pub paused: bool,
     /// Ticks still to run while the game is paused.
     pub run_ticks: u64,
-    /// When values that the console keeps for a while end, in milliseconds of real time.
-    pub env_expiry: HashMap<String, u64>,
     pub history_chunk_size: u64,
     pub rules: lane_rules::LaneRules,
     pub history: Arc<HistoryStore>,
@@ -221,8 +218,6 @@ fn load_krebs_config(path: &std::path::Path) -> Result<KrebsConfig, String> {
     }
     Ok(cfg)
 }
-
-use cli_server::eval_cli_command;
 
 fn main() {
     // One player's bot, started by `serve`. It ends when the server closes its pipe.
@@ -411,7 +406,7 @@ fn cmd_serve(args: &[String]) {
         new_world(cfg.world_original.as_deref(), (w, h), seed, cfg.runner_threads)
     };
     world.policy.disabled_cronjobs = cfg.disabled_cronjobs.clone();
-    lane_rules::at_start(&cfg.rules, &mut world);
+    lane_rules::at_start(&cfg.rules, &mut world, !is_saved);
     let kept = |key: &str| world.custom_data.get(key).map(|v| v.as_str().map_or_else(|| v.as_f64().unwrap_or(0.0), |s| s.parse().unwrap_or(0.0)));
     // A pause and a pace set on the console outlive a restart.
     let paused = kept("env:mainLoopPaused").is_some_and(|p| p != 0.0);
@@ -449,7 +444,6 @@ fn cmd_serve(args: &[String]) {
         broadcaster,
         next_sub_id: 1,
         shards,
-        cli_cfg: cli_cfg.clone(),
         client: cfg.client.clone(),
         world_original: cfg.world_original.clone(),
         data_dir: data_dir.clone(),
@@ -457,7 +451,6 @@ fn cmd_serve(args: &[String]) {
         tick_rate_ms,
         paused,
         run_ticks: 0,
-        env_expiry: HashMap::new(),
         history_chunk_size: cfg.history_chunk_size,
         rules: cfg.rules.clone(),
         history: history_store.clone(),
@@ -1354,9 +1347,10 @@ fn route_http(req: &HttpRequest, state: &Arc<Shared>) -> HttpResponse {
     if req.method == "OPTIONS" {
         return HttpResponse::empty(204);
     }
-    if req.path == "/greeting" || req.path == "/cli" {
-        let cli_cfg = state.lock().unwrap().cli_cfg.clone();
-        return backend::cli::handle_http_cli(&cli_cfg, req, |cmd| eval_cli_command(state, cmd));
+    // The admin console has a port of its own: who plays here must not reach it.
+    if req.method == "GET" && req.path.starts_with("/assets/map/") {
+        let terrain = state.lock().unwrap().world.terrain.clone();
+        return backend::routes::map_picture(&terrain, &req.path);
     }
     if history_api::is_history(&req.path) {
         let (store, game_time) = {

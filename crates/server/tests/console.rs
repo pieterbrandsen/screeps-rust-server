@@ -5,6 +5,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,14 @@ impl Drop for Server {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    // Each port is given once, or a test that starts next to this one could get it too.
+    static NEXT: AtomicU16 = AtomicU16::new(23_000);
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn post(port: u16, path: &str, token: &str, body: &str) -> std::io::Result<String> {
@@ -49,7 +57,7 @@ fn ask(port: u16) -> std::io::Result<String> {
 fn start(name: &str) -> (Server, u16, u16) {
     let dir = std::env::temp_dir().join(format!("krebs-{name}-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("data/bots/scout")).unwrap();
-    std::fs::write(dir.join("data/bots/scout/main.js"), "module.exports.loop = () => { Memory.ticks = (Memory.ticks || 0) + 1; };").unwrap();
+    std::fs::write(dir.join("data/bots/scout/main.js"), "let heap = 0; module.exports.loop = () => { Memory.ticks = (Memory.ticks || 0) + 1; Memory.heap = ++heap; };").unwrap();
     std::fs::write(dir.join("data/ucs.json"), r#"{"shardName":"lane","gclToCPU":{"maxCPU":100,"baseCPU":20,"stepCPU":10}}"#).unwrap();
     start_in(dir)
 }
@@ -241,10 +249,15 @@ fn a_bot_is_spawned_by_the_console_and_its_memory_read_and_written() {
     // A player's console command runs in the bot, and a halt starts it afresh.
     assert_eq!(post(http, "/api/user/console", &token, r#"{"expression":"RawMemory.segments[3] = 'said'"}"#).unwrap(), r#"{"ok":1}"#);
     eventually("the command ran", || get(http, "/api/user/memory-segment?segment=3", &token).contains("said"));
-    let count = || say(cli, memory).parse::<f64>().unwrap();
-    let before = count();
+    let heap = || say(cli, &memory.replace("ticks", "heap")).parse::<f64>().unwrap();
+    let before = heap();
     say(cli, r#"storage.db.users.findOne({username:"Scout"}).then(u => storage.db["users.console"].insert({user:u._id, expression:"Game.cpu.halt()", hidden:false}))"#);
-    eventually("the bot runs after its halt", || count() > before + 5.0);
+    eventually("the halt starts the bot afresh", || (1.0..before).contains(&heap()));
+    let before = heap();
+    eventually("the bot runs on", || heap() > before + 5.0);
+    say(cli, r#"storage.db.users.findOne({username:"Scout"}).then(u => storage.db["users.code"].update({user:u._id}, {$set:{timestamp: 5}}))"#);
+    let before = before + 5.0;
+    eventually("the same code with a new timestamp starts it afresh too", || (1.0..before).contains(&heap()));
 
     let objects = get(http, &format!("/api/game/room-objects?room={room}"), "");
     assert!(objects.contains(r#""type":"spawn""#) && objects.contains(r#""username":"Scout""#), "{objects}");
@@ -264,4 +277,21 @@ fn a_password_set_by_the_console_signs_in_also_by_query() {
     assert!(post(http, "/api/auth/signin?email=tracker&password=p%20w", "", "").unwrap().contains("token"));
     assert!(post(http, "/api/auth/signin", "", r#"{"email":"tracker","password":"p w"}"#).unwrap().contains("token"));
     assert!(post(http, "/api/auth/signin?email=tracker&password=other", "", "").unwrap().contains("error"));
+}
+
+#[test]
+fn a_change_that_is_refused_does_not_lose_the_object() {
+    let (_server, http, cli) = start("whole");
+    let (_, _, room) = join(http, cli, "module.exports.loop = () => { Memory.x = 1; };");
+    let lost = format!(r#"storage.db["rooms.objects"].update({{room:"{room}",type:"spawn"}},{{$set:{{room:"W99N99"}}}})"#);
+    assert!(say(cli, &lost).contains("no room W99N99"));
+    assert_eq!(say(cli, &format!(r#"storage.db["rooms.objects"].count({{room:"{room}",type:"spawn"}})"#)), "1");
+}
+
+#[test]
+fn the_game_port_does_not_answer_the_console() {
+    let (_server, http, cli) = start("ports");
+    assert!(ask(cli).unwrap().parse::<u32>().is_ok());
+    assert!(ask(http).unwrap().contains("not found"));
+    assert!(get(http, "/greeting", "").contains("not found"));
 }

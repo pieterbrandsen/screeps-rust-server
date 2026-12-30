@@ -4,7 +4,7 @@
 use crate::http::{HttpRequest, HttpResponse};
 use crate::map_png;
 use engine::common::{get_room_name_from_xy, room_name_to_xy};
-use engine::world::World;
+use engine::world::{TerrainStore, World};
 use util::json;
 
 pub const API_VERSION: u32 = 1;
@@ -72,26 +72,24 @@ pub fn handle_common_routes_with_shards(
                 ),
             ))
         }
-        ("GET", p) if p.starts_with("/assets/map/") && p.ends_with(".png") => {
-            let name = p.trim_start_matches("/assets/map/").trim_end_matches(".png");
-            let bytes = match name.strip_prefix("zoom2/") {
-                Some(corner) => {
-                    let Some((x0, y0)) = room_name_to_xy(corner) else {
-                        return Some(HttpResponse::json(404, r#"{"error":"room not found"}"#));
-                    };
-                    let room = |x, y| get_room_name_from_xy(x0 + x as i32, y0 + y as i32);
-                    map_png::block(|x, y| world.terrain.get(&room(x, y)).map(|t| &**t))
-                }
-                None => {
-                    let Some(t) = world.terrain.get(name) else {
-                        return Some(HttpResponse::json(404, r#"{"error":"room not found"}"#));
-                    };
-                    map_png::room(t)
-                }
-            };
-            Some(HttpResponse::text(200, "image/png", bytes))
-        }
+        ("GET", p) if p.starts_with("/assets/map/") => Some(map_picture(&world.terrain, p)),
         _ => None,
+    }
+}
+
+/// The picture of a room, or of a block of rooms. It takes a while to draw, so call it without the world's lock.
+pub fn map_picture(terrain: &TerrainStore, path: &str) -> HttpResponse {
+    let name = path.strip_prefix("/assets/map/").and_then(|p| p.strip_suffix(".png")).unwrap_or("");
+    let bytes = match name.strip_prefix("zoom2/") {
+        Some(corner) => room_name_to_xy(corner).map(|(x0, y0)| {
+            let room = |x, y| get_room_name_from_xy(x0 + x as i32, y0 + y as i32);
+            map_png::block(|x, y| terrain.get(&room(x, y)).map(|t| &**t))
+        }),
+        None => terrain.get(name).map(|t| map_png::room(t)),
+    };
+    match bytes {
+        Some(bytes) => HttpResponse::text(200, "image/png", bytes),
+        None => HttpResponse::json(404, r#"{"error":"room not found"}"#),
     }
 }
 

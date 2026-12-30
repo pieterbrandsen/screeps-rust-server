@@ -1081,6 +1081,18 @@ function rpc(fn) {
     };
 }
 
+// A change reads documents and writes them back whole, so no tick may run in between.
+function whole(fn) {
+    return function () {
+        natives.hold();
+        try {
+            return fn.apply(null, arguments);
+        } finally {
+            natives.release();
+        }
+    };
+}
+
 function dbRequest(collectionName, method, argsArray) {
     var collection = open(collectionName);
     if (method == 'find' || method == 'findOne' || method == 'count' || method == 'removeWhere') {
@@ -1249,14 +1261,15 @@ function wrapCollection(collectionName) {
     var wrap = {};
     ['find', 'findOne', 'by', 'clear', 'count', 'ensureIndex', 'removeWhere', 'insert'].forEach(method => {
         wrap[method] = function () {
-            return rpc(dbRequest).call(null, collectionName, method, Array.prototype.slice.call(arguments));
+            var isRead = ['insert', 'removeWhere', 'clear'].indexOf(method) < 0;
+            return rpc(isRead ? dbRequest : whole(dbRequest)).call(null, collectionName, method, Array.prototype.slice.call(arguments));
         };
     });
     wrap.update = function (query, update, params) {
-        return rpc(dbUpdate).call(null, collectionName, query, update, params);
+        return rpc(whole(dbUpdate)).call(null, collectionName, query, update, params);
     };
     wrap.bulk = function (bulk) {
-        return rpc(dbBulk).call(null, collectionName, bulk);
+        return rpc(whole(dbBulk)).call(null, collectionName, bulk);
     };
     wrap.findEx = function (query, opts) {
         return rpc(dbFindEx).call(null, collectionName, query, opts);

@@ -191,8 +191,9 @@ fn put_code(world: &mut World, doc: &Obj) -> Result<Obj, String> {
     if let Some(branch) = doc.get("branch").and_then(Val::as_str) {
         u.code_branch = branch.to_string();
     }
-    // Writing the same code again restarts nothing.
-    if *u.code_modules != modules {
+    // The same code with a new timestamp starts the bot afresh, as on the official server.
+    let is_touched = doc.get("timestamp").and_then(Val::as_f64).is_some_and(|t| t != u.code_timestamp as f64);
+    if is_touched || *u.code_modules != modules {
         u.set_code(modules, now);
     }
     let mut stored = doc.clone();
@@ -305,12 +306,18 @@ impl ObjectWrites<'_> {
         Some((i, old))
     }
 
-    fn put(&mut self, at: Option<usize>, seq: u64, obj: Obj) -> Result<(), String> {
+    /// The id and the room of an object that can be stored.
+    fn place_of(&self, obj: &Obj) -> Result<(String, String), String> {
         let id = obj.get("_id").and_then(Val::as_str).ok_or("an object needs an _id")?.to_string();
         let room = obj.get("room").and_then(Val::as_str).ok_or("an object needs a room")?.to_string();
         if self.world.meta.index_of(&room).is_none() {
             return Err(format!("there is no room {room}"));
         }
+        Ok((id, room))
+    }
+
+    fn put(&mut self, at: Option<usize>, seq: u64, obj: Obj) -> Result<(), String> {
+        let (id, room) = self.place_of(&obj)?;
         if matches!(obj.get("interRoom"), Some(Val::Obj(_))) {
             self.world.index.movers.push(id.clone());
         }
@@ -422,6 +429,11 @@ pub fn write(world: &mut World, collection: &str, writes: Vec<Write>) -> Result<
                     objects.put(None, seq, doc)
                 }
                 Write::Replace(id, doc) => {
+                    // An object that cannot be stored must not cost the one that is there.
+                    if let Err(e) = objects.place_of(&doc) {
+                        result = Err(e);
+                        break;
+                    }
                     let Some((at, old)) = objects.take(&id) else { continue };
                     let stays = old.get("room").and_then(Val::as_str) == doc.get("room").and_then(Val::as_str);
                     objects.put(stays.then_some(at), old.seq, doc)
