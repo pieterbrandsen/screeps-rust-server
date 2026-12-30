@@ -149,6 +149,21 @@ pub fn install_signal_handlers() {
     }
 }
 
+/// Makes requests for more memory than this fail in this process. Only on Linux.
+pub fn limit_own_memory(bytes: u64) {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    unsafe {
+        extern "C" {
+            fn setrlimit(resource: i32, limits: *const [u64; 2]) -> i32;
+        }
+        // Counts memory that can be written, not the large empty ranges that V8 only reserves.
+        const RLIMIT_DATA: i32 = 2;
+        setrlimit(RLIMIT_DATA, &[bytes, bytes]);
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    let _ = bytes;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,13 +3,12 @@
 //! Room & global tick processor (P3 parallel active rooms, P4 serial install/IDs/seq, P5 global).
 
 pub mod combat;
-pub mod creep_intents;
 pub mod global;
 pub mod hot_room;
 pub mod market;
 pub mod movement;
+pub mod room_orders;
 pub mod room_tick;
-pub mod structure_tick;
 pub mod structures;
 
 use crate::doc::DocRef;

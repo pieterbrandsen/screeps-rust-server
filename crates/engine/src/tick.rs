@@ -6,10 +6,13 @@
 
 use crate::doc::{Doc, DocRef, Val};
 use crate::hooks::{EngineHooks, ProcessorHooks};
+use crate::processor::room_orders::PlayerOrders;
 use crate::processor::room_tick::{process_room_m1, RoomIntents};
 use crate::runner::{make, RunJob, RunOutput};
-use crate::world::{Command, RoomSnapshot, World, WorldView};
+use crate::system::sanitize_intent;
+use crate::world::{vision_owner, Command, RoomSnapshot, World, WorldView};
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use util::pool::Pool;
@@ -112,16 +115,34 @@ impl TickEngine {
         let jobs_run = jobs.len();
         let w_ref: &World = world;
         let outputs: Vec<RunOutput> = if jobs.len() <= 1 {
-            jobs.iter().map(|job| run_job(w_ref, job)).collect()
+            jobs.iter()
+                .map(|job| {
+                    let run = AssertUnwindSafe(|| run_job(w_ref, job));
+                    catch_unwind(run).unwrap_or_else(|_| RunOutput {
+                        user_id: job.user_id.clone(),
+                        total_error: true,
+                        ..Default::default()
+                    })
+                })
+                .collect()
         } else {
-            self.pool
-                .map_dyn(jobs.len(), |i| run_job(w_ref, &jobs[i]))
+            self.pool.map_dyn(jobs.len(), |i| {
+                // The pool waits forever for a worker that panicked.
+                let run = AssertUnwindSafe(|| run_job(w_ref, &jobs[i]));
+                catch_unwind(run).unwrap_or_else(|_| RunOutput {
+                    user_id: jobs[i].user_id.clone(),
+                    total_error: true,
+                    ..Default::default()
+                })
+            })
         };
         let p1_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p1);
 
         // P2: Serial save, billing, and intent routing.
         let t_p2 = util::sys::thread_cpu_time_ns();
         let mut room_intents: HashMap<String, RoomIntents> = HashMap::new();
+        let mut room_orders: HashMap<String, Vec<(String, PlayerOrders)>> = HashMap::new();
+        let custom_intents = HashMap::new();
         let mut global_intents: Vec<(String, crate::intents::UserIntents)> = Vec::new();
         for out in &outputs {
             make::save_run(world, out);
@@ -131,9 +152,21 @@ impl TickEngine {
             if !out.intents.global.is_empty() {
                 global_intents.push((out.user_id.clone(), out.intents.clone()));
             }
-            // Route object intents to their owning room.
+            // Route object intents to their owning room. A player's code can hand in any order it
+            // likes, so an order for another player's object is dropped here.
+            let mut owners: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
             for (obj_id, obj_map) in &out.intents.objects {
                 if let Some(room_name) = world.index.object_room.get(obj_id) {
+                    let room_owners = owners.entry(room_name.as_str()).or_insert_with(|| {
+                        let objects = world.rooms.get(room_name).map_or(&[][..], |s| &s.objects);
+                        objects
+                            .iter()
+                            .filter_map(|d| Some((d.id()?, d.get("user").and_then(Val::as_str)?)))
+                            .collect()
+                    });
+                    if room_owners.get(obj_id.as_str()).is_some_and(|owner| *owner != out.user_id) {
+                        continue;
+                    }
                     let entry = room_intents
                         .entry(room_name.clone())
                         .or_default()
@@ -147,16 +180,28 @@ impl TickEngine {
                     }
                 }
             }
-            // Route room-level intents.
-            for (room_name, r_map) in &out.intents.rooms {
-                let entry = room_intents
+            // Route room-level orders, each with the player who gave it.
+            for (room_name, by_name) in &out.intents.rooms {
+                if world.meta.index_of(room_name).is_none() {
+                    continue;
+                }
+                let mut orders: PlayerOrders = by_name
+                    .iter()
+                    .map(|(name, list)| {
+                        let clean = list.iter().map(|o| sanitize_intent(name, o, &custom_intents)).collect();
+                        (name.clone(), clean)
+                    })
+                    .collect();
+                world.flags.apply(&out.user_id, room_name, &orders);
+                orders.retain(|name, _| name != "createFlag" && name != "removeFlag");
+                // A room without objects can hold flags, but P3 has no snapshot of it to process.
+                if orders.is_empty() || !world.rooms.contains_key(room_name) {
+                    continue;
+                }
+                room_orders
                     .entry(room_name.clone())
                     .or_default()
-                    .entry("room".to_string())
-                    .or_default();
-                for (k, v) in r_map {
-                    entry.insert(k.clone(), v.clone());
-                }
+                    .push((out.user_id.clone(), orders));
                 if let Some(ridx) = world.meta.index_of(room_name) {
                     world.active.insert(ridx);
                 }
@@ -207,6 +252,7 @@ impl TickEngine {
         let terrain_ref = &world.terrain;
         let intents_ref = &room_intents;
         let hooks_ref = &self.processor_hooks;
+        let orders_ref = &room_orders;
         let empty_intents = RoomIntents::new();
 
         let run_p3_room = |rname: &String| {
@@ -218,6 +264,7 @@ impl TickEngine {
                 snap,
                 terrain,
                 r_intents,
+                orders_ref.get(rname).map_or(&[], Vec::as_slice),
                 &mut gcl_delta,
                 game_time,
                 hooks_ref,
@@ -262,7 +309,7 @@ impl TickEngine {
                 if ins.data.get("room").is_none() {
                     ins.data.set(crate::atom!("room"), Val::str(room_name.as_str()));
                 }
-                if let Some(u) = ins.data.get("user").and_then(Val::as_str) {
+                if let Some(u) = vision_owner(&ins.data) {
                     new_presence.push((u.to_string(), room_name.clone()));
                 }
                 world
@@ -498,7 +545,7 @@ mod tests {
 
         // Register a player and claim controller + place spawn.
         let mut user = UserState::new("u1".into(), "alice".into(), 20, world.policy.vclock.now_ms());
-        user.code_modules.insert("main".into(), "// starter".into());
+        Arc::make_mut(&mut user.code_modules).insert("main".into(), "// starter".into());
         world.users.insert("u1".into(), user);
         world.index.presence.entry("u1".into()).or_default().insert(home.clone());
 
@@ -747,7 +794,7 @@ mod tests {
         world.terrain = Arc::new(terrain);
 
         let mut user = UserState::new("u1".into(), "alice".into(), 20, world.policy.vclock.now_ms());
-        user.code_modules.insert("main".into(), "// test".into());
+        Arc::make_mut(&mut user.code_modules).insert("main".into(), "// test".into());
         world.users.insert("u1".into(), user);
         world.index.presence.entry("u1".into()).or_default().insert(room.clone());
 

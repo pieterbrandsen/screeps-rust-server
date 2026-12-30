@@ -4,6 +4,10 @@
 
 pub mod cli_js;
 pub mod doc_reuse;
+#[cfg(feature = "v8-runtime")]
+pub mod bot_process;
+#[cfg(feature = "v8-runtime")]
+pub mod js_host;
 pub mod native_starter;
 pub mod sched;
 pub mod server_isolate;
@@ -13,7 +17,10 @@ pub mod v8_host;
 use engine::intents::UserIntents;
 use engine::runner::{RunJob, RunOutput};
 use engine::world::{RoomSnapshot, RoomTerrain, World};
+use engine::doc::{Atom, Obj, Val};
+use engine::system::{intent_schema, sanitize_intent};
 use std::sync::Arc;
+use util::json::Json;
 
 /// Per-account execution mode isolated behind `BotRunner`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,7 +334,9 @@ impl<'a> IntentEmitter<'a> {
             .rooms
             .entry(room.to_string())
             .or_default()
-            .insert("createConstructionSite".to_string(), o);
+            .entry("createConstructionSite".to_string())
+            .or_default()
+            .push(o);
     }
 }
 
@@ -372,6 +381,56 @@ impl<B: NativeBot> BotRunner for NativeBotRunner<B> {
     }
 }
 
+/// Reads the orders a JS bot gave this tick, as `__krebs_run_tick` returns them.
+pub fn read_intents(result: &Json) -> UserIntents {
+    let mut intents = UserIntents::new();
+    let no_custom_orders = Default::default();
+    for (id, by_name) in result.get("intents").and_then(|v| v.as_obj()).into_iter().flatten() {
+        let Some(by_name) = by_name.as_obj() else { continue };
+        for (name, payload) in by_name {
+            if id == "global" {
+                continue;
+            }
+            if id != "room" {
+                if let Some(order) = known_fields(name, payload) {
+                    let order = sanitize_intent(name, &order, &no_custom_orders);
+                    intents.objects.entry(id.clone()).or_default().insert(name.clone(), order);
+                }
+                continue;
+            }
+            for item in payload.as_arr().into_iter().flatten() {
+                let room = item.get("roomName").and_then(|v| v.as_str());
+                if let (Some(room), Some(order)) = (room, known_fields(name, item)) {
+                    let orders = intents.rooms.entry(room.to_string()).or_default();
+                    orders.entry(name.clone()).or_default().push(order);
+                }
+            }
+        }
+    }
+    intents
+}
+
+/// The fields an order of this name has, or nothing when there is no such order. Players write
+/// the rest, and every field name that becomes an `Atom` stays in memory for good.
+fn known_fields(name: &str, payload: &Json) -> Option<Obj> {
+    let fields = intent_schema(name)?;
+    payload.as_obj()?;
+    let plain = |v: &Json| match v {
+        Json::Obj(_) | Json::Arr(_) => Val::str("[object Object]"),
+        other => Val::from_json(other),
+    };
+    let mut order = Obj::new();
+    for (field, _) in fields {
+        let value = match payload.get(field) {
+            Some(Json::Arr(items)) => Val::Arr(items.iter().map(plain).collect()),
+            Some(other) => plain(other),
+            None => continue,
+        };
+        order.set(Atom::new(field), value);
+    }
+    Some(order)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,7 +460,7 @@ mod tests {
         let view = BotView::new(&world, "u1");
         assert_eq!(view.my_creeps_in("W0N0").count(), 1);
         assert_eq!(view.hostile_creeps_in("W0N0").count(), 1);
-        assert_eq!(view.my_creeps_in("W9N9").count(), 0); // not visible
+        assert_eq!(view.my_creeps_in("W9N9").count(), 0);
 
         let mut intents = UserIntents::default();
         let mut em = IntentEmitter::new(&mut intents);
@@ -409,5 +468,26 @@ mod tests {
         em.create_creep("sp1", "Harvester1", &["work", "carry", "move"]);
         assert_eq!(intents.objects["c1"]["move"].get("direction").and_then(Val::as_f64), Some(3.0));
         assert!(intents.objects["sp1"].contains_key("createCreep"));
+    }
+
+    #[test]
+    fn a_room_order_given_twice_in_one_tick_is_kept_twice() {
+        let result = util::json::parse(
+            r#"{"intents":{"room":{"createConstructionSite":[
+                {"roomName":"E1N1","x":10,"y":10},{"roomName":"E1N1","x":11,"y":10},
+                {"roomName":"E2N1","x":12,"y":10}]},"c1":{"move":{"direction":3}}}}"#,
+        )
+        .unwrap();
+        let intents = read_intents(&result);
+        let sites = |room: &str| -> Vec<f64> {
+            intents.rooms[room]["createConstructionSite"]
+                .iter()
+                .map(|o| o.get("x").and_then(Val::as_f64).unwrap())
+                .collect()
+        };
+        assert_eq!(sites("E1N1"), [10.0, 11.0]);
+        assert_eq!(sites("E2N1"), [12.0]);
+        assert_eq!(intents.objects["c1"]["move"].get("direction").and_then(Val::as_f64), Some(3.0));
+        assert_eq!(intents.billable_count(), 4);
     }
 }

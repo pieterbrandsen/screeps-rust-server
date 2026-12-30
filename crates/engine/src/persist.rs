@@ -136,19 +136,16 @@ pub fn save_checkpoint(world: &World, dir: &Path) -> io::Result<()> {
         usrs.push_str(r#","memory":"#);
         json::write_json_string(&mut usrs, &u.memory.to_utf8_lossy());
         usrs.push_str(r#","code":"#);
-        usrs.push('{');
-        for (ci, (mname, src)) in u.code_modules.iter().enumerate() {
-            if ci > 0 {
-                usrs.push(',');
-            }
-            json::write_json_string(&mut usrs, mname);
-            usrs.push(':');
-            json::write_json_string(&mut usrs, src);
-        }
-        usrs.push_str("}}");
+        crate::runner::write_modules_json(&u.code_modules, &mut usrs);
+        usrs.push('}');
     }
     usrs.push(']');
     write_framed_section(&mut out, b"USRS", usrs.as_bytes());
+
+    // Section 5: FLAG (player flags as official `rooms.flags` records)
+    let mut flags = String::new();
+    world.flags.write_all_json(&mut flags);
+    write_framed_section(&mut out, b"FLAG", flags.as_bytes());
 
     let final_path = dir.join("world.bin");
     let prev_path = dir.join("world.bin.prev");
@@ -258,7 +255,7 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
                                                 world.ids.reserve_imported(parsed_id);
                                             }
                                         }
-                                        if let Some(u) = obj.get("user").and_then(Val::as_str) {
+                                        if let Some(u) = crate::world::vision_owner(&obj) {
                                             world.index.presence.entry(u.to_string()).or_default().insert(rname.clone());
                                         }
                                         docs.push(Doc::new(seq, obj));
@@ -287,15 +284,20 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
                         if let Some(mem) = uv.get("memory").and_then(|v| v.as_str()) {
                             u.memory = JsStr::from_utf8(mem);
                         }
-                        if let Some(code_obj) = uv.get("code").and_then(|v| v.as_obj()) {
-                            for (mname, msrc) in code_obj {
-                                if let Some(src) = msrc.as_str() {
-                                    u.code_modules.insert(mname.clone(), src.to_string());
-                                }
-                            }
+                        if let Some(code) = uv.get("code") {
+                            u.code_modules = Arc::new(crate::runner::read_modules_json(code));
                         }
                         world.users.insert(id, u);
                     }
+                }
+            }
+            b"FLAG" => {
+                let s = std::str::from_utf8(&payload)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad FLAG utf8"))?;
+                let j = json::parse(s)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                if let Some(records) = j.as_arr() {
+                    world.flags.import_records(records);
                 }
             }
             _ => {}
