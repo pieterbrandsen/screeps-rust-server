@@ -5,6 +5,7 @@
 //! ECMAScript number formatting, and lone-surrogate-safe string escaping.
 
 use crate::num::format_json_number;
+use std::collections::HashMap;
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -276,6 +277,8 @@ impl<'a> Parser<'a> {
     fn parse_object(&mut self, depth: usize) -> Result<Json, ParseError> {
         self.pos += 1; // '{'
         let mut entries: Vec<(String, Json)> = Vec::new();
+        // Where each key is, kept once a search through all of them would get slow.
+        let mut places: HashMap<String, usize> = HashMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -294,9 +297,20 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             self.skip_ws();
             let val = self.parse_value(depth)?;
-            if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == &key) {
-                *existing = val;
+            let known = if entries.len() < 16 {
+                entries.iter().position(|(k, _)| k == &key)
             } else {
+                if places.is_empty() {
+                    places = entries.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
+                }
+                places.get(&key).copied()
+            };
+            if let Some(i) = known {
+                entries[i].1 = val;
+            } else {
+                if !places.is_empty() {
+                    places.insert(key.clone(), entries.len());
+                }
                 entries.push((key, val));
             }
             self.skip_ws();
@@ -504,5 +518,19 @@ mod tests {
         assert!(parse("01").is_err());
         assert!(parse("\"unterminated").is_err());
         assert!(parse("true false").is_err());
+    }
+
+    #[test]
+    fn an_object_with_very_many_keys_is_read_quickly_and_the_last_value_wins() {
+        let mut text = String::from("{");
+        for i in 0..200_000 {
+            text.push_str(&format!("\"{i}\":0,"));
+        }
+        text.push_str("\"7\":1,\"199999\":2}");
+        let started = std::time::Instant::now();
+        let Json::Obj(entries) = parse(&text).unwrap() else { panic!() };
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        assert_eq!(entries.len(), 200_000);
+        assert_eq!((&entries[7].1, &entries[199_999].1), (&Json::Num(1.0), &Json::Num(2.0)));
     }
 }

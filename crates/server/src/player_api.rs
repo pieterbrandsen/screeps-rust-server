@@ -15,6 +15,8 @@ use util::json::{self, Json};
 
 /// The official limit on a player's code.
 const CODE_LIMIT_BYTES: usize = 5 * 1024 * 1024;
+/// Clients send a login and short channel names, nothing longer.
+const SOCKET_FRAME_LIMIT: usize = 4096;
 const PASSWORD_ROUNDS: u32 = 4096;
 
 /// The real time. The world has a clock of its own that runs with the ticks, and a login must not
@@ -277,6 +279,9 @@ pub fn socket_line(state: &mut AppState, sub_id: u64, line: &str) {
 
 /// The lines in one text frame: SockJS clients send a JSON list of them, others the bare line.
 pub fn socket_lines(frame: &str) -> Vec<String> {
+    if frame.len() > SOCKET_FRAME_LIMIT {
+        return Vec::new();
+    }
     match json::parse(frame) {
         Ok(Json::Arr(items)) => items.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
         Ok(Json::Str(line)) => vec![line],

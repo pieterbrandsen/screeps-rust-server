@@ -5,18 +5,20 @@
 //! that run at once is still the size of that pool. Players are strangers to each other and to
 //! the server: a bot that loops forever, fills its heap or crashes costs only its own tick.
 
-use crate::v8_host::{build_runtime_data_json, init_v8, BotStart, V8BotRunner, V8TickStats, WorldFacts};
+use crate::v8_host::{build_runtime_data_json, init_v8, BotStart, StopHandle, V8BotRunner, V8TickStats, WorldFacts};
 use engine::intents::UserIntents;
 use engine::runner::{CodeModules, RunJob, RunOutput};
 use engine::world::World;
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use util::jsstr::JsStr;
 
 /// A bot that starts compiles all its code first, which takes seconds for the largest ones.
 const FIRST_RUN: Duration = Duration::from_secs(10);
+/// How many ticks apart one player may have such a start.
+const LONG_START_EVERY: u64 = 100;
 /// How long a stopped bot may take to come to a halt before the tick goes on without it.
 const STOP_GRACE: Duration = Duration::from_secs(1);
 /// The most a tick may cost, as `Game.cpu.tickLimit` says.
@@ -40,7 +42,7 @@ struct Bot {
     facts: Arc<WorldFacts>,
     ticks: Sender<String>,
     replies: Receiver<Reply>,
-    stop: v8::IsolateHandle,
+    stop: StopHandle,
     first_run: bool,
     /// It did not halt when told to; its late reply still has to be thrown away.
     stuck: bool,
@@ -64,9 +66,15 @@ struct Place {
     crashes: u32,
     /// The bot stays off until this tick.
     rests_until: u64,
+    /// From this tick on a start may take long again, however often the code is replaced.
+    long_start_from: u64,
 }
 
 impl Place {
+    fn replace_code(&mut self, timestamp: u64) {
+        *self = Place { code_timestamp: timestamp, long_start_from: self.long_start_from, ..Default::default() };
+    }
+
     /// Lets go of a crashed bot. Starting it takes far more time than a tick, so a bot that keeps
     /// crashing waits longer each time: 10 ticks, 20, 40, up to 1,280.
     fn crashed(&mut self, game_time: u64) {
@@ -102,11 +110,22 @@ impl JsHost {
         let mut place = slot.lock().unwrap();
         let place = &mut *place;
         let facts = self.facts_of(world);
-        if place.code_timestamp != job.code.timestamp {
-            *place = Place { code_timestamp: job.code.timestamp, ..Default::default() };
+        // First of all, because new code may not start while the old still uses a processor.
+        if let Some(bot) = place.bot.as_mut().filter(|b| b.stuck) {
+            match bot.replies.try_recv() {
+                Ok(_) => bot.stuck = false,
+                Err(TryRecvError::Disconnected) => place.crashed(job.game_time),
+                Err(TryRecvError::Empty) => {
+                    out.timed_out = true;
+                    out.cpu_used_clean_ms = TICK_LIMIT_MS as f64;
+                    out.console_error = Some("The script is still busy with an earlier tick".into());
+                    return out;
+                }
+            }
         }
-        if place.bot.as_ref().is_some_and(|b| !Arc::ptr_eq(&b.facts, &facts)) {
-            *place = Place { code_timestamp: job.code.timestamp, ..Default::default() };
+        let other_world = place.bot.as_ref().is_some_and(|b| !Arc::ptr_eq(&b.facts, &facts));
+        if other_world || place.code_timestamp != job.code.timestamp {
+            place.replace_code(job.code.timestamp);
         }
         if job.game_time < place.rests_until {
             return out;
@@ -122,22 +141,17 @@ impl JsHost {
                 }
             },
         };
-        if bot.stuck {
-            if bot.replies.try_recv().is_err() {
-                out.timed_out = true;
-                out.console_error = Some("The script is still busy with an earlier tick".into());
-                return out;
-            }
-            bot.stuck = false;
+        let mut limit = self.tick_timeout(job);
+        if std::mem::take(&mut bot.first_run) && job.game_time >= place.long_start_from {
+            place.long_start_from = job.game_time + LONG_START_EVERY;
+            limit = FIRST_RUN;
         }
-
-        let limit = if std::mem::take(&mut bot.first_run) { FIRST_RUN } else { self.tick_timeout(job) };
         let sent = bot.ticks.send(build_runtime_data_json(world, &job.user_id)).is_ok();
         let mut late = false;
         let mut reply = if sent { bot.replies.recv_timeout(limit) } else { Err(RecvTimeoutError::Disconnected) };
         if matches!(reply, Err(RecvTimeoutError::Timeout)) {
             late = true;
-            bot.stop.terminate_execution();
+            bot.stop.stop();
             reply = bot.replies.recv_timeout(STOP_GRACE);
         }
         match reply {
@@ -149,10 +163,10 @@ impl JsHost {
                         "Script used more than {} MB of memory and was restarted",
                         self.config.heap_limit_mb
                     ));
-                } else if stats.terminated {
+                } else if late || stats.terminated {
+                    late = true;
                     out.console_error = Some("Script execution timed out: CPU time limit reached".into());
                 } else {
-                    late = false;
                     out.console_error = stats.error.map(|e| e.chars().take(ERROR_CHARS).collect());
                     out.intents = intents;
                     out.memory = stats.memory;
@@ -161,7 +175,7 @@ impl JsHost {
                     out.inter_shard_memory = shared.as_deref().map(JsStr::from_utf8);
                 }
                 out.console_log = stats.logs;
-                out.cpu_used_clean_ms = (stats.ns_loop / 1e6).max(0.0);
+                out.cpu_used_clean_ms = (stats.ns_billed / 1e6).min(TICK_LIMIT_MS as f64);
             }
             Err(RecvTimeoutError::Timeout) => {
                 bot.stuck = true;
@@ -234,7 +248,7 @@ impl JsHost {
 /// The life of one bot's thread. It ends when the host lets go of the bot.
 fn run_bot(
     order: StartOrder,
-    ready: Sender<Result<v8::IsolateHandle, String>>,
+    ready: Sender<Result<StopHandle, String>>,
     ticks: Receiver<String>,
     replies: Sender<Reply>,
 ) {

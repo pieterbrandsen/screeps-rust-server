@@ -109,6 +109,10 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
     }
 
     for (owner, modules) in code {
+        // The database cannot hold these signs in a name.
+        let real_name = |n: String| n.replace("$DOT$", ".").replace("$SLASH$", "/").replace("$BACKSLASH$", "\\");
+        let modules: std::collections::HashMap<_, _> =
+            modules.into_iter().map(|(name, module)| (real_name(name), module)).collect();
         if let Some(user) = world.users.get_mut(&owner) {
             user.code_modules = Arc::new(modules);
         }

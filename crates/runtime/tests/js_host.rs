@@ -189,11 +189,113 @@ fn a_bot_that_replaces_the_games_functions_harms_only_itself() {
         JSON.stringify = () => '[';
         Array.prototype.push = Array.prototype.map = () => { throw 1; };
         String = undefined;
+        let sum = 0;
+        for (let i = 0; i < 3e7; i++) sum += Math.sqrt(i);
+        globalThis.sum = sum;
     };";
     let mut g = Game::new(&[("alice", COUNTER), ("eve", code)]);
     for n in 1..=3 {
-        assert_eq!(lines(&g.tick()["alice"]), [format!("n {n}")]);
+        let outs = g.tick();
+        assert_eq!(lines(&outs["alice"]), [format!("n {n}")]);
+        let eve = &outs["eve"];
+        // After the first tick its own changes keep the game from starting, so it does no work.
+        assert!(if n == 1 { eve.billed_cpu() >= 5 } else { eve.console_error.is_some() }, "{n}: {} {:?}", eve.billed_cpu(), eve.console_error);
     }
+}
+
+#[test]
+fn the_servers_own_functions_are_out_of_reach() {
+    let code = "module.exports.loop = () => console.log(Object.getOwnPropertyNames(globalThis).filter(k => k.startsWith('__krebs')).sort());";
+    let mut g = Game::new(&[("eve", code)]);
+    let names = "__krebs_consts_installed,__krebs_fast_js,__krebs_set_remote_intershard,__krebs_skip_visuals,__krebs_world_size";
+    assert_eq!(lines(&g.tick()["eve"]), [names]);
+}
+
+#[test]
+fn work_in_a_promise_is_billed_and_can_be_stopped() {
+    let mut g = Game::new(&[("eve", "let n = 0; module.exports.loop = () => { if (n++) Promise.resolve().then(() => { while (true) {} }); };")]);
+    g.tick();
+    let out = g.tick().remove("eve").unwrap();
+    assert!(out.timed_out);
+    assert_eq!(out.billed_cpu(), 500);
+}
+
+#[test]
+fn a_huge_result_is_refused() {
+    let code = "Object.prototype.toJSON = function () { return this.intents ? { intents: {}, pad: 'x'.repeat(2e7) } : this; }; module.exports.loop = () => {};";
+    let mut g = Game::new(&[("alice", COUNTER), ("eve", code)]);
+    let outs = g.tick();
+    assert!(outs["eve"].console_error.as_ref().unwrap().contains("too large"), "{:?}", outs["eve"].console_error);
+    assert_eq!(lines(&outs["alice"]), ["n 1"]);
+}
+
+#[test]
+fn one_enormous_request_for_memory_ends_only_that_bot() {
+    for grab in [
+        "const a = []; for (;;) a.push(1.5);",
+        "new Array(3e7).fill(0).map(x => [x]);",
+        "JSON.stringify('x'.repeat(5e8));",
+        "let s = 'ab'; for (;;) { s += s; s.charCodeAt(0); [...s]; }",
+        "const m = new Map(); for (let i = 0; ; i++) m.set(i, i);",
+    ] {
+        let mut g = Game::new(&[("alice", COUNTER), ("eve", &format!("module.exports.loop = () => {{ {grab} }};"))]);
+        let outs = g.tick();
+        assert!(outs["eve"].console_error.is_some(), "{grab}");
+        assert_eq!(lines(&outs["alice"]), ["n 1"]);
+        assert_eq!(lines(&g.tick()["alice"]), ["n 2"]);
+    }
+}
+
+#[test]
+fn a_heavy_path_search_can_be_stopped() {
+    let code = "let n = 0; module.exports.loop = () => { if (!n++) return;
+        const goals = new Array(300000).fill({ pos: new RoomPosition(1, 1, 'E9N9'), range: 0 });
+        PathFinder.search(Game.spawns.Home.pos, goals, { maxOps: 1e9, maxRooms: 64 }); };";
+    let mut g = Game::new(&[("eve", code)]);
+    g.tick();
+    let started = Instant::now();
+    let out = g.tick().remove("eve").unwrap();
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    if out.timed_out {
+        assert!(!g.tick()["eve"].console_error.as_ref().is_some_and(|e| e.contains("still busy")));
+    }
+}
+
+#[test]
+fn uploading_again_and_again_gives_no_extra_time() {
+    let mut g = Game::new(&[("eve", "while (true) {}")]);
+    g.tick();
+    g.set_code("eve", "while (true) {} // again");
+    let started = Instant::now();
+    assert!(g.tick()["eve"].timed_out);
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_bot_sees_who_owns_what_is_in_its_room() {
+    let code = "module.exports.loop = () => console.log(Game.rooms.E1N1.find(FIND_HOSTILE_CREEPS).map(c => c.owner.username).sort());";
+    let mut g = Game::new(&[("alice", code), ("bob", "")]);
+    g.world.users.get_mut("bob").unwrap().username = "Bobby".into();
+    let mut docs = g.world.rooms["E1N1"].objects.clone();
+    for (i, user) in ["bob", "2"].iter().enumerate() {
+        docs.push(Doc::new(90 + i as u64, obj(&format!(
+            r#"{{"_id":"c{i}","type":"creep","name":"c{i}","user":"{user}","room":"E1N1","x":{},"y":9,"hits":100,"hitsMax":100,"body":[{{"type":"move","hits":100}}],"store":{{}},"storeCapacity":0,"fatigue":0,"spawning":false,"ageTime":90000}}"#,
+            10 + i
+        ))));
+    }
+    g.world.rooms.insert("E1N1".into(), Arc::new(RoomSnapshot::new("E1N1".into(), docs)));
+    let out = g.tick().remove("alice").unwrap();
+    assert_eq!((lines(&out), out.console_error.clone()), (vec!["Bobby,Invader"], None));
+}
+
+#[test]
+fn a_market_order_reaches_the_market() {
+    let code = "module.exports.loop = () => console.log(Game.market.createOrder({ type: ORDER_BUY, resourceType: PIXEL, price: 1, totalAmount: 10 }));";
+    let mut g = Game::new(&[("alice", code)]);
+    g.world.users.get_mut("alice").unwrap().money = 1e6;
+    let out = g.tick().remove("alice").unwrap();
+    assert_eq!(lines(&out), ["0"]);
+    assert_eq!(g.world.market.orders.len(), 1);
 }
 
 #[test]

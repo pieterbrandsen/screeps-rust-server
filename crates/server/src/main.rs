@@ -1316,8 +1316,9 @@ fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<AppState>>) {
                     let _ = ws::write_frame(&mut stream, 0x0a, &p);
                 }
                 WsFrame::Text(t) => {
+                    let lines = player_api::socket_lines(&t);
                     let mut g = state.lock().unwrap();
-                    for line in player_api::socket_lines(&t) {
+                    for line in lines {
                         player_api::socket_line(&mut g, sub_id, &line);
                     }
                 }

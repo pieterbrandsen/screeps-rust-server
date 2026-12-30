@@ -12,6 +12,7 @@ use crate::runner::{make, RunJob, RunOutput};
 use crate::system::sanitize_intent;
 use crate::world::{vision_owner, Command, RoomSnapshot, World, WorldView};
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use util::pool::Pool;
@@ -113,7 +114,15 @@ impl TickEngine {
         let w_ref: &World = world;
         let outputs: Vec<RunOutput> = self
             .pool
-            .map_dyn(jobs.len(), |i| run_job(w_ref, &jobs[i]));
+            .map_dyn(jobs.len(), |i| {
+                // The pool waits forever for a worker that panicked.
+                let run = AssertUnwindSafe(|| run_job(w_ref, &jobs[i]));
+                catch_unwind(run).unwrap_or_else(|_| RunOutput {
+                    user_id: jobs[i].user_id.clone(),
+                    total_error: true,
+                    ..Default::default()
+                })
+            });
         let p1_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p1);
 
         // P2: Serial save, billing, and intent routing.

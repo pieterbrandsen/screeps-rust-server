@@ -336,7 +336,7 @@ fn code_comes_with_an_imported_world() {
     let db = r#"{"collections":[
         {"name":"users.code","data":[
             {"user":"u1","branch":"old","activeWorld":false,"modules":{"main":"old"}},
-            {"user":"u1","branch":"default","activeWorld":true,"modules":{"main":"new","lib":{"binary":"AAE="}}}]},
+            {"user":"u1","branch":"default","activeWorld":true,"modules":{"main":"new","lib$SLASH$a$DOT$b":{"binary":"AAE="}}}]},
         {"name":"users","data":[{"_id":"u1","username":"alice","cpu":20}]}]}"#;
     let path = std::env::temp_dir().join(format!("krebs-code-{}.json", std::process::id()));
     std::fs::write(&path, db).unwrap();
@@ -344,7 +344,7 @@ fn code_comes_with_an_imported_world() {
     let _ = std::fs::remove_file(&path);
     let mut code = String::new();
     engine::runner::write_modules_json(&w.users["u1"].code_modules, &mut code);
-    assert_eq!(code, r#"{"lib":{"binary":"AAE="},"main":"new"}"#);
+    assert_eq!(code, r#"{"lib/a.b":{"binary":"AAE="},"main":"new"}"#);
 }
 
 const SPAWN: &str = r#"{"_id":"s","type":"spawn","name":"Home","user":"owner","room":"E1N1","x":30,"y":30,"hits":5000,"hitsMax":5000,"store":{"energy":300},"storeCapacityResource":{"energy":300}}"#;

@@ -21,7 +21,7 @@ impl Default for V8RuntimeConfig {
             watchdog_poll_us: 500,
             semi_space_mb: 8,
             heap_growing_percent: 100,
-            max_out_message_bytes: 32 * 1024 * 1024,
+            max_out_message_bytes: 8 * 1024 * 1024,
             max_console_bytes: 1024 * 1024,
         }
     }
@@ -32,6 +32,8 @@ pub struct V8TickStats {
     pub ns_parse: f64,
     pub ns_setup: f64,
     pub ns_loop: f64,
+    /// The time the player pays for.
+    pub ns_billed: f64,
     pub ns_mem: f64,
     pub ns_build_input: f64,
     pub ns_extract: f64,
@@ -56,11 +58,12 @@ pub struct V8TickStats {
 mod imp {
     use super::V8TickStats;
     use engine::intents::UserIntents;
+    use engine::doc::Val;
     use engine::runner::CodeModule;
     use engine::world::{RoomStatus, TerrainStore, World};
     use pathfinder::{Goal, MapPos, PathFinder, PfTerrain, RoomCbResult, SearchOptions, WorldPos};
-    use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeSet, HashMap};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -70,6 +73,11 @@ mod imp {
     // Thread-local pathfinder workspace & terrain shared by native callback during a tick.
     thread_local! {
         static TL_PF: RefCell<Option<PathFinder>> = const { RefCell::new(None) };
+        /// How many searches are under way: a room callback may start another one.
+        static TL_PF_DEPTH: Cell<u32> = const { Cell::new(0) };
+        /// Set from outside to end the run of this thread's bot.
+        static TL_STOP: RefCell<Arc<AtomicBool>> = RefCell::default();
+        static TL_LOOP_START: Cell<u64> = const { Cell::new(0) };
         static TL_TERRAIN: RefCell<Arc<PfTerrain>> = RefCell::new(Arc::new(PfTerrain::new()));
     }
 
@@ -108,6 +116,16 @@ mod imp {
     ) {
         let ns = util::sys::thread_cpu_time_ns() as f64;
         rv.set(v8::Number::new(scope, ns).into());
+    }
+
+    /// The bot's own part of the tick begins; what it is billed for counts from here.
+    fn cb_loop_started(_: &mut v8::HandleScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+        TL_LOOP_START.with(|t| t.set(util::sys::thread_cpu_time_ns()));
+    }
+
+    /// Native code has to look for a stop order itself; V8 only does so between its own steps.
+    fn stop_asked() -> bool {
+        TL_STOP.with(|s| s.borrow().load(Ordering::Relaxed))
     }
 
     fn cb_b64_decode(
@@ -167,6 +185,12 @@ mod imp {
         let ox = args.get(0).uint32_value(scope).unwrap_or(0);
         let oy = args.get(1).uint32_value(scope).unwrap_or(0);
         let origin = WorldPos::new(ox, oy);
+        // The path finder counts rooms in one byte; past that a search would never end.
+        let on_map = |p: WorldPos| p.xx < 256 * 50 && p.yy < 256 * 50;
+        if !on_map(origin) || TL_PF_DEPTH.with(Cell::get) >= 8 {
+            rv.set(v8::Integer::new(scope, -1).into());
+            return;
+        }
 
         let mut goals = Vec::new();
         if let Ok(arr) = v8::Local::<v8::Array>::try_from(args.get(2)) {
@@ -175,6 +199,9 @@ mod imp {
             let k_xx = v8::String::new(scope, "xx").unwrap();
             let k_yy = v8::String::new(scope, "yy").unwrap();
             for i in 0..arr.length() {
+                if stop_asked() {
+                    return;
+                }
                 if let Some(gv) = arr.get_index(scope, i) {
                     if let Ok(gobj) = v8::Local::<v8::Object>::try_from(gv) {
                         let range = gobj
@@ -191,10 +218,10 @@ mod imp {
                                     .get(scope, k_yy.into())
                                     .and_then(|v| v.uint32_value(scope))
                                     .unwrap_or(0);
-                                goals.push(Goal {
-                                    pos: WorldPos::new(xx, yy),
-                                    range,
-                                });
+                                let pos = WorldPos::new(xx, yy);
+                                if on_map(pos) {
+                                    goals.push(Goal { pos, range });
+                                }
                             }
                         }
                     }
@@ -224,6 +251,7 @@ mod imp {
         let terrain = TL_TERRAIN.with(|t| t.borrow().clone());
         // Taken out for the search, because a room callback may start a search of its own. A panic
         // must not cross into V8, which would end the whole server.
+        TL_PF_DEPTH.with(|d| d.set(d.get() + 1));
         let search_res = catch_unwind(AssertUnwindSafe(|| {
             let mut pf = TL_PF.with(|cell| cell.borrow_mut().take()).unwrap_or_else(PathFinder::new);
             let found = if let Some(func) = js_cb {
@@ -246,14 +274,15 @@ mod imp {
                     }
                     Ok(RoomCbResult::Default)
                 };
-                pf.search(&terrain, origin, &goals, opts, Some(&mut rust_cb), || false)
+                pf.search(&terrain, origin, &goals, opts, Some(&mut rust_cb), stop_asked)
             } else {
                 let mut none_cb: Option<&mut fn(MapPos) -> Result<RoomCbResult, String>> = None;
-                pf.search(&terrain, origin, &goals, opts, none_cb.take(), || false)
+                pf.search(&terrain, origin, &goals, opts, none_cb.take(), stop_asked)
             };
             TL_PF.with(|cell| *cell.borrow_mut() = Some(pf));
             found
         }));
+        TL_PF_DEPTH.with(|d| d.set(d.get() - 1));
 
         match search_res {
             Ok(Ok(res)) => {
@@ -408,6 +437,9 @@ mod imp {
         }
     }
 
+    /// Making `Game` is not billed. A bot could slip work of its own into it, so that has a limit.
+    const FREE_SETUP_NS: u64 = 100_000_000;
+
     struct HeapGuard {
         isolate: v8::IsolateHandle,
         hit: AtomicBool,
@@ -419,8 +451,9 @@ mod imp {
         let guard = unsafe { &*(data as *const HeapGuard) };
         guard.hit.store(true, Ordering::Release);
         guard.isolate.terminate_execution();
-        // Room for the running script to unwind.
-        current + current / 2
+        // The script stops at its next step, and until then V8 ends the process if it cannot have
+        // what it asks for. One step can ask for more than a gigabyte.
+        current + (3 << 30)
     }
 
     pub struct V8BotRunner {
@@ -432,6 +465,20 @@ mod imp {
         pf_terrain: Arc<PfTerrain>,
         shard_name: String,
         heap_guard: Box<HeapGuard>,
+        stop_asked: Arc<AtomicBool>,
+    }
+
+    /// Ends the current run of a bot, from any thread.
+    pub struct StopHandle {
+        isolate: v8::IsolateHandle,
+        asked: Arc<AtomicBool>,
+    }
+
+    impl StopHandle {
+        pub fn stop(&self) {
+            self.asked.store(true, Ordering::Relaxed);
+            self.isolate.terminate_execution();
+        }
     }
 
     impl V8BotRunner {
@@ -480,6 +527,8 @@ mod imp {
                 let global_tmpl = v8::ObjectTemplate::new(hs);
                 let k_cpu = v8::String::new(hs, "__krebs_cpu_ns").unwrap();
                 global_tmpl.set(k_cpu.into(), v8::FunctionTemplate::new(hs, cb_cpu_ns).into());
+                let k_started = v8::String::new(hs, "__krebs_loop_started").unwrap();
+                global_tmpl.set(k_started.into(), v8::FunctionTemplate::new(hs, cb_loop_started).into());
                 let k_b64 = v8::String::new(hs, "__krebs_b64_decode").unwrap();
                 global_tmpl.set(k_b64.into(), v8::FunctionTemplate::new(hs, cb_b64_decode).into());
                 let k_eval = v8::String::new(hs, "__krebs_eval_code").unwrap();
@@ -557,6 +606,10 @@ mod imp {
                     .ok_or_else(|| tc_err(tc, "load_user"))?;
                 let run_fn = function(tc, "__krebs_run_tick")?;
                 let memory_fn = function(tc, "__krebs_changed_memory")?;
+                for name in ["init_world", "set_code", "load_user", "run_tick", "changed_memory"] {
+                    let key = v8::String::new(tc, &format!("__krebs_{name}")).unwrap();
+                    g.delete(tc, key.into());
+                }
                 (v8::Global::new(tc, ctx), run_fn, memory_fn)
             };
             unsafe { isolate.exit(); }
@@ -569,6 +622,7 @@ mod imp {
                 pf_terrain,
                 shard_name: shard_name.to_string(),
                 heap_guard,
+                stop_asked: Arc::default(),
             })
         }
 
@@ -622,8 +676,8 @@ mod imp {
         }
 
         /// Lets another thread stop a run that takes too long.
-        pub fn stop_handle(&self) -> v8::IsolateHandle {
-            self.isolate.thread_safe_handle()
+        pub fn stop_handle(&self) -> StopHandle {
+            StopHandle { isolate: self.isolate.thread_safe_handle(), asked: self.stop_asked.clone() }
         }
 
         /// Runs one tick on the output of `build_runtime_data_json`.
@@ -633,6 +687,10 @@ mod imp {
             let mut stats = V8TickStats::default();
             // A stop that came just after the previous run ended must not hit this one.
             self.isolate.cancel_terminate_execution();
+            self.stop_asked.store(false, Ordering::Relaxed);
+            TL_STOP.with(|s| *s.borrow_mut() = self.stop_asked.clone());
+            TL_LOOP_START.with(|t| t.set(0));
+            let run_start = util::sys::thread_cpu_time_ns();
 
             unsafe { self.isolate.enter(); }
             let mut intents = UserIntents::new();
@@ -656,8 +714,18 @@ mod imp {
                     break 'run;
                 };
                 let t_ext0 = util::sys::thread_cpu_time_ns();
-                let out_str = ret.to_rust_string_lossy(tc);
+                // Promise callbacks are part of the run: they cost time, and may not end either.
                 tc.perform_microtask_checkpoint();
+                if tc.has_terminated() || tc.is_execution_terminating() || stop_asked() {
+                    stats.terminated = true;
+                    break 'run;
+                }
+                let limit = super::V8RuntimeConfig::default().max_out_message_bytes;
+                let Some(ret) = v8::Local::<v8::String>::try_from(ret).ok().filter(|s| s.length() <= limit) else {
+                    stats.error = Some("The orders and console output of this tick are too large".into());
+                    break 'run;
+                };
+                let out_str = ret.to_rust_string_lossy(tc);
 
                 if let Ok(parsed) = json::parse(&out_str) {
                     stats.ns_parse = parsed.get("nsParse").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -695,6 +763,14 @@ mod imp {
                 stats.ns_extract = (t_ext1 - t_ext0) as f64;
             }
             unsafe { self.isolate.exit(); }
+            // Measured here, because a bot can change every figure that comes out of its own world.
+            let now = util::sys::thread_cpu_time_ns();
+            let total = now.saturating_sub(run_start);
+            let own_part = match TL_LOOP_START.with(Cell::get) {
+                0 => total,
+                start => now.saturating_sub(start),
+            };
+            stats.ns_billed = own_part.max(total.saturating_sub(FREE_SETUP_NS)) as f64;
             if self.heap_guard.hit.load(Ordering::Acquire) {
                 stats.out_of_memory = true;
                 stats.terminated = true;
@@ -748,6 +824,23 @@ mod imp {
         }
         s.push(']');
         s
+    }
+
+    /// The other players whose names the game shows on the objects in these rooms.
+    fn others_in_sight<'a>(world: &'a World, user_id: &str, rooms: &[&String]) -> BTreeSet<&'a str> {
+        let mut ids = BTreeSet::new();
+        for room in rooms {
+            let objects = world.rooms.get(*room).map_or(&[][..], |r| &r.objects);
+            for d in objects {
+                ids.extend(d.get("user").and_then(Val::as_str));
+                for key in ["reservation", "sign", "structure", "creep"] {
+                    let inner = d.get(key).and_then(Val::as_obj);
+                    ids.extend(inner.and_then(|o| o.get("user")).and_then(Val::as_str));
+                }
+            }
+        }
+        ids.remove(user_id);
+        ids
     }
 
     /// The rooms that are not open to everyone, as `Game.map.getRoomStatus` reads them.
@@ -842,7 +935,23 @@ mod imp {
         json::write_json_string(&mut out, user_id);
         out.push_str(r#","username":"#);
         json::write_json_string(&mut out, username);
-        out.push_str(r#"}},"roomHistory":{},"roomStatusData":"#);
+        out.push('}');
+        for id in others_in_sight(world, user_id, &visible) {
+            let name = match (world.users.get(id), id) {
+                (Some(u), _) => u.username.as_str(),
+                (None, "2") => "Invader",
+                (None, "3") => "Source Keeper",
+                (None, id) => id,
+            };
+            out.push(',');
+            json::write_json_string(&mut out, id);
+            out.push_str(r#":{"_id":"#);
+            json::write_json_string(&mut out, id);
+            out.push_str(r#","username":"#);
+            json::write_json_string(&mut out, name);
+            out.push('}');
+        }
+        out.push_str(r#"},"roomHistory":{},"roomStatusData":"#);
         write_room_status_json(world, &mut out);
         out.push('}');
         out
@@ -867,4 +976,4 @@ mod imp {
 }
 
 #[cfg(feature = "v8-runtime")]
-pub use imp::{build_runtime_data_json, init_v8, init_v8_unguarded, BotStart, V8BotRunner, WorldFacts};
+pub use imp::{build_runtime_data_json, init_v8, init_v8_unguarded, BotStart, StopHandle, V8BotRunner, WorldFacts};
