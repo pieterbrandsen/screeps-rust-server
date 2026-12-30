@@ -183,6 +183,8 @@ pub fn main() {
     // Twice the heap, because a bot may go over once to come to a halt, its buffers, and what
     // V8 and the server's own code need.
     util::sys::limit_own_memory(3 * start.heap_limit_bytes as u64 + (1 << 30));
+    // When the computer or the container runs out of memory all the same, a bot goes and not the server.
+    let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     init_v8(1);
     let (ticks, tick_rx) = channel::<String>();
     let (run_tx, runs) = channel::<RawRun>();

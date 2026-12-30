@@ -11,8 +11,8 @@ use engine::runner::{RunJob, RunOutput};
 use engine::world::World;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use util::jsstr::JsStr;
@@ -47,9 +47,21 @@ pub struct JsHostConfig {
 struct Bot {
     facts: Arc<WorldFacts>,
     process: Child,
-    input: ChildStdin,
+    /// Written by a thread, because a process that stops reading would hold up the server.
+    messages: SyncSender<Vec<u8>>,
     answers: Receiver<Vec<u8>>,
     first_run: bool,
+}
+
+impl Bot {
+    /// Sends a message and waits for its answer. Nothing the process does makes this take longer.
+    fn ask(&self, message: Vec<u8>, limit: Duration) -> Result<Vec<u8>, RecvTimeoutError> {
+        // An honest process never speaks first.
+        if self.answers.try_recv().is_ok() || self.messages.try_send(message).is_err() {
+            return Err(RecvTimeoutError::Disconnected);
+        }
+        self.answers.recv_timeout(limit)
+    }
 }
 
 impl Drop for Bot {
@@ -139,17 +151,15 @@ impl JsHost {
         };
 
         let mut limit = self.tick_timeout(job);
-        if std::mem::take(&mut bot.first_run) && job.game_time >= place.long_start_from {
+        let mut hurried = std::mem::take(&mut bot.first_run);
+        if hurried && job.game_time >= place.long_start_from {
             place.long_start_from = job.game_time + LONG_START_EVERY;
             limit = FIRST_RUN;
+            hurried = false;
         }
         let mut message = Parts::default();
         message.number(limit.as_millis() as u64).bytes(build_runtime_data_json(world, &job.user_id).as_bytes());
-        let answer = match write_message(&mut bot.input, &message.0) {
-            Ok(()) => bot.answers.recv_timeout(limit + STOP_GRACE),
-            Err(_) => Err(RecvTimeoutError::Disconnected),
-        };
-        let run = answer.and_then(|a| read_run_message(&a).ok_or(RecvTimeoutError::Disconnected));
+        let run = bot.ask(message.0, limit + STOP_GRACE).and_then(|a| read_run_message(&a).ok_or(RecvTimeoutError::Disconnected));
         match run {
             Ok(run) if run.out_of_memory => {
                 place.crashed(job.game_time);
@@ -171,6 +181,14 @@ impl JsHost {
                 out.inter_shard_memory = shared.as_deref().map(JsStr::from_utf8);
                 out.console_log = stats.logs;
                 out.cpu_used_clean_ms = (stats.ns_billed / 1e6).min(TICK_LIMIT_MS as f64);
+            }
+            Err(RecvTimeoutError::Timeout) if hurried => {
+                // Large code needs the long start, and that is no crash.
+                place.bot = None;
+                place.rests_until = place.long_start_from;
+                let wait = place.long_start_from - job.game_time;
+                out.console_error = Some(format!("The code takes long to start; the next try is in {wait} ticks"));
+                out.timed_out = true;
             }
             Err(RecvTimeoutError::Timeout) => {
                 place.crashed(job.game_time);
@@ -232,11 +250,12 @@ impl JsHost {
             .stderr(Stdio::null())
             .spawn()
             .map_err(failed)?;
-        let input = process.stdin.take().expect("piped");
+        let mut input = process.stdin.take().expect("piped");
         let mut output = process.stdout.take().expect("piped");
-        let (answer_tx, answers) = channel();
+        let (messages, message_rx) = sync_channel::<Vec<u8>>(1);
+        let (answer_tx, answers) = sync_channel(1);
         // From here on every way out ends the process.
-        let mut bot = Bot { facts, process, input, answers, first_run: true };
+        let bot = Bot { facts, process, messages, answers, first_run: true };
         std::thread::Builder::new()
             .name("bot-answers".into())
             .spawn(move || {
@@ -247,9 +266,12 @@ impl JsHost {
                 }
             })
             .map_err(failed)?;
+        std::thread::Builder::new()
+            .name("bot-messages".into())
+            .spawn(move || while message_rx.recv().is_ok_and(|m| write_message(&mut input, &m).is_ok()) {})
+            .map_err(failed)?;
         let message = start_message(&self.config.api_bundle, &bot.facts, &start, job.runner_mode == "fast_js");
-        write_message(&mut bot.input, &message).map_err(failed)?;
-        match bot.answers.recv_timeout(FIRST_RUN) {
+        match bot.ask(message, FIRST_RUN) {
             Ok(error) if error.is_empty() => Ok(bot),
             Ok(error) => Err(String::from_utf8_lossy(&error).into_owned()),
             Err(e) => Err(format!("The script could not be started: {e}")),

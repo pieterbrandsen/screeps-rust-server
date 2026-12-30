@@ -260,6 +260,18 @@ fn a_step_that_nothing_can_stop_ends_with_its_process() {
 }
 
 #[test]
+fn code_that_needs_long_to_start_waits_for_a_long_start() {
+    // Nothing can stop this step, like the compiling of very large code.
+    let slow = "'a'.repeat(1e6).lastIndexOf('a'.repeat(5e5) + 'b'); module.exports.loop = () => {};";
+    let mut g = Game::new(&[("alice", "module.exports.loop = () => {};")]);
+    g.tick();
+    g.set_code("alice", slow);
+    let error = g.tick().remove("alice").unwrap().console_error.unwrap();
+    assert!(error.contains("next try is in 99 ticks"), "{error}");
+    assert_eq!(g.tick()["alice"].console_error, None, "it waits");
+}
+
+#[test]
 fn uploading_again_does_not_end_the_rest_after_repeated_crashes() {
     let bomb = "module.exports.loop = () => { const a = []; for (;;) a.push([1]); };";
     let mut g = Game::new(&[("eve", bomb)]);
