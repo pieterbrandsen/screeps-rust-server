@@ -34,8 +34,7 @@ const heapCandidates = [
     path.join(screepsRoot, 'pathfinding/node_modules/heap/lib/heap.js'),
     path.join(screepsRoot, '..', 'heap/lib/heap.js'),
 ];
-const heapFile = heapCandidates.find(p => fs.existsSync(p));
-if (heapFile) addMod('heap', heapFile);
+addMod('heap', heapCandidates.find(p => fs.existsSync(p)) || heapCandidates[0]);
 addMod('@screeps/common/lib/constants', path.join(screepsRoot, 'common/lib/constants.js'));
 addMod('@screeps/engine/src/utils', path.join(screepsRoot, 'engine/src/utils.js'));
 // J10: memoize roomNameToXY / getRoomNameFromXY without altering observable behavior.
@@ -81,7 +80,7 @@ mods['@screeps/engine/src/utils'] += `
 `;
 addMod('@screeps/pathfinding', path.join(screepsRoot, 'pathfinding/src/PathFinding.js'));
 function addPfDir(dir, prefix) {
-    if (!fs.existsSync(dir)) return;
+    if (!fs.existsSync(dir)) throw new Error(`Missing folder: ${dir}`);
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, ent.name);
         if (ent.isDirectory()) addPfDir(full, prefix + '/' + ent.name);

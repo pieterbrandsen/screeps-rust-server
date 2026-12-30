@@ -7,7 +7,8 @@
 
 use crate::bot_process::{read_message, read_run_message, start_message, write_message, Parts, ANSWER_LIMIT};
 use crate::v8_host::{build_runtime_data_json, read_run, BotStart, WorldFacts};
-use engine::runner::{RunJob, RunOutput};
+use engine::policy::{Compat, Policy};
+use engine::runner::{CodeBundle, CodeModule, RunInput, RunJob, RunOutput};
 use engine::world::World;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -120,6 +121,22 @@ pub struct JsHost {
 impl JsHost {
     pub fn new(config: JsHostConfig) -> Self {
         Self { config, facts: Mutex::new(None), bots: Mutex::new(HashMap::new()) }
+    }
+
+    /// Starts and ends an empty bot, so that a server that can run no bot at all says so before it plays.
+    pub fn check(&self) -> Result<(), String> {
+        let world = World::new(Policy::new(1, Compat::Private));
+        let modules = HashMap::from([("main".to_string(), CodeModule::from(""))]);
+        let job = RunJob {
+            user_id: String::new(),
+            game_time: 0,
+            cpu_limit: 0,
+            cpu_bucket: 0,
+            runner_mode: String::new(),
+            code: Arc::new(CodeBundle { branch: String::new(), timestamp: 0, modules: modules.into() }),
+            input: RunInput { memory: JsStr::from_utf8("{}"), segments: HashMap::new(), inter_shard_memory: JsStr::from_utf8("") },
+        };
+        self.start(&job, Arc::new(WorldFacts::of(&world))).map(drop)
     }
 
     /// Runs one player's tick. Whatever the bot does, this returns.
