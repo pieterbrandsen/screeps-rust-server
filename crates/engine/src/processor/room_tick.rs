@@ -55,6 +55,22 @@ pub fn process_room_m1(
     game_time: u64,
     hooks: &ProcessorHooks,
 ) -> P3RoomResult {
+    if intents.is_empty() && orders.is_empty() && game_time < prev.next_wake_tick {
+        return P3RoomResult {
+            outcome: RoomOutcome {
+                room: prev.name.clone(),
+                next: None,
+                added_ids: Vec::new(),
+                removed_ids: Vec::new(),
+                notifications: Vec::new(),
+                crash: None,
+                updated_docs: Vec::new(),
+            },
+            pending_inserts: Vec::new(),
+            surviving_docs: Vec::new(),
+            unchanged: true,
+        };
+    }
     match process_room_inner(prev, terrain, intents, orders, user_gcl_delta, game_time, hooks) {
         Ok(res) => res,
         Err(msg) => P3RoomResult {

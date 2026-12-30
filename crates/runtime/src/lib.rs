@@ -2,6 +2,7 @@
 //!
 //! ONLY `runtime` (and transitively `server`) may link `v8`.
 
+pub mod cli_js;
 pub mod doc_reuse;
 #[cfg(feature = "v8-runtime")]
 pub mod bot_process;
@@ -98,6 +99,245 @@ impl<'a> BotView<'a> {
     pub fn terrain(&self, name: &str) -> Option<&'a Arc<RoomTerrain>> {
         self.world.terrain.get(name)
     }
+
+    /// Zero-copy slice of objects in a visible room.
+    pub fn room_objects(&self, name: &str) -> Option<&'a [engine::doc::DocRef]> {
+        self.room(name).map(|s| s.objects.as_slice())
+    }
+
+    pub fn user(&self) -> Option<&'a engine::world::UserState> {
+        self.world.users.get(self.user_id)
+    }
+
+    pub fn gcl(&self) -> f64 {
+        self.user().map(|u| u.gcl).unwrap_or(0.0)
+    }
+
+    pub fn power(&self) -> f64 {
+        self.user().map(|u| u.power).unwrap_or(0.0)
+    }
+
+    pub fn money(&self) -> f64 {
+        self.user().map(|u| u.money).unwrap_or(0.0)
+    }
+
+    pub fn cpu_limit(&self) -> u32 {
+        self.user().map(|u| u.cpu).unwrap_or(0)
+    }
+
+    pub fn bucket(&self) -> i64 {
+        self.user().map(|u| u.cpu_available).unwrap_or(0)
+    }
+
+    pub fn inter_shard_memory(&self) -> Option<&'a util::jsstr::JsStr> {
+        self.user().map(|u| &u.inter_shard_memory)
+    }
+
+    pub fn market_orders(&self) -> &'a [engine::doc::DocRef] {
+        self.world.market.orders.as_slice()
+    }
+
+    pub fn user_id(&self) -> &'a str {
+        self.user_id
+    }
+
+    /// Lazy zero-alloc iterator over the caller's own creeps in a visible room.
+    pub fn my_creeps_in(&self, room: &str) -> impl Iterator<Item = &'a engine::doc::DocRef> {
+        let uid = self.user_id;
+        self.room_objects(room)
+            .into_iter()
+            .flatten()
+            .filter(move |d| {
+                d.get("type").and_then(engine::doc::Val::as_str) == Some("creep")
+                    && d.get("user").and_then(engine::doc::Val::as_str) == Some(uid)
+            })
+    }
+
+    /// Lazy zero-alloc iterator over hostile creeps in a visible room.
+    pub fn hostile_creeps_in(&self, room: &str) -> impl Iterator<Item = &'a engine::doc::DocRef> {
+        let uid = self.user_id;
+        self.room_objects(room)
+            .into_iter()
+            .flatten()
+            .filter(move |d| {
+                d.get("type").and_then(engine::doc::Val::as_str) == Some("creep")
+                    && d.get("user").and_then(engine::doc::Val::as_str) != Some(uid)
+            })
+    }
+
+    /// Lazy zero-alloc iterator over energy sources in a visible room.
+    pub fn sources_in(&self, room: &str) -> impl Iterator<Item = &'a engine::doc::DocRef> {
+        self.room_objects(room)
+            .into_iter()
+            .flatten()
+            .filter(|d| d.get("type").and_then(engine::doc::Val::as_str) == Some("source"))
+    }
+
+    /// Returns the controller in a visible room, if present.
+    pub fn controller_in(&self, room: &str) -> Option<&'a engine::doc::DocRef> {
+        self.room_objects(room)?
+            .iter()
+            .find(|d| d.get("type").and_then(engine::doc::Val::as_str) == Some("controller"))
+    }
+
+    /// Lazy zero-alloc iterator over the caller's own spawns in a visible room.
+    pub fn my_spawns_in(&self, room: &str) -> impl Iterator<Item = &'a engine::doc::DocRef> {
+        let uid = self.user_id;
+        self.room_objects(room)
+            .into_iter()
+            .flatten()
+            .filter(move |d| {
+                d.get("type").and_then(engine::doc::Val::as_str) == Some("spawn")
+                    && d.get("user").and_then(engine::doc::Val::as_str) == Some(uid)
+            })
+    }
+
+    /// Lazy zero-alloc iterator over all structures of `structure_type` in a visible room.
+    pub fn objects_of_type_in<'b>(
+        &self,
+        room: &str,
+        obj_type: &'b str,
+    ) -> impl Iterator<Item = &'a engine::doc::DocRef> + 'b
+    where
+        'a: 'b,
+    {
+        self.room_objects(room)
+            .into_iter()
+            .flatten()
+            .filter(move |d| d.get("type").and_then(engine::doc::Val::as_str) == Some(obj_type))
+    }
+}
+
+/// Typed ergonomic intent writer over `UserIntents` for `NativeBot` implementations.
+pub struct IntentEmitter<'a> {
+    intents: &'a mut UserIntents,
+}
+
+impl<'a> IntentEmitter<'a> {
+    pub fn new(intents: &'a mut UserIntents) -> Self {
+        Self { intents }
+    }
+
+    fn set_obj(&mut self, id: &str, intent: &str, payload: engine::doc::Obj) {
+        self.intents
+            .objects
+            .entry(id.to_string())
+            .or_default()
+            .insert(intent.to_string(), payload);
+    }
+
+    pub fn move_dir(&mut self, creep_id: &str, direction: u8) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("direction"), engine::doc::Val::Num(direction as f64));
+        self.set_obj(creep_id, "move", o);
+    }
+
+    pub fn harvest(&mut self, creep_id: &str, target_id: &str) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("id"), engine::doc::Val::str(target_id));
+        self.set_obj(creep_id, "harvest", o);
+    }
+
+    pub fn transfer(&mut self, creep_id: &str, target_id: &str, resource: &str, amount: f64) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("id"), engine::doc::Val::str(target_id));
+        o.set(engine::atom!("resourceType"), engine::doc::Val::str(resource));
+        o.set(engine::atom!("amount"), engine::doc::Val::Num(amount));
+        self.set_obj(creep_id, "transfer", o);
+    }
+
+    pub fn withdraw(&mut self, creep_id: &str, target_id: &str, resource: &str, amount: f64) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("id"), engine::doc::Val::str(target_id));
+        o.set(engine::atom!("resourceType"), engine::doc::Val::str(resource));
+        o.set(engine::atom!("amount"), engine::doc::Val::Num(amount));
+        self.set_obj(creep_id, "withdraw", o);
+    }
+
+    pub fn pickup(&mut self, creep_id: &str, target_id: &str) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("id"), engine::doc::Val::str(target_id));
+        self.set_obj(creep_id, "pickup", o);
+    }
+
+    pub fn drop_res(&mut self, creep_id: &str, resource: &str, amount: f64) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("resourceType"), engine::doc::Val::str(resource));
+        o.set(engine::atom!("amount"), engine::doc::Val::Num(amount));
+        self.set_obj(creep_id, "drop", o);
+    }
+
+    pub fn upgrade_controller(&mut self, creep_id: &str, controller_id: &str) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("id"), engine::doc::Val::str(controller_id));
+        self.set_obj(creep_id, "upgradeController", o);
+    }
+
+    pub fn build(&mut self, creep_id: &str, site_id: &str) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("id"), engine::doc::Val::str(site_id));
+        self.set_obj(creep_id, "build", o);
+    }
+
+    pub fn repair(&mut self, creep_id: &str, target_id: &str) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("id"), engine::doc::Val::str(target_id));
+        self.set_obj(creep_id, "repair", o);
+    }
+
+    pub fn attack(&mut self, attacker_id: &str, target_id: &str) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("id"), engine::doc::Val::str(target_id));
+        self.set_obj(attacker_id, "attack", o);
+    }
+
+    pub fn ranged_attack(&mut self, attacker_id: &str, target_id: &str) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("id"), engine::doc::Val::str(target_id));
+        self.set_obj(attacker_id, "rangedAttack", o);
+    }
+
+    pub fn heal(&mut self, healer_id: &str, target_id: &str) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("id"), engine::doc::Val::str(target_id));
+        self.set_obj(healer_id, "heal", o);
+    }
+
+    pub fn ranged_heal(&mut self, healer_id: &str, target_id: &str) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("id"), engine::doc::Val::str(target_id));
+        self.set_obj(healer_id, "rangedHeal", o);
+    }
+
+    pub fn say(&mut self, creep_id: &str, message: &str, is_public: bool) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("message"), engine::doc::Val::str(message));
+        o.set(engine::atom!("isPublic"), engine::doc::Val::Bool(is_public));
+        self.set_obj(creep_id, "say", o);
+    }
+
+    pub fn create_creep(&mut self, spawn_id: &str, name: &str, body: &[&str]) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("name"), engine::doc::Val::str(name));
+        let arr = body.iter().map(|p| engine::doc::Val::str(*p)).collect();
+        o.set(engine::atom!("body"), engine::doc::Val::Arr(arr));
+        self.set_obj(spawn_id, "createCreep", o);
+    }
+
+    pub fn create_construction_site(&mut self, room: &str, x: u8, y: u8, structure_type: &str) {
+        let mut o = engine::doc::Obj::new();
+        o.set(engine::atom!("roomName"), engine::doc::Val::str(room));
+        o.set(engine::atom!("x"), engine::doc::Val::Num(x as f64));
+        o.set(engine::atom!("y"), engine::doc::Val::Num(y as f64));
+        o.set(engine::atom!("structureType"), engine::doc::Val::str(structure_type));
+        self.intents
+            .rooms
+            .entry(room.to_string())
+            .or_default()
+            .entry("createConstructionSite".to_string())
+            .or_default()
+            .push(o);
+    }
 }
 
 /// Unified trait implemented by `Strict`, `FastJs`, and `Native` runners.
@@ -149,8 +389,6 @@ pub fn read_intents(result: &Json) -> UserIntents {
         let Some(by_name) = by_name.as_obj() else { continue };
         for (name, payload) in by_name {
             if id == "global" {
-                // Market and power creep orders. A bot is not shown its own market orders yet, so
-                // it would place, and pay for, the same order every tick.
                 continue;
             }
             if id != "room" {
@@ -196,6 +434,41 @@ fn known_fields(name: &str, payload: &Json) -> Option<Obj> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine::doc::{Doc, Obj, Val};
+    use engine::policy::Policy;
+
+    #[test]
+    fn bot_view_filters_visibility_and_emitter_writes_intents() {
+        let mut world = World::new(Policy::default());
+        let mut c1 = Obj::new();
+        c1.set(engine::atom!("_id"), Val::str("c1"));
+        c1.set(engine::atom!("type"), Val::str("creep"));
+        c1.set(engine::atom!("user"), Val::str("u1"));
+        let mut c2 = Obj::new();
+        c2.set(engine::atom!("_id"), Val::str("c2"));
+        c2.set(engine::atom!("type"), Val::str("creep"));
+        c2.set(engine::atom!("user"), Val::str("u2"));
+        world.rooms.insert(
+            "W0N0".into(),
+            Arc::new(RoomSnapshot::new(
+                "W0N0".into(),
+                vec![Doc::new(1, c1), Doc::new(2, c2)],
+            )),
+        );
+        world.index.presence.entry("u1".into()).or_default().insert("W0N0".into());
+
+        let view = BotView::new(&world, "u1");
+        assert_eq!(view.my_creeps_in("W0N0").count(), 1);
+        assert_eq!(view.hostile_creeps_in("W0N0").count(), 1);
+        assert_eq!(view.my_creeps_in("W9N9").count(), 0);
+
+        let mut intents = UserIntents::default();
+        let mut em = IntentEmitter::new(&mut intents);
+        em.move_dir("c1", 3);
+        em.create_creep("sp1", "Harvester1", &["work", "carry", "move"]);
+        assert_eq!(intents.objects["c1"]["move"].get("direction").and_then(Val::as_f64), Some(3.0));
+        assert!(intents.objects["sp1"].contains_key("createCreep"));
+    }
 
     #[test]
     fn a_room_order_given_twice_in_one_tick_is_kept_twice() {

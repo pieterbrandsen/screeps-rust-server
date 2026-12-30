@@ -306,14 +306,19 @@ mod imp {
                     return;
                 }
                 let out = v8::Object::new(scope);
-                let path_arr = v8::Array::new(scope, res.path.len() as i32);
-                for (i, wp) in res.path.iter().enumerate() {
-                    let pair = v8::Array::new(scope, 2);
-                    let x = v8::Integer::new(scope, wp.xx as i32).into();
-                    let y = v8::Integer::new(scope, wp.yy as i32).into();
-                    pair.set_index(scope, 0, x);
-                    pair.set_index(scope, 1, y);
-                    path_arr.set_index(scope, i as u32, pair.into());
+                let byte_len = res.path.len() * 2 * std::mem::size_of::<i32>();
+                let ab = v8::ArrayBuffer::new(scope, byte_len);
+                let ta = v8::Int32Array::new(scope, ab, 0, res.path.len() * 2).unwrap();
+                {
+                    let store = ab.get_backing_store();
+                    if let Some(dst) = store.data().map(|p| p.as_ptr() as *mut i32) {
+                        for (i, wp) in res.path.iter().enumerate() {
+                            unsafe {
+                                *dst.add(i * 2) = wp.xx as i32;
+                                *dst.add(i * 2 + 1) = wp.yy as i32;
+                            }
+                        }
+                    }
                 }
                 let k_path = v8::String::new(scope, "path").unwrap();
                 let k_ops = v8::String::new(scope, "ops").unwrap();
@@ -322,7 +327,7 @@ mod imp {
                 let v_ops = v8::Integer::new_from_unsigned(scope, res.ops);
                 let v_cost = v8::Integer::new_from_unsigned(scope, res.cost);
                 let v_inc = v8::Boolean::new(scope, res.incomplete);
-                out.set(scope, k_path.into(), path_arr.into());
+                out.set(scope, k_path.into(), ta.into());
                 out.set(scope, k_ops.into(), v_ops.into());
                 out.set(scope, k_cost.into(), v_cost.into());
                 out.set(scope, k_inc.into(), v_inc.into());

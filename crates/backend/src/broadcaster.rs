@@ -85,6 +85,11 @@ impl Broadcaster {
         self.subs.retain(|s| s.id != id);
     }
 
+    #[inline]
+    pub fn has_subscribers(&self) -> bool {
+        !self.subs.is_empty()
+    }
+
     fn sub_mut(&mut self, id: u64) -> Option<&mut Subscriber> {
         self.subs.iter_mut().find(|s| s.id == id)
     }
@@ -261,7 +266,7 @@ mod tests {
         map.insert("W0N0".into(), Arc::new(RoomSnapshot::new("W0N0".into(), vec![d1.clone()])));
         let v1 = Arc::new(WorldView {
             game_time: 1,
-            rooms: map,
+            rooms: map.into(),
             users: HashMap::new(),
             market_orders: Arc::new(Vec::new()),
         });
@@ -279,7 +284,7 @@ mod tests {
         map2.insert("W0N0".into(), Arc::new(RoomSnapshot::new("W0N0".into(), vec![d2])));
         let v2 = Arc::new(WorldView {
             game_time: 3,
-            rooms: map2,
+            rooms: map2.into(),
             users: HashMap::new(),
             market_orders: Arc::new(Vec::new()),
         });

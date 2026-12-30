@@ -39,6 +39,7 @@ pub struct TickEngine {
     pub paused: bool,
     pub tick_rate_ms: u64,
     pub drop_tx: Option<Sender<Arc<WorldView>>>,
+    pub publish_view: bool,
     pub history_chunk_size: u64,
     history_buffers: HashMap<String, (u64, Vec<(u64, String)>)>,
 }
@@ -52,6 +53,7 @@ impl TickEngine {
             paused: false,
             tick_rate_ms: 0,
             drop_tx,
+            publish_view: true,
             history_chunk_size: 20,
             history_buffers: HashMap::new(),
         }
@@ -112,9 +114,19 @@ impl TickEngine {
         let jobs = make::users_to_run(world);
         let jobs_run = jobs.len();
         let w_ref: &World = world;
-        let outputs: Vec<RunOutput> = self
-            .pool
-            .map_dyn(jobs.len(), |i| {
+        let outputs: Vec<RunOutput> = if jobs.len() <= 1 {
+            jobs.iter()
+                .map(|job| {
+                    let run = AssertUnwindSafe(|| run_job(w_ref, job));
+                    catch_unwind(run).unwrap_or_else(|_| RunOutput {
+                        user_id: job.user_id.clone(),
+                        total_error: true,
+                        ..Default::default()
+                    })
+                })
+                .collect()
+        } else {
+            self.pool.map_dyn(jobs.len(), |i| {
                 // The pool waits forever for a worker that panicked.
                 let run = AssertUnwindSafe(|| run_job(w_ref, &jobs[i]));
                 catch_unwind(run).unwrap_or_else(|_| RunOutput {
@@ -122,7 +134,8 @@ impl TickEngine {
                     total_error: true,
                     ..Default::default()
                 })
-            });
+            })
+        };
         let p1_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p1);
 
         // P2: Serial save, billing, and intent routing.
@@ -195,9 +208,16 @@ impl TickEngine {
             }
         }
 
-        // Mark rooms with player presence as active (avoids O(total_rooms) scan every tick).
+        // Mark rooms with player presence as active only when they have intents or a due timer (O(1)).
         for rooms_set in world.index.presence.values() {
             for name in rooms_set {
+                if !room_intents.contains_key(name) {
+                    if let Some(snap) = world.rooms.get(name) {
+                        if game_time < snap.next_wake_tick {
+                            continue;
+                        }
+                    }
+                }
                 if let Some(ridx) = world.meta.index_of(name) {
                     world.active.insert(ridx);
                 }
@@ -235,8 +255,7 @@ impl TickEngine {
         let orders_ref = &room_orders;
         let empty_intents = RoomIntents::new();
 
-        let p3_results = self.pool.map_dyn(active_rooms.len(), |i| {
-            let rname = &active_rooms[i];
+        let run_p3_room = |rname: &String| {
             let snap = rooms_ref.get(rname).unwrap();
             let terrain = terrain_ref.get(rname).unwrap();
             let r_intents = intents_ref.get(rname).unwrap_or(&empty_intents);
@@ -251,7 +270,12 @@ impl TickEngine {
                 hooks_ref,
             );
             (res, gcl_delta)
-        });
+        };
+        let p3_results = if active_rooms.len() <= 2 {
+            active_rooms.iter().map(run_p3_room).collect()
+        } else {
+            self.pool.map_dyn(active_rooms.len(), |i| run_p3_room(&active_rooms[i]))
+        };
 
         let p3_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p3);
 
@@ -342,22 +366,17 @@ impl TickEngine {
                         tick_json.push_str("\":null");
                     }
                     tick_json.push('}');
-                    let flush_prev = self
+                    if self
                         .history_buffers
                         .get(&room_name)
-                        .is_some_and(|(prev_base, _)| *prev_base != base);
-                    if flush_prev {
-                        if let Some((prev_base, prev_ticks)) =
-                            self.history_buffers.remove(&room_name)
-                        {
-                            let chunk = format_history_chunk(
-                                world.policy.vclock.now_ms(),
-                                &room_name,
-                                prev_base,
-                                &prev_ticks,
-                            );
-                            cb(world, &room_name, prev_base, &chunk);
-                        }
+                        .is_some_and(|(prev_base, _)| *prev_base != base)
+                    {
+                        flush_one_history(
+                            &mut self.history_buffers,
+                            &cb,
+                            world,
+                            &room_name,
+                        );
                     }
                     self.history_buffers
                         .entry(room_name.clone())
@@ -369,6 +388,7 @@ impl TickEngine {
             let mut snap = RoomSnapshot::new(room_name.clone(), docs);
             snap.last_active = game_time;
             world.rooms.insert(room_name, Arc::new(snap));
+            world.rooms_dirty = true;
             world.access.dirty = true;
         }
 
@@ -417,9 +437,11 @@ impl TickEngine {
         }
 
         // Only rebuild and publish immutable `WorldView` when consumers (snapshot-drop/broadcaster) are attached.
-        if let Some(tx) = &self.drop_tx {
-            let old_view = world.publish_view();
-            let _ = tx.send(old_view);
+        if self.publish_view {
+            if let Some(tx) = &self.drop_tx {
+                let old_view = world.publish_view();
+                let _ = tx.send(old_view);
+            }
         }
         let p6_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p6);
 
@@ -435,6 +457,20 @@ impl TickEngine {
             p4_ns,
             p5_ns,
             p6_ns,
+        }
+    }
+}
+
+fn flush_one_history(
+    buffers: &mut HashMap<String, (u64, Vec<(u64, String)>)>,
+    cb: &Arc<dyn Fn(&World, &str, u64, &str) + Send + Sync>,
+    world: &World,
+    room: &str,
+) {
+    if let Some((base, ticks)) = buffers.remove(room) {
+        if !ticks.is_empty() {
+            let chunk = format_history_chunk(world.policy.vclock.now_ms(), room, base, &ticks);
+            cb(world, room, base, &chunk);
         }
     }
 }

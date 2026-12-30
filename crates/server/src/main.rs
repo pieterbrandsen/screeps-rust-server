@@ -1,5 +1,7 @@
 //! `krebs` CLI entrypoint (`serve`, `new`, `import`, `export`, `user add`, `bench`).
 
+mod cli_server;
+
 use backend::broadcaster::{Broadcaster, Subscriber, TickReport};
 use backend::http::{read_request, HttpRequest, HttpResponse};
 use backend::sockjs;
@@ -27,18 +29,18 @@ use std::time::{Duration, Instant};
 mod bots;
 mod player_api;
 
-struct AppState {
-    world: World,
-    secret: Vec<u8>,
-    broadcaster: Broadcaster,
-    next_sub_id: u64,
-    shards: Vec<String>,
-    cli_cfg: backend::cli::CliConfig,
-    client_dir: Option<String>,
-    world_original: Option<String>,
-    pending_cmds: Vec<engine::world::Command>,
-    tick_rate_ms: u64,
-    paused: bool,
+pub struct AppState {
+    pub world: World,
+    pub secret: Vec<u8>,
+    pub broadcaster: Broadcaster,
+    pub next_sub_id: u64,
+    pub shards: Vec<String>,
+    pub cli_cfg: backend::cli::CliConfig,
+    pub client_dir: Option<String>,
+    pub world_original: Option<String>,
+    pub pending_cmds: Vec<engine::world::Command>,
+    pub tick_rate_ms: u64,
+    pub paused: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -183,53 +185,7 @@ fn load_krebs_config(path: &std::path::Path) -> Result<KrebsConfig, String> {
     Ok(cfg)
 }
 
-fn eval_cli_command(state: &Arc<Mutex<AppState>>, cmd: &str) -> String {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let mut g = state.lock().unwrap();
-    if trimmed.contains("system.pauseSimulation") {
-        g.paused = true;
-        g.pending_cmds.push(engine::world::Command::Pause);
-        return "ok".into();
-    }
-    if trimmed.contains("system.resumeSimulation") {
-        g.paused = false;
-        g.pending_cmds.push(engine::world::Command::Resume);
-        return "ok".into();
-    }
-    if trimmed.contains("system.getTickDuration") {
-        return g.tick_rate_ms.to_string();
-    }
-    if trimmed.contains("system.save") {
-        g.pending_cmds.push(engine::world::Command::Save);
-        return "ok".into();
-    }
-    if trimmed.contains("system.resetAllData") {
-        if let Some(orig) = g.world_original.clone() {
-            match engine::loki::import_db_json(std::path::Path::new(&orig)) {
-                Ok(mut w) => {
-                    w.policy.disabled_cronjobs = g.world.policy.disabled_cronjobs.clone();
-                    g.world = w;
-                    return "ok".into();
-                }
-                Err(e) => return format!("error: {e}"),
-            }
-        }
-        return "error: world.original not configured".into();
-    }
-    if trimmed.contains("storage.env.get('gameTime')")
-        || trimmed.contains("storage.env.get(\"gameTime\")")
-        || trimmed.contains("gameTime")
-    {
-        return g.world.game_time().to_string();
-    }
-    if trimmed == "help" || trimmed == "help()" {
-        return "commands: system.pauseSimulation(), system.resumeSimulation(), system.getTickDuration(), system.resetAllData(), system.save()".into();
-    }
-    format!("ok (ignored: {trimmed})")
-}
+use cli_server::eval_cli_command;
 
 fn serve_client_static(client_dir: &str, req_path: &str) -> Option<HttpResponse> {
     if req_path.starts_with("/api/") || req_path.starts_with("/socket/") || req_path.starts_with("/assets/") {
@@ -465,49 +421,9 @@ fn cmd_serve(args: &[String]) {
         cfg.runner_threads
     );
 
-    // Optional TCP CLI line server (enabled with --config; binds loopback unless cli.container: true).
+    // HTTP or TCP CLI server (enabled with --config; binds loopback unless cli.container: true).
     if start_cli_tcp {
-        let (cli_host, cli_port) = cli_cfg.bind_addr();
-        match TcpListener::bind((cli_host, cli_port)) {
-            Ok(cli_listener) => {
-                cli_listener.set_nonblocking(true).ok();
-                println!("krebs CLI listening on tcp://{cli_host}:{cli_port}");
-                let cli_state = state.clone();
-                thread::Builder::new()
-                    .name("cli-accept".into())
-                    .spawn(move || {
-                        use std::io::BufRead;
-                        while !util::sys::is_shutdown_requested() {
-                            match cli_listener.accept() {
-                                Ok((stream, _)) => {
-                                    let st = cli_state.clone();
-                                    thread::spawn(move || {
-                                        let Ok(read_stream) = stream.try_clone() else { return };
-                                        let mut reader = BufReader::new(read_stream);
-                                        let mut writer = stream;
-                                        let _ = writer.write_all(b"krebs-rs CLI\n");
-                                        let mut line = String::new();
-                                        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                                            let resp = eval_cli_command(&st, &line);
-                                            let _ = writeln!(writer, "{resp}");
-                                            let _ = writer.flush();
-                                            line.clear();
-                                        }
-                                    });
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                    thread::sleep(Duration::from_millis(10));
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    })
-                    .expect("spawn cli-accept");
-            }
-            Err(e) => {
-                eprintln!("warning: could not bind CLI tcp://{cli_host}:{cli_port}: {e}");
-            }
-        }
+        cli_server::spawn_cli_tcp_server(&cli_cfg, state.clone());
     }
 
     // Spawn HTTP/SockJS accept loop thread.

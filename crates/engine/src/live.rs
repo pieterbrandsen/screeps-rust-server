@@ -486,8 +486,12 @@ impl V {
 
 pub struct RoomObjects {
     entries: Vec<(Atom, Rc<Node>)>,
+    /// O(1) lookup from object ID -> index in `entries`.
+    by_id: util::hash::FxHashMap<String, usize>,
     /// Per-tile index `[y * 50 + x]` -> indices into `entries`.
     tiles: Box<[Vec<u32>; 2500]>,
+    /// Indices of currently non-empty tile buckets (O(objects) clear/rebuild).
+    dirty_tiles: Vec<u16>,
     /// When true (any object has non-integer / non-numeric / out-of-range x, y),
     /// `near(x, y)` falls back to full scan to preserve exact JS `==` semantics.
     index_poisoned: bool,
@@ -505,18 +509,37 @@ impl RoomObjects {
         let tiles: Box<[Vec<u32>; 2500]> = tiles.into_boxed_slice().try_into().ok().unwrap();
         Self {
             entries: Vec::new(),
+            by_id: util::hash::FxHashMap::default(),
             tiles,
+            dirty_tiles: Vec::new(),
             index_poisoned: false,
+        }
+    }
+
+    /// Clears all objects while retaining tile-grid and map heap capacity.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.by_id.clear();
+        for &tile in &self.dirty_tiles {
+            self.tiles[tile as usize].clear();
+        }
+        self.dirty_tiles.clear();
+        self.index_poisoned = false;
+    }
+
+    /// Replaces contents with `docs` in O(N) while reusing existing allocations.
+    pub fn load_docs(&mut self, docs: impl IntoIterator<Item = DocRef>) {
+        self.clear();
+        for doc in docs {
+            if let Some(id) = doc.id() {
+                self.insert(Atom::new(id), Node::from_doc(doc));
+            }
         }
     }
 
     pub fn from_docs(docs: impl IntoIterator<Item = DocRef>) -> Self {
         let mut ro = Self::new();
-        for doc in docs {
-            if let Some(id) = doc.id() {
-                ro.insert(Atom::new(id), Node::from_doc(doc));
-            }
-        }
+        ro.load_docs(docs);
         ro
     }
 
@@ -530,36 +553,54 @@ impl RoomObjects {
         self.entries.is_empty()
     }
 
+    #[inline]
     pub fn get(&self, id: &str) -> Option<Rc<Node>> {
-        self.entries
-            .iter()
-            .find(|(k, _)| k.as_str() == id)
+        self.by_id
+            .get(id)
+            .and_then(|&idx| self.entries.get(idx))
             .map(|(_, v)| v.clone())
     }
 
+    #[inline]
+    fn push_tile_index(&mut self, idx: usize, node: &Node) -> bool {
+        match valid_tile_coords(node) {
+            Some((x, y)) => {
+                let ti = (y as usize) * 50 + (x as usize);
+                if self.tiles[ti].is_empty() {
+                    self.dirty_tiles.push(ti as u16);
+                }
+                self.tiles[ti].push(idx as u32);
+                true
+            }
+            None => {
+                self.index_poisoned = true;
+                false
+            }
+        }
+    }
+
     pub fn insert(&mut self, id: Atom, node: Rc<Node>) {
-        if let Some((_, slot)) = self
-            .entries
-            .iter_mut()
-            .find(|(k, _)| k.ptr_eq(&id) || k.as_str() == id.as_str())
-        {
-            *slot = node;
+        if let Some(&idx) = self.by_id.get(id.as_str()) {
+            self.entries[idx].1 = node;
             self.rebuild_index();
             return;
         }
-        let idx = self.entries.len() as u32;
+        let idx = self.entries.len();
         if !self.index_poisoned {
-            match valid_tile_coords(&node) {
-                Some((x, y)) => self.tiles[(y as usize) * 50 + (x as usize)].push(idx),
-                None => self.index_poisoned = true,
-            }
+            self.push_tile_index(idx, &node);
         }
+        self.by_id.insert(id.as_str().to_string(), idx);
         self.entries.push((id, node));
     }
 
     pub fn remove(&mut self, id: &str) -> Option<Rc<Node>> {
-        let pos = self.entries.iter().position(|(k, _)| k.as_str() == id)?;
+        let pos = self.by_id.remove(id)?;
         let (_, node) = self.entries.remove(pos);
+        for (i, (k, _)) in self.entries.iter().enumerate().skip(pos) {
+            if let Some(slot) = self.by_id.get_mut(k.as_str()) {
+                *slot = i;
+            }
+        }
         self.rebuild_index();
         Some(node)
     }
@@ -577,16 +618,14 @@ impl RoomObjects {
 
     pub fn rebuild_index(&mut self) {
         self.index_poisoned = false;
-        for cell in self.tiles.iter_mut() {
-            cell.clear();
+        for &tile in &self.dirty_tiles {
+            self.tiles[tile as usize].clear();
         }
-        for (idx, (_, node)) in self.entries.iter().enumerate() {
-            match valid_tile_coords(node) {
-                Some((x, y)) => self.tiles[(y as usize) * 50 + (x as usize)].push(idx as u32),
-                None => {
-                    self.index_poisoned = true;
-                    break;
-                }
+        self.dirty_tiles.clear();
+        for idx in 0..self.entries.len() {
+            let node = self.entries[idx].1.clone();
+            if !self.push_tile_index(idx, &node) {
+                break;
             }
         }
     }
