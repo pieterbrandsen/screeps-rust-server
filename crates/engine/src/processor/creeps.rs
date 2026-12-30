@@ -131,7 +131,7 @@ pub fn free_lab(lab: &Node, mineral: &str) {
 pub fn withdraw(s: &mut Scope, creep: &Thing, order: &Obj) {
     let resource = order_text(order, "resourceType");
     let free = num(creep, "storeCapacity") - total_stored(creep);
-    if !rules::is_resource(resource) || s.is_stopped_by_safe_mode(creep) {
+    if num(creep, "storeCapacity") == 0.0 || !rules::is_resource(resource) || s.is_stopped_by_safe_mode(creep) {
         return;
     }
     let Some(target) = s.target_within(creep, order, 1) else { return };

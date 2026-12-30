@@ -690,7 +690,7 @@ mod tests {
 
     fn world() -> World {
         let mut world = World::new(Policy::default());
-        put_room_doc(&mut world, "W1N1", &obj(r#"{"_id":"W1N1","status":"normal","invaderGoal":5}"#)).unwrap();
+        put_room_doc(&mut world, "W1N1", &obj(r#"{"_id":"W1N1","status":"normal","invaderGoal":5,"myNote":7}"#)).unwrap();
         write(&mut world, "users", vec![Write::Insert(obj(r#"{"_id":"u1","username":"Bob","cpu":30,"active":10000}"#))]).unwrap();
         world
     }
@@ -795,6 +795,7 @@ mod tests {
     fn a_room_keeps_its_own_fields_and_a_flag_record_is_checked() {
         let mut world = world();
         assert_eq!(field(&only(&mut world, "rooms"), "invaderGoal"), "5");
+        assert_eq!(field(&only(&mut world, "rooms"), "myNote"), "7");
         let flags = |data: &str| Write::Insert(obj(&format!(r#"{{"user":"u1","room":"W1N1","data":"{data}"}}"#)));
         for bad in ["home", "home~2~1~50~12", "home~11~1~11~12"] {
             assert!(write(&mut world, "rooms.flags", vec![flags(bad)]).is_err(), "{bad}");

@@ -176,7 +176,7 @@ async function play(scenario, given) {
     };
     const expected = [];
     for (let i = 0; i < scenario.ticks; i++) {
-        intents = i === 0 ? given : {};
+        intents = i < (scenario.repeat || 1) ? given : {};
         events = {};
         for (const name of Object.keys(terrain).sort()) {
             while (!waiting) await new Promise(r => setTimeout(r, 0));

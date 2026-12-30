@@ -83,8 +83,8 @@ fn start_in(dir: std::path::PathBuf) -> (Server, u16, u16) {
     let server = Server(child, dir);
 
     let start = Instant::now();
-    while TcpStream::connect(("127.0.0.1", cli)).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(30), "the console never opened");
+    while [http, cli].iter().any(|port| TcpStream::connect(("127.0.0.1", *port)).is_err()) {
+        assert!(start.elapsed() < Duration::from_secs(30), "the server never opened its ports");
         std::thread::sleep(Duration::from_millis(50));
     }
     (server, http, cli)
@@ -315,8 +315,23 @@ fn the_console_places_a_stronghold_that_unfolds() {
     let rooms = say(cli, r#"storage.db["rooms.objects"].find({type:"source"}).then(s => s.map(o => o.room).join(" "))"#);
     let answer = say(cli, &format!("strongholds.spawn('{}', {{templateName:'nonsense'}})", rooms.split(' ').next().unwrap()));
     assert!(answer.contains("invalid template"), "{answer}");
-    let is_placed = |room: &str| !say(cli, &format!("strongholds.spawn('{room}', {{templateName:'bunker1', deployTime:5}})")).contains("rror");
+    let room = rooms.split(' ').next().unwrap();
+    assert!(say(cli, &format!("strongholds.spawn('{room}', {{x:'20', y:'20'}})")).contains("must be numbers"));
+    let is_placed = |room: &str| !say(cli, &format!("strongholds.spawn('{room}', {{templateName:'bunker1', deployTime:5, user:null}})")).contains("rror");
     assert!(rooms.split(' ').any(is_placed), "{rooms}");
     assert_eq!(count("invaderCore"), "1");
     eventually("its towers stand", || count("tower") != "0");
+    let core = say(cli, r#"storage.db["rooms.objects"].findOne({type:"invaderCore"}).then(c => c.room)"#);
+    assert!(say(cli, &format!("strongholds.spawn('{core}')")).contains("room occupied"));
+    // This map is all highway, where no small core settles.
+    assert!(say(cli, &format!("strongholds.expand('{core}')")).contains("Could not expand"));
+    assert_eq!(count("invaderCore"), "1");
+    // Paused, or the job comes round by itself.
+    assert_eq!(say(cli, "system.pauseSimulation()"), "OK");
+    let left = r#"storage.db["users.power_creeps"].count()"#;
+    let old = r#"storage.db.users.insert({_id:"u9",username:"Nine",power:1000}).then(() => storage.db["users.power_creeps"].insert({user:"u9",name:"old",className:"operator",level:0,deleteTime:1})).then(() => "OK")"#;
+    assert_eq!((say(cli, old).as_str(), say(cli, left).as_str()), ("OK", "1"));
+    assert_eq!(say(cli, "system.runCronjob('deletePowerCreeps')"), "OK");
+    assert_eq!(say(cli, left), "0");
+    assert!(say(cli, "system.runCronjob('nonsense')").contains("not found"));
 }
