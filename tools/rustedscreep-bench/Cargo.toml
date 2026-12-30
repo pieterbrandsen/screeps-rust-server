@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "rustedscreep-bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+engine = { path = "../../crates/engine" }
+pathfinder = { path = "../../crates/pathfinder" }
+util = { path = "../../crates/util" }
+mimalloc = "0.1"
+rustedscreep-consts = { path = "/rustedscreep/crates/rustedscreep-consts" }
+rustedscreep-core = { path = "/rustedscreep/crates/rustedscreep-core" }

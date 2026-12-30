@@ -2,6 +2,9 @@
 
 mod cli_server;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use backend::broadcaster::{Broadcaster, Subscriber, TickReport};
 use backend::http::{read_request, HttpRequest, HttpResponse};
 use backend::sockjs;

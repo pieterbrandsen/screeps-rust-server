@@ -2,7 +2,7 @@
 //! terrain section, atomic `tmp -> fsync -> .prev -> rename`, and fsync'd
 //! `journal/accounts.log` replay for user/auth/code writes.
 
-use crate::doc::{Doc, Val};
+use crate::doc::{Doc, Obj, Val};
 use crate::policy::{Compat, Policy};
 use crate::world::{RoomSnapshot, RoomStatus, RoomTerrain, RoomsMeta, TerrainStore, UserState, World, TERRAIN_PACKED_LEN};
 use std::fs::{self, File, OpenOptions};
@@ -40,6 +40,20 @@ fn read_framed_section(buf: &[u8], off: &mut usize) -> io::Result<([u8; 4], Vec<
         return Err(io::Error::new(io::ErrorKind::InvalidData, "section CRC32 mismatch"));
     }
     Ok((tag, payload))
+}
+
+fn write_list(list: &[Obj], out: &mut String) {
+    out.push('[');
+    for (i, item) in list.iter().enumerate() {
+        out.push_str(if i > 0 { "," } else { "" });
+        item.write_json(out);
+    }
+    out.push(']');
+}
+
+fn read_list(j: Option<&json::Json>) -> Vec<Obj> {
+    let items = j.and_then(|v| v.as_arr()).into_iter().flatten();
+    items.filter_map(|item| match Val::from_json(item) { Val::Obj(o) => Some(o), _ => None }).collect()
 }
 
 /// Saves `world` atomically to `<dir>/world.bin` (`tmp -> fsync -> .prev -> rename`).
@@ -129,9 +143,17 @@ pub fn save_checkpoint(world: &World, dir: &Path) -> io::Result<()> {
         usrs.push_str(r#","username":"#);
         json::write_json_string(&mut usrs, &u.username);
         usrs.push_str(&format!(
-            r#","cpu":{},"cpuAvailable":{},"gcl":{},"runnerMode":"#,
-            u.cpu, u.cpu_available, u.gcl
+            r#","cpu":{},"cpuAvailable":{},"gcl":{},"power":{},"money":{},"resources":{{"#,
+            u.cpu, u.cpu_available, u.gcl, u.power, u.money
         ));
+        for (i, (resource, amount)) in u.resources.iter().enumerate() {
+            usrs.push_str(if i > 0 { "," } else { "" });
+            json::write_json_string(&mut usrs, resource);
+            usrs.push_str(&format!(":{amount}"));
+        }
+        usrs.push_str(r#"},"powerCreeps":"#);
+        write_list(&u.power_creeps, &mut usrs);
+        usrs.push_str(r#","runnerMode":"#);
         json::write_json_string(&mut usrs, &u.runner_mode);
         usrs.push_str(r#","memory":"#);
         json::write_json_string(&mut usrs, &u.memory.to_utf8_lossy());
@@ -146,6 +168,29 @@ pub fn save_checkpoint(world: &World, dir: &Path) -> io::Result<()> {
     let mut flags = String::new();
     world.flags.write_all_json(&mut flags);
     write_framed_section(&mut out, b"FLAG", flags.as_bytes());
+
+    // Section 6: MRKT (orders with their seq, the transactions players see, and money histories)
+    let mut market = String::from(r#"{"orders":["#);
+    for (i, order) in world.market.orders.iter().enumerate() {
+        market.push_str(if i > 0 { "," } else { "" });
+        market.push_str(&format!(r#"{{"seq":{},"doc":{}}}"#, order.seq, order.json()));
+    }
+    market.push_str(r#"],"transactions":"#);
+    write_list(&world.market.transactions, &mut market);
+    for (name, lists) in [("moneyHistory", &world.market.money_history), ("stats", &world.market.stats)] {
+        market.push_str(&format!(r#","{name}":{{"#));
+        let mut keys: Vec<&String> = lists.keys().collect();
+        keys.sort();
+        for (i, key) in keys.into_iter().enumerate() {
+            market.push_str(if i > 0 { "," } else { "" });
+            json::write_json_string(&mut market, key);
+            market.push(':');
+            write_list(&lists[key], &mut market);
+        }
+        market.push('}');
+    }
+    market.push('}');
+    write_framed_section(&mut out, b"MRKT", market.as_bytes());
 
     let final_path = dir.join("world.bin");
     let prev_path = dir.join("world.bin.prev");
@@ -255,6 +300,9 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
                                                 world.ids.reserve_imported(parsed_id);
                                             }
                                         }
+                                        if let (Some(id), Some(Val::Obj(_))) = (obj.get("_id").and_then(Val::as_str), obj.get("interRoom")) {
+                                            world.index.movers.push(id.to_string());
+                                        }
                                         if let Some(u) = crate::world::vision_owner(&obj) {
                                             world.index.presence.entry(u.to_string()).or_default().insert(rname.clone());
                                         }
@@ -280,6 +328,12 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
                         let mut u = UserState::new(id.clone(), username, cpu, world.policy.vclock.now_ms());
                         u.cpu_available = uv.get("cpuAvailable").and_then(|v| v.as_f64()).unwrap_or(10_000.0) as i64;
                         u.gcl = uv.get("gcl").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        u.power = uv.get("power").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        u.money = uv.get("money").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        for (resource, amount) in uv.get("resources").and_then(|v| v.as_obj()).into_iter().flatten() {
+                            u.resources.insert(resource.clone(), amount.as_f64().unwrap_or(0.0));
+                        }
+                        u.power_creeps = read_list(uv.get("powerCreeps"));
                         u.runner_mode = uv.get("runnerMode").and_then(|v| v.as_str()).unwrap_or("strict").to_string();
                         if let Some(mem) = uv.get("memory").and_then(|v| v.as_str()) {
                             u.memory = JsStr::from_utf8(mem);
@@ -299,6 +353,25 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
                 if let Some(records) = j.as_arr() {
                     world.flags.import_records(records);
                 }
+            }
+            b"MRKT" => {
+                let s = std::str::from_utf8(&payload)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad MRKT utf8"))?;
+                let j = json::parse(s)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                for entry in j.get("orders").and_then(|v| v.as_arr()).into_iter().flatten() {
+                    let seq = entry.get("seq").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+                    if let Some(Val::Obj(order)) = entry.get("doc").map(Val::from_json) {
+                        world.market.orders.push(Doc::new(seq, order));
+                    }
+                }
+                world.market.transactions = read_list(j.get("transactions"));
+                let lists = |name: &str| {
+                    let all = j.get(name).and_then(|v| v.as_obj()).into_iter().flatten();
+                    all.map(|(key, list)| (key.clone(), read_list(Some(list)))).collect()
+                };
+                world.market.money_history = lists("moneyHistory");
+                world.market.stats = lists("stats");
             }
             _ => {}
         }
@@ -338,7 +411,16 @@ mod tests {
         )
         .unwrap();
         let u = UserState::new("u1".into(), "alice".into(), 30, world.policy.vclock.now_ms());
+        let mut u = u;
+        (u.power, u.money) = (2000.0, 1500.0);
+        u.resources.insert("pixel".into(), 4.0);
+        let mut thing = Obj::new();
+        thing.set(crate::atom!("_id"), Val::str("x1"));
+        u.power_creeps.push(thing.clone());
         world.users.insert("u1".into(), u);
+        world.market.orders.push(Doc::new(77, thing.clone()));
+        world.market.transactions.push(thing.clone());
+        world.market.money_history.insert("u1".into(), vec![thing.clone()]);
 
         let dir = std::env::temp_dir().join("krebs_rs_ckpt_test");
         let _ = fs::remove_dir_all(&dir);
@@ -350,6 +432,12 @@ mod tests {
         assert_eq!(loaded.rooms.len(), rooms.len());
         assert_eq!(loaded.users.get("u1").unwrap().username, "alice");
         assert!(loaded.terrain.get(&rooms[0]).is_some());
+        let alice = &loaded.users["u1"];
+        assert_eq!((alice.power, alice.money, alice.resources["pixel"]), (2000.0, 1500.0, 4.0));
+        assert_eq!(alice.power_creeps, [thing.clone()]);
+        assert_eq!((loaded.market.orders[0].seq, loaded.market.orders[0].id()), (77, Some("x1")));
+        assert_eq!(loaded.market.transactions, [thing.clone()]);
+        assert_eq!(loaded.market.money_history["u1"], [thing]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

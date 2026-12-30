@@ -605,6 +605,20 @@ impl RoomObjects {
         Some(node)
     }
 
+    /// Lets `near` find an object on the tile it has just moved to.
+    pub fn moved(&mut self, id: &str) {
+        let Some(&idx) = self.by_id.get(id) else { return };
+        if self.index_poisoned {
+            return;
+        }
+        let node = self.entries[idx].1.clone();
+        let is_known = valid_tile_coords(&node)
+            .is_some_and(|(x, y)| self.tiles[y as usize * 50 + x as usize].contains(&(idx as u32)));
+        if !is_known {
+            self.push_tile_index(idx, &node);
+        }
+    }
+
     /// Key-snapshot iteration matching JS `Object.keys(roomObjects)` ordering.
     pub fn keys_snapshot(&self) -> Vec<Atom> {
         let mut keys: Vec<Atom> = self.entries.iter().map(|(k, _)| k.clone()).collect();

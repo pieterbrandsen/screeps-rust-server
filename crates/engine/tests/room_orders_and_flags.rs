@@ -178,7 +178,7 @@ fn removing_a_site_gives_half_of_its_energy_back() {
     let mut w = world(3, &[mine]);
     tick(&mut w, "guest", &[("removeConstructionSite", r#"{"id":"s"}"#)]);
     assert!(of_type(&w, "constructionSite").is_empty());
-    assert_eq!(of_type(&w, "energy").iter().map(|e| num(e, "energy")).collect::<Vec<_>>(), [50.0]);
+    assert_eq!(of_type(&w, "energy").iter().map(|e| num(e, "energy")).collect::<Vec<_>>(), [49.0], "a new pile loses 1 at once");
 }
 
 const FLAG: &str = r#"{"roomName":"E1N1","name":"a|b~c","color":3,"secondaryColor":4,"x":0,"y":49}"#;
@@ -283,7 +283,7 @@ fn a_refund_fills_the_container_on_the_tile_first() {
     let mut w = world(3, &[mine, container]);
     tick(&mut w, "owner", &[("removeConstructionSite", r#"{"id":"s"}"#)]);
     assert_eq!(of_type(&w, "container")[0].get("store").and_then(Val::as_obj).map(|s| num(s, "energy")), Some(2000.0));
-    assert_eq!(num(&of_type(&w, "energy")[0], "energy"), 30.0);
+    assert_eq!(num(&of_type(&w, "energy")[0], "energy"), 29.0);
 }
 
 #[test]
@@ -315,6 +315,8 @@ fn a_flag_can_move_to_a_room_without_objects() {
 #[test]
 fn a_construction_site_alone_does_not_show_its_player_the_room() {
     let mut w = world(2, &[]);
+    let nobodys = obj(&format!(r#"{{"_id":"c0","type":"controller","room":"{ROOM}","x":40,"y":40,"level":0}}"#));
+    w.rooms.insert(ROOM.into(), Arc::new(RoomSnapshot::new(ROOM.into(), vec![Doc::new(1, nobodys)])));
     w.index.presence.clear();
     place(&mut w, "owner", &[site("road", 10, 10)]);
     assert_eq!(of_type(&w, "constructionSite").len(), 1);

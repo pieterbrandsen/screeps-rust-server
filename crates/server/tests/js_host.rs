@@ -119,6 +119,29 @@ fn a_bot_plays_and_keeps_its_memory_across_an_upload() {
 }
 
 #[test]
+fn a_bot_trades_and_makes_power_creeps() {
+    let code = "module.exports.loop = () => {
+        if (Memory.done) {
+            const mine = Object.values(Game.market.orders);
+            console.log(mine.length, mine[0].resourceType, mine[0].price, mine[0].remainingAmount, Game.market.credits);
+            console.log(Object.keys(Game.powerCreeps).join(), Game.powerCreeps.Op.className);
+            return;
+        }
+        Memory.done = 1;
+        console.log(Game.market.createOrder('buy', 'pixel', 2, 10), PowerCreep.create('Op', POWER_CLASS.OPERATOR));
+    };";
+    let mut g = Game::new(&[("alice", code)]);
+    let alice = g.world.users.get_mut("alice").unwrap();
+    (alice.money, alice.power) = (1_000_000.0, 5000.0);
+    let out = g.tick().remove("alice").unwrap();
+    assert_eq!((lines(&out), &out.console_error), (vec!["0 0"], &None));
+    let out = g.tick().remove("alice").unwrap();
+    assert_eq!(out.console_error, None);
+    // The fee is 5% of what the order is worth.
+    assert_eq!(lines(&out), ["1 pixel 2 10 999", "Op operator"]);
+}
+
+#[test]
 fn an_endless_loop_costs_only_its_own_player() {
     let code = "module.exports.loop = () => { console.log(Game.time); if (Memory.spin) while (true) {} Memory.spin = 1; };";
     let mut g = Game::new(&[("alice", COUNTER), ("eve", code)]);

@@ -62,6 +62,9 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
                                     world.ids.reserve_imported(pid);
                                 }
                             }
+                            if let (Some(id), Some(Val::Obj(_))) = (obj.get("_id").and_then(Val::as_str), obj.get("interRoom")) {
+                                world.index.movers.push(id.to_string());
+                            }
                             if let Some(u) = crate::world::vision_owner(&obj) {
                                 world
                                     .index

@@ -8,10 +8,8 @@
 //! - pull train validation & edge-tile fatigue reset
 
 use crate::atom;
-use crate::bulk::{Bulk, Target};
 use crate::constants::{
-    is_obstacle_type, CARRY_CAPACITY, ROAD_WEAROUT, ROAD_WEAROUT_POWER_CREEP, TERRAIN_MASK_SWAMP,
-    TERRAIN_MASK_WALL,
+    is_obstacle_type, CARRY_CAPACITY, TERRAIN_MASK_WALL,
 };
 use crate::live::{to_number, truthy, Node, RoomObjects, V};
 use crate::world::RoomTerrain;
@@ -21,6 +19,8 @@ use std::rc::Rc;
 pub struct Movement {
     /// Tile `(x, y)` -> list of objects requesting to enter, in registration order.
     matrix: HashMap<(i32, i32), Vec<Rc<Node>>>,
+    /// The requested tiles in the order they were first asked for, so that a tick can be repeated.
+    order: Vec<(i32, i32)>,
     /// Resolved tile `(x, y)` -> winning object.
     resolved: HashMap<(i32, i32), Rc<Node>>,
     /// Object ID -> resolved destination `(x, y)` (or `None` if cancelled).
@@ -39,6 +39,7 @@ impl Movement {
     pub fn new() -> Self {
         Self {
             matrix: HashMap::new(),
+            order: Vec::new(),
             resolved: HashMap::new(),
             objects: HashMap::new(),
             affected_cnt: HashMap::new(),
@@ -49,6 +50,7 @@ impl Movement {
     #[inline]
     pub fn clear(&mut self) {
         self.matrix.clear();
+        self.order.clear();
         self.resolved.clear();
         self.objects.clear();
         self.affected_cnt.clear();
@@ -57,7 +59,11 @@ impl Movement {
     pub fn add(&mut self, obj: &Rc<Node>, dx: i32, dy: i32) {
         let x = (to_number(&obj.get("x")) as i32 + dx).clamp(0, 49);
         let y = (to_number(&obj.get("y")) as i32 + dy).clamp(0, 49);
-        self.matrix.entry((x, y)).or_default().push(obj.clone());
+        let asked = self.matrix.entry((x, y)).or_default();
+        if asked.is_empty() {
+            self.order.push((x, y));
+        }
+        asked.push(obj.clone());
         *self.affected_cnt.entry((x, y)).or_insert(0) += 1;
     }
 
@@ -98,7 +104,7 @@ impl Movement {
 
     pub fn check(&mut self, room_objects: &RoomObjects, terrain: &RoomTerrain, safe_mode_user: Option<&str>) {
         // Resolve each contested tile using vanilla rate1..rate4, preserving registration order on ties.
-        let keys: Vec<(i32, i32)> = self.matrix.keys().copied().collect();
+        let keys = self.order.clone();
         for &(x, y) in &keys {
             let candidates = &self.matrix[&(x, y)];
             let winner = if candidates.len() == 1 {
@@ -153,8 +159,7 @@ impl Movement {
         }
 
         // Validate pull links, canMove, and obstacles; cascade removals to followers.
-        let resolved_keys: Vec<(i32, i32)> = self.resolved.keys().copied().collect();
-        for pos in resolved_keys {
+        for pos in keys {
             let Some(obj) = self.resolved.get(&pos).cloned() else {
                 continue;
             };
@@ -176,6 +181,8 @@ impl Movement {
                 self.remove_from_resolved(pos);
             }
         }
+        // From here on a tile is taken only by the one that really moves there.
+        self.matrix.clear();
     }
 
     fn remove_from_resolved(&mut self, pos: (i32, i32)) {
@@ -249,101 +256,10 @@ impl Movement {
         (terrain.at(x as usize, y as usize) & TERRAIN_MASK_WALL) != 0 && !has_road
     }
 
-    pub fn execute(
-        &self,
-        obj: &Rc<Node>,
-        room_objects: &RoomObjects,
-        terrain: &RoomTerrain,
-        bulk: &mut Bulk,
-        controller_user: Option<&str>,
-        safe_mode_active: bool,
-        game_time: u64,
-        on_stomp_site: &mut impl FnMut(i32, i32, f64),
-    ) -> Option<(i32, i32)> {
-        let Some(V::Str(id)) = Some(obj.get("_id")) else {
-            return None;
-        };
-        let Some(Some((mx, my))) = self.objects.get(id.as_ref()).copied() else {
-            return None;
-        };
-        if !can_move(obj) {
-            return None;
-        }
-        let cell = room_objects.near(mx, my);
-        let mut fatigue_rate = 2.0f64;
-        if (terrain.at(mx as usize, my as usize) & TERRAIN_MASK_SWAMP) != 0 {
-            fatigue_rate = 10.0;
-        }
-        for c in &cell {
-            if c.get("type").as_str() == Some("swamp") {
-                fatigue_rate = 10.0;
-            }
-        }
-        let obj_type_v = obj.get("type");
-        let obj_type = obj_type_v.as_str().unwrap_or("");
-        for c in &cell {
-            if c.get("type").as_str() == Some("road") {
-                fatigue_rate = 1.0;
-                let cur_decay = to_number(&c.get("nextDecayTime"));
-                let wear = if obj_type == "powerCreep" {
-                    ROAD_WEAROUT_POWER_CREEP
-                } else {
-                    ROAD_WEAROUT * body_len(obj) as f64
-                };
-                let patch = V::empty_obj();
-                patch.set(atom!("nextDecayTime"), V::Num(cur_decay - wear));
-                let _ = bulk.update(Target::Obj(c.clone()), &patch);
-                break;
-            }
-        }
-
-        let obj_user_v = obj.get("user");
-        let obj_user = obj_user_v.as_str().unwrap_or("");
-        if !safe_mode_active || controller_user == Some(obj_user) {
-            for c in &cell {
-                if c.get("type").as_str() == Some("constructionSite")
-                    && c.get("user").as_str() != Some(obj_user)
-                {
-                    let prog = to_number(&c.get("progress"));
-                    bulk.remove(Target::Obj(c.clone()));
-                    if prog > 1.0 {
-                        on_stomp_site(mx, my, (prog / 2.0).floor());
-                    }
-                }
-            }
-        }
-
-        let ox = to_number(&obj.get("x")) as i32;
-        let oy = to_number(&obj.get("y")) as i32;
-        let to_edge = (mx == 0 || mx == 49 || my == 0 || my == 49)
-            && !(ox == 0 || ox == 49 || oy == 0 || oy == 49);
-
-        let _ = game_time;
-        let patch = V::empty_obj();
-        patch.set(atom!("x"), V::Num(mx as f64));
-        patch.set(atom!("y"), V::Num(my as f64));
-        if to_edge {
-            patch.set(atom!("fatigue"), V::Num(0.0));
-            obj.set(atom!("_fatigue"), V::Num(0.0));
-            let _ = bulk.update(Target::Obj(obj.clone()), &patch);
-        } else {
-            let _ = bulk.update(Target::Obj(obj.clone()), &patch);
-            if obj_type == "creep" {
-                let weight = calc_non_carry_weight(obj) + calc_resources_weight(obj);
-                let add_f = (weight as f64) * fatigue_rate;
-                let cur = to_number(&obj.get("_fatigue"));
-                let next_f = if cur.is_nan() {
-                    to_number(&obj.get("fatigue")).max(0.0) + add_f
-                } else {
-                    cur + add_f
-                };
-                obj.set(atom!("_fatigue"), V::Num(next_f));
-                let fp = V::empty_obj();
-                fp.set(atom!("fatigue"), V::Num(next_f));
-                let _ = bulk.update(Target::Obj(obj.clone()), &fp);
-            }
-        }
-        Some((mx, my))
+    /// Where the object goes this tick, once every contested tile is decided.
+    pub fn destination(&self, obj: &Rc<Node>) -> Option<(i32, i32)> {
+        let to = self.objects.get(obj.get("_id").as_str()?).copied().flatten()?;
+        can_move(obj).then_some(to)
     }
 }
 
@@ -366,13 +282,6 @@ pub fn can_move(obj: &Rc<Node>) -> bool {
     false
 }
 
-fn body_len(obj: &Rc<Node>) -> usize {
-    match obj.get("body") {
-        V::Arr(a) => a.borrow().len(),
-        _ => 0,
-    }
-}
-
 fn calc_move_effectiveness(obj: &Rc<Node>) -> f64 {
     let mut power = 0.0;
     if let V::Arr(body) = obj.get("body") {
@@ -391,7 +300,7 @@ fn calc_move_effectiveness(obj: &Rc<Node>) -> f64 {
     power
 }
 
-fn calc_non_carry_weight(obj: &Rc<Node>) -> usize {
+pub fn calc_non_carry_weight(obj: &Rc<Node>) -> usize {
     match obj.get("body") {
         V::Arr(body) => body
             .borrow()

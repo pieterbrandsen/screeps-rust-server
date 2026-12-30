@@ -20,6 +20,29 @@ pub enum FieldType {
     UserText,
 }
 
+/// Every order that `intent_schema` knows.
+pub fn intent_names() -> &'static [&'static str] {
+    INTENT_NAMES
+}
+
+const INTENT_NAMES: &[&str] = &[
+    "notify", "createConstructionSite", "createFlag", "destroyStructure", "removeConstructionSite",
+    "removeFlag", "cancelOrder", "changeOrderPrice", "createOrder", "createPowerCreep", "deal",
+    "deletePowerCreep", "extendOrder", "renamePowerCreep", "spawnPowerCreep", "suicidePowerCreep",
+    "upgradePowerCreep", "activateSafeMode", "attack", "attackController", "boostCreep", "build",
+    "cancelSpawning", "claimController", "createCreep", "destroy", "dismantle", "drop", "enableRoom",
+    "generateSafeMode", "harvest", "heal", "launchNuke", "move", "notifyWhenAttacked", "observeRoom",
+    "pickup", "processPower", "produce", "pull", "rangedAttack", "rangedHeal", "rangedMassAttack",
+    "recycleCreep", "renew", "renewCreep", "reverseReaction", "runReaction", "remove", "repair",
+    "reserveController", "say", "send", "setColor", "setPosition", "setPublic", "setSpawnDirections",
+    "signController", "suicide", "transfer", "unboostCreep", "unclaim", "upgradeController", "usePower",
+    "withdraw",
+];
+
+/// Orders the official engine once had and no part of its game API sends. Nothing carries them out,
+/// so they are refused instead of accepted.
+pub const UNSUPPORTED_INTENTS: &[&str] = &["destroy", "remove", "setColor", "setPosition"];
+
 pub fn intent_schema(name: &str) -> Option<&'static [(&'static str, FieldType)]> {
     use FieldType::*;
     Some(match name {
@@ -247,6 +270,14 @@ pub fn sanitize_user_intents(raw: &Obj) -> Obj {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_of_orders_is_the_schema() {
+        assert!(intent_names().iter().all(|n| intent_schema(n).is_some()));
+        let source = include_str!("system.rs");
+        let arms = source.lines().filter(|l| l.starts_with("        \"") && l.contains("\" => &[")).count();
+        assert_eq!(arms, intent_names().len());
+    }
     use crate::atom;
 
     #[test]

@@ -2,14 +2,23 @@
 // parity: FAITHFUL
 //! Room & global tick processor (P3 parallel active rooms, P4 serial install/IDs/seq, P5 global).
 
-pub mod combat;
+pub mod controllers;
+pub mod creeps;
 pub mod global;
+pub mod global_market;
+pub mod global_power;
 pub mod hot_room;
 pub mod market;
 pub mod movement;
+pub mod power_creeps;
 pub mod room_orders;
 pub mod room_tick;
+pub mod rules;
+pub mod scope;
+pub mod source;
+pub mod spawns;
 pub mod structures;
+pub mod upkeep;
 
 use crate::doc::DocRef;
 use crate::world::RoomSnapshot;

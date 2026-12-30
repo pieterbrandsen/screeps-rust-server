@@ -22,4 +22,5 @@ pub mod processor;
 pub mod runner;
 pub mod system;
 pub mod tick;
+pub mod wire;
 pub mod world;

@@ -4,13 +4,16 @@
 //! and optionally a `snapshot-drop` sender so old `WorldView` snapshots drop off
 //! the tick thread.
 
-use crate::doc::{Doc, DocRef, Val};
+use crate::doc::{Doc, DocRef, Obj, Val};
 use crate::hooks::{EngineHooks, ProcessorHooks};
+use crate::intents::TypedIntent;
+use crate::processor::hot_room::{HotRoomResult, HotRoomState};
 use crate::processor::room_orders::PlayerOrders;
 use crate::processor::room_tick::{process_room_m1, RoomIntents};
+use crate::processor::scope::{Around, Effects};
 use crate::runner::{make, RunJob, RunOutput};
 use crate::system::sanitize_intent;
-use crate::world::{vision_owner, Command, RoomSnapshot, World, WorldView};
+use crate::world::{Command, RoomSnapshot, World, WorldView};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::Sender;
@@ -77,6 +80,41 @@ impl TickEngine {
         }
     }
 
+    /// Adds what changed in a room to its history of this tick.
+    fn record_history(&mut self, world: &World, room: &str, tick: u64, changes: Vec<(String, Option<DocRef>)>) {
+        let Some(cb) = self.engine_hooks.history_buffered.clone() else { return };
+        if changes.is_empty() {
+            return;
+        }
+        let size = self.history_chunk_size.max(1);
+        let base = (tick / size) * size;
+        if self.history_buffers.get(room).is_some_and(|(prev_base, _)| *prev_base != base) {
+            flush_one_history(&mut self.history_buffers, &cb, world, room);
+        }
+        let (_, ticks) = self.history_buffers.entry(room.to_string()).or_insert_with(|| (base, Vec::new()));
+        let mut json = match ticks.last_mut() {
+            Some((last, json)) if *last == tick => {
+                let mut open = std::mem::take(json);
+                open.pop();
+                ticks.pop();
+                open.push(',');
+                open
+            }
+            _ => String::from("{"),
+        };
+        for (i, (id, doc)) in changes.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push('"');
+            json.push_str(id);
+            json.push_str("\":");
+            json.push_str(doc.as_ref().map_or("null", |d| d.json()));
+        }
+        json.push('}');
+        ticks.push((tick, json));
+    }
+
     /// Executes one full barriered tick: P0 -> P1 -> P2 -> P3 -> P4 -> P5 -> P6.
     pub fn step<R>(
         &mut self,
@@ -138,9 +176,16 @@ impl TickEngine {
         };
         let p1_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p1);
 
+        // If subscribers or history are active, materialize any resident hot rooms back to snapshots.
+        let hot_enabled = !self.publish_view && self.engine_hooks.history_buffered.is_none();
+        if !hot_enabled && !world.hot_rooms.is_empty() {
+            world.flush_all_hot_rooms();
+        }
+
         // P2: Serial save, billing, and intent routing.
         let t_p2 = util::sys::thread_cpu_time_ns();
         let mut room_intents: HashMap<String, RoomIntents> = HashMap::new();
+        let mut typed_room_intents: HashMap<String, Vec<TypedIntent>> = HashMap::new();
         let mut room_orders: HashMap<String, Vec<(String, PlayerOrders)>> = HashMap::new();
         let custom_intents = HashMap::new();
         let mut global_intents: Vec<(String, crate::intents::UserIntents)> = Vec::new();
@@ -151,6 +196,18 @@ impl TickEngine {
             }
             if !out.intents.global.is_empty() {
                 global_intents.push((out.user_id.clone(), out.intents.clone()));
+            }
+            // Route typed intents (used by zero-alloc native runners).
+            for ti in &out.intents.typed {
+                if let Some(room_name) = world.index.object_room.get(ti.actor_id().as_str()) {
+                    typed_room_intents
+                        .entry(room_name.clone())
+                        .or_default()
+                        .push(ti.clone());
+                    if let Some(ridx) = world.meta.index_of(room_name) {
+                        world.active.insert(ridx);
+                    }
+                }
             }
             // Route object intents to their owning room. A player's code can hand in any order it
             // likes, so an order for another player's object is dropped here.
@@ -211,9 +268,12 @@ impl TickEngine {
         // Mark rooms with player presence as active only when they have intents or a due timer (O(1)).
         for rooms_set in world.index.presence.values() {
             for name in rooms_set {
-                if !room_intents.contains_key(name) {
+                if !room_intents.contains_key(name)
+                    && !typed_room_intents.contains_key(name)
+                    && !world.hot_rooms.contains_key(name)
+                {
                     if let Some(snap) = world.rooms.get(name) {
-                        if game_time < snap.next_wake_tick {
+                        if game_time < snap.due(game_time) {
                             continue;
                         }
                     }
@@ -246,8 +306,58 @@ impl TickEngine {
 
         let p2_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p2);
 
-        // P3: Parallel active room processing.
+        // P3: Active room processing — typed SoA fast-path for eligible native-only rooms,
+        // parallel vanilla `process_room_m1` for everything else.
         let t_p3 = util::sys::thread_cpu_time_ns();
+        let mut fallback_rooms: Vec<String> = Vec::new();
+        let empty_typed: Vec<TypedIntent> = Vec::new();
+        let mut hot_gcl_deltas: Vec<(String, f64)> = Vec::new();
+        for rname in &active_rooms {
+            let has_dynamic = room_intents.contains_key(rname) || room_orders.contains_key(rname);
+            let typed_slice = typed_room_intents.get(rname).map_or(empty_typed.as_slice(), Vec::as_slice);
+            let try_hot = hot_enabled
+                && !has_dynamic
+                && (world.hot_rooms.contains_key(rname)
+                    || (!typed_slice.is_empty()
+                        && world.rooms.get(rname).is_some_and(|s| HotRoomState::is_eligible(s))));
+            if try_hot {
+                if !world.hot_rooms.contains_key(rname) {
+                    if let Some(snap) = world.rooms.get(rname) {
+                        let mut hot = HotRoomState::new();
+                        hot.load_from_snapshot(snap);
+                        world.hot_rooms.insert(rname.clone(), hot);
+                    }
+                }
+                if let (Some(hot), Some(terrain)) =
+                    (world.hot_rooms.get_mut(rname), world.terrain.get(rname))
+                {
+                    match hot.process_tick(terrain, typed_slice, game_time) {
+                        HotRoomResult::Processed { gcl_delta, .. } => {
+                            if let Some((owner_id, amt)) = gcl_delta {
+                                hot_gcl_deltas.push((owner_id.as_str().to_string(), amt));
+                            }
+                            continue;
+                        }
+                        HotRoomResult::Fallback => {
+                            world.flush_hot_room(rname);
+                        }
+                    }
+                }
+            } else if world.hot_rooms.contains_key(rname) {
+                world.flush_hot_room(rname);
+            }
+            if !typed_slice.is_empty() {
+                let ri = room_intents.entry(rname.clone()).or_default();
+                for ti in typed_slice {
+                    merge_typed_into_room_intents(ri, ti);
+                }
+            }
+            fallback_rooms.push(rname.clone());
+        }
+
+        let world_ref: &World = world;
+        let now_ms = world.policy.vclock.now_ms();
+        let world_size = world.meta.width.max(world.meta.height) as i32;
         let rooms_ref = &world.rooms;
         let terrain_ref = &world.terrain;
         let intents_ref = &room_intents;
@@ -259,40 +369,68 @@ impl TickEngine {
             let snap = rooms_ref.get(rname).unwrap();
             let terrain = terrain_ref.get(rname).unwrap();
             let r_intents = intents_ref.get(rname).unwrap_or(&empty_intents);
-            let mut gcl_delta: HashMap<String, f64> = HashMap::new();
+            let mut effects = Effects::default();
+            let is_ahead = |times: &[Option<u64>]| {
+                let until = world_ref.meta.index_of(rname).and_then(|i| times.get(i)).copied().flatten().unwrap_or(0);
+                until > now_ms
+            };
+            let novice = is_ahead(&world_ref.meta.novice);
+            let around = Around {
+                rooms: rooms_ref,
+                users: &world_ref.users,
+                now_ms,
+                world_size,
+                novice,
+                protected: novice || is_ahead(&world_ref.meta.respawn_area),
+            };
             let res = process_room_m1(
                 snap,
                 terrain,
                 r_intents,
                 orders_ref.get(rname).map_or(&[], Vec::as_slice),
-                &mut gcl_delta,
+                around,
+                &mut effects,
                 game_time,
                 hooks_ref,
             );
-            (res, gcl_delta)
+            (res, effects)
         };
-        let p3_results = if active_rooms.len() <= 2 {
-            active_rooms.iter().map(run_p3_room).collect()
+        let p3_results = if fallback_rooms.len() <= 2 {
+            fallback_rooms.iter().map(run_p3_room).collect()
         } else {
-            self.pool.map_dyn(active_rooms.len(), |i| run_p3_room(&active_rooms[i]))
+            self.pool.map_dyn(fallback_rooms.len(), |i| run_p3_room(&fallback_rooms[i]))
         };
 
         let p3_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p3);
 
         // P4: Serial install, Feistel ID & global `seq` assignment, and index deltas.
         let t_p4 = util::sys::thread_cpu_time_ns();
+        for (owner, amt) in hot_gcl_deltas {
+            if let Some(u) = world.users.get_mut(&owner) {
+                u.gcl += amt;
+            }
+        }
         let mut crashed_rooms = Vec::new();
-        for (res, gcl_delta) in p3_results {
+        let mut launched: Vec<(String, Vec<DocRef>)> = Vec::new();
+        for (res, effects) in p3_results {
             if let Some(crash) = res.outcome.crash {
                 crashed_rooms.push((crash.room, crash.message));
                 continue;
             }
-            for (owner, amt) in gcl_delta {
+            for (owner, amt) in effects.gcl {
                 if let Some(u) = world.users.get_mut(&owner) {
                     u.gcl += amt;
                 }
             }
+            for (owner, amt) in effects.power {
+                if let Some(u) = world.users.get_mut(&owner) {
+                    u.power += amt;
+                }
+            }
             if res.unchanged {
+                if res.outcome.crash.is_none() {
+                    world.settle_room(&res.outcome.room);
+                }
                 continue;
             }
             let room_name = res.outcome.room;
@@ -300,8 +438,8 @@ impl TickEngine {
                 world.index.object_room.remove(rid);
             }
             let mut docs: Vec<DocRef> = res.surviving_docs;
-            let mut new_presence: Vec<(String, String)> = Vec::new();
-            let mut inserted_docs: Vec<DocRef> = Vec::new();
+            let mut elsewhere: HashMap<String, Vec<DocRef>> = HashMap::new();
+            let mut changes: Vec<(String, Option<DocRef>)> = Vec::new();
             for mut ins in res.pending_inserts {
                 let id = world.ids.next_id();
                 let seq = world.ids.next_seq();
@@ -309,94 +447,57 @@ impl TickEngine {
                 if ins.data.get("room").is_none() {
                     ins.data.set(crate::atom!("room"), Val::str(room_name.as_str()));
                 }
-                if let Some(u) = vision_owner(&ins.data) {
-                    new_presence.push((u.to_string(), room_name.clone()));
-                }
-                world
-                    .index
-                    .object_room
-                    .insert(id.to_string(), room_name.clone());
+                let room = ins.data.get("room").and_then(Val::as_str).unwrap_or(&room_name).to_string();
                 let doc = Doc::new(seq, ins.data);
-                if self.engine_hooks.history_buffered.is_some() {
-                    inserted_docs.push(doc.clone());
+                if room != room_name {
+                    elsewhere.entry(room).or_default().push(doc);
+                    continue;
                 }
+                world.index.object_room.insert(id.to_string(), room);
+                changes.push((id.to_string(), Some(doc.clone())));
                 docs.push(doc);
             }
-            for (u, r) in new_presence {
-                world.index.presence.entry(u).or_default().insert(r);
-            }
             for d in &res.outcome.updated_docs {
-                if d.get("type").and_then(Val::as_str) == Some("terminal")
-                    && matches!(d.get("send"), Some(Val::Obj(_)))
-                {
-                    if let Some(id) = d.id() {
-                        world.index.terminal_sends.push((room_name.clone(), id.to_string()));
-                    }
+                let Some(id) = d.id() else { continue };
+                if matches!(d.get("send"), Some(Val::Obj(_))) {
+                    world.index.terminal_sends.push((room_name.clone(), id.to_string()));
                 }
-            }
-            if let Some(cb) = self.engine_hooks.history_buffered.clone() {
-                if !res.outcome.updated_docs.is_empty()
-                    || !inserted_docs.is_empty()
-                    || !res.outcome.removed_ids.is_empty()
-                {
-                    let chunk_size = self.history_chunk_size.max(1);
-                    let base = (game_time / chunk_size) * chunk_size;
-                    let mut tick_json = String::with_capacity(256);
-                    tick_json.push('{');
-                    let mut first = true;
-                    for d in res.outcome.updated_docs.iter().chain(inserted_docs.iter()) {
-                        if let Some(id) = d.id() {
-                            if !first {
-                                tick_json.push(',');
-                            }
-                            first = false;
-                            tick_json.push('"');
-                            tick_json.push_str(id);
-                            tick_json.push_str("\":");
-                            tick_json.push_str(d.json());
-                        }
-                    }
-                    for rid in &res.outcome.removed_ids {
-                        if !first {
-                            tick_json.push(',');
-                        }
-                        first = false;
-                        tick_json.push('"');
-                        tick_json.push_str(rid);
-                        tick_json.push_str("\":null");
-                    }
-                    tick_json.push('}');
-                    if self
-                        .history_buffers
-                        .get(&room_name)
-                        .is_some_and(|(prev_base, _)| *prev_base != base)
-                    {
-                        flush_one_history(
-                            &mut self.history_buffers,
-                            &cb,
-                            world,
-                            &room_name,
-                        );
-                    }
-                    self.history_buffers
-                        .entry(room_name.clone())
-                        .or_insert_with(|| (base, Vec::new()))
-                        .1
-                        .push((game_time, tick_json));
+                if matches!(d.get("interRoom"), Some(Val::Obj(_))) && !world.index.movers.iter().any(|m| m == id) {
+                    world.index.movers.push(id.to_string());
                 }
+                changes.push((id.to_string(), Some(d.clone())));
             }
-            let mut snap = RoomSnapshot::new(room_name.clone(), docs);
+            changes.extend(res.outcome.removed_ids.iter().map(|id| (id.clone(), None)));
+            self.record_history(world, &room_name, game_time, changes);
+            let mut snap = RoomSnapshot::new(room_name, docs);
             snap.last_active = game_time;
-            world.rooms.insert(room_name, Arc::new(snap));
-            world.rooms_dirty = true;
-            world.access.dirty = true;
+            world.install_room(Arc::new(snap));
+            for (room, new) in elsewhere {
+                launched.push((room, new));
+            }
+        }
+        // What one room sent into another, such as a nuke, after every room has its own new state.
+        for (room, new) in launched {
+            world.flush_hot_room(&room);
+            let Some(prev) = world.rooms.get(&room).cloned() else { continue };
+            for doc in &new {
+                world.index.object_room.insert(doc.id().unwrap_or_default().to_string(), room.clone());
+            }
+            let changes = new.iter().map(|d| (d.id().unwrap_or_default().to_string(), Some(d.clone()))).collect();
+            self.record_history(world, &room, game_time, changes);
+            let mut snap = RoomSnapshot::new(room, prev.objects.iter().cloned().chain(new).collect());
+            snap.last_active = prev.last_active;
+            world.install_room(Arc::new(snap));
         }
 
         let p4_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p4);
 
         // P5: Global phase (inter-room terminal sends, market, power).
         let t_p5 = util::sys::thread_cpu_time_ns();
-        crate::processor::global::process_global(world, &global_intents, game_time);
+        // The history shows these with the next tick, when players see them too.
+        for (room, id, doc) in crate::processor::global::process_global(world, &global_intents, game_time) {
+            self.record_history(world, &room, game_time + 1, vec![(id, doc)]);
+        }
         world.active.clear();
         let p5_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p5);
 
@@ -457,6 +558,42 @@ impl TickEngine {
             p4_ns,
             p5_ns,
             p6_ns,
+        }
+    }
+}
+
+fn merge_typed_into_room_intents(ri: &mut RoomIntents, ti: &TypedIntent) {
+    let actor = ti.actor_id().as_str().to_string();
+    let entry = ri.entry(actor).or_default();
+    let mut payload = Obj::new();
+    match ti {
+        TypedIntent::Move { direction, .. } => {
+            payload.set(crate::atom!("direction"), Val::Num(*direction as f64));
+            entry.insert("move".to_string(), payload);
+        }
+        TypedIntent::Harvest { target, .. }
+        | TypedIntent::UpgradeController { target, .. }
+        | TypedIntent::Build { target, .. }
+        | TypedIntent::Repair { target, .. }
+        | TypedIntent::Pickup { target, .. }
+        | TypedIntent::Attack { target, .. }
+        | TypedIntent::RangedAttack { target, .. }
+        | TypedIntent::Heal { target, .. }
+        | TypedIntent::RangedHeal { target, .. } => {
+            payload.set(crate::atom!("id"), Val::str(target.as_str()));
+            entry.insert(ti.intent_name().to_string(), payload);
+        }
+        TypedIntent::Transfer { target, resource, amount, .. }
+        | TypedIntent::Withdraw { target, resource, amount, .. } => {
+            payload.set(crate::atom!("id"), Val::str(target.as_str()));
+            payload.set(crate::atom!("resourceType"), Val::str(resource.as_str()));
+            payload.set(crate::atom!("amount"), Val::Num(*amount));
+            entry.insert(ti.intent_name().to_string(), payload);
+        }
+        TypedIntent::Drop { resource, amount, .. } => {
+            payload.set(crate::atom!("resourceType"), Val::str(resource.as_str()));
+            payload.set(crate::atom!("amount"), Val::Num(*amount));
+            entry.insert("drop".to_string(), payload);
         }
     }
 }
