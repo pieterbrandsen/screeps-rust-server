@@ -293,13 +293,53 @@ let _userCodeTs = 1;
 let _userSegments = Object.create(null);
 let _interShard = '';
 let _shardName = 'shard0';
+let _shardObj = { name: 'shard0', type: 'normal', ptr: false };
 let _remoteInterShard = Object.create(null);
 const INTER_SHARD_LIMIT = 100 * 1024;
+const _freeMethods = Object.create(null);
+_freeMethods.say = true;
+_freeMethods.pull = true;
+const _noop = () => {};
+const _emptyArr = [];
+const _heapStatsFn = () => ({ total_heap_size: 0, used_heap_size: 0, heap_size_limit: 512*1024*1024 });
+const _intentsProto = {
+    set(id, name, payload) {
+        if (!this.list[id]) this.list[id] = Object.create(null);
+        if (!_freeMethods[name] && !this.list[id][name]) this.cpu += 0.2;
+        this.list[id][name] = payload;
+    },
+    push(name, payload, maxLen) {
+        if (!this.list[name]) this.list[name] = [];
+        if (maxLen && this.list[name].length >= maxLen) return false;
+        this.list[name].push(payload);
+        this.cpu += 0.2;
+        return true;
+    },
+    pushByName(id, name, payload, maxLen) {
+        if (!this.list[id]) this.list[id] = Object.create(null);
+        if (!this.list[id][name]) this.list[id][name] = [];
+        if (maxLen && this.list[id][name].length >= maxLen) return false;
+        this.list[id][name].push(payload);
+        this.cpu += 0.2;
+        return true;
+    },
+    remove(id, name) {
+        if (this.list[id] && this.list[id][name]) {
+            delete this.list[id][name];
+            this.cpu -= 0.2;
+            return true;
+        }
+        return false;
+    }
+};
 
 globalThis.__krebs_init_world = function(worldSize, accessibleRoomsJson, terrainMap, shardName) {
     globalThis.__krebs_world_size = worldSize;
     _accessibleRoomsJson = accessibleRoomsJson;
-    if (shardName) _shardName = String(shardName);
+    if (shardName) {
+        _shardName = String(shardName);
+        _shardObj = { name: _shardName, type: 'normal', ptr: false };
+    }
     _staticTerrain = {};
     for (const r in terrainMap) {
         const str = terrainMap[r];
@@ -351,8 +391,8 @@ globalThis.__krebs_run_tick = function(dataJson) {
     data.mapGrid = _mapGrid;
     data.accessibleRooms = _accessibleRoomsJson;
     data.staticTerrainData = _staticTerrain;
-    data.customObjectPrototypes = [];
-    data.consoleCommands = [];
+    data.customObjectPrototypes = _emptyArr;
+    data.consoleCommands = _emptyArr;
     data.userMemory = { data: _userMemoryStr };
     // Derive userObjects from roomObjects once in JS instead of duplicating JSON on the wire.
     const uId = data.user._id;
@@ -364,59 +404,27 @@ globalThis.__krebs_run_tick = function(dataJson) {
     }
     data.userObjects = uObjs;
 
-    const freeMethods = Object.create(null);
-    freeMethods.say = true;
-    freeMethods.pull = true;
-    const intents = {
-        list: Object.create(null),
-        cpu: 0,
-        set(id, name, payload) {
-            if (!this.list[id]) this.list[id] = Object.create(null);
-            if (!freeMethods[name] && !this.list[id][name]) this.cpu += 0.2;
-            this.list[id][name] = payload;
-        },
-        push(name, payload, maxLen) {
-            if (!this.list[name]) this.list[name] = [];
-            if (maxLen && this.list[name].length >= maxLen) return false;
-            this.list[name].push(payload);
-            this.cpu += 0.2;
-            return true;
-        },
-        pushByName(id, name, payload, maxLen) {
-            if (!this.list[id]) this.list[id] = Object.create(null);
-            if (!this.list[id][name]) this.list[id][name] = [];
-            if (maxLen && this.list[id][name].length >= maxLen) return false;
-            this.list[id][name].push(payload);
-            this.cpu += 0.2;
-            return true;
-        },
-        remove(id, name) {
-            if (this.list[id] && this.list[id][name]) {
-                delete this.list[id][name];
-                this.cpu -= 0.2;
-                return true;
-            }
-            return false;
-        }
-    };
+    const intents = Object.create(_intentsProto);
+    intents.list = Object.create(null);
+    intents.cpu = 0;
 
     const rawMemory = Object.create(null, {
         get: { value: () => data.userMemory.data },
         set: { value: (v) => { if (typeof v !== 'string') throw new Error('Raw memory value is not a string'); if (rawMemory._parsed) delete rawMemory._parsed; data.userMemory.data = v; } },
         segments: { value: _userSegments },
         interShardSegment: { value: _interShard, writable: true },
-        setActiveSegments: { value: () => {} },
-        setPublicSegments: { value: () => {} },
-        setDefaultPublicSegment: { value: () => {} },
-        setActiveForeignSegment: { value: () => {} },
+        setActiveSegments: { value: _noop },
+        setPublicSegments: { value: _noop },
+        setDefaultPublicSegment: { value: _noop },
+        setActiveForeignSegment: { value: _noop },
     });
 
     let startLoopNs = 0;
     const getUsedCpu = () => ((__krebs_cpu_ns() - startLoopNs) / 1e6) + intents.cpu;
     const fc = _fakeConsole.makeConsole(data.user._id, fn => fn);
-    _game.init(globalThis, _userCode, data, intents, rawMemory, fc, [], data.cpu, getUsedCpu, () => {}, undefined, () => ({ total_heap_size: 0, used_heap_size: 0, heap_size_limit: 512*1024*1024 }), () => {});
+    _game.init(globalThis, _userCode, data, intents, rawMemory, fc, _emptyArr, data.cpu, getUsedCpu, _noop, undefined, _heapStatsFn, _noop);
     if (globalThis.Game && !globalThis.Game.shard) {
-        globalThis.Game.shard = { name: _shardName, type: 'normal', ptr: false };
+        globalThis.Game.shard = _shardObj;
     }
 
     const tSetup = __krebs_cpu_ns();

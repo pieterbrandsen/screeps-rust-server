@@ -282,6 +282,7 @@ mod imp {
     pub struct V8BotRunner {
         isolate: v8::OwnedIsolate,
         context: v8::Global<v8::Context>,
+        run_tick_fn: Option<v8::Global<v8::Function>>,
         pf_terrain: Arc<PfTerrain>,
         api_loaded: bool,
         shard_name: String,
@@ -377,13 +378,20 @@ mod imp {
                 let a_ts = v8::Number::new(tc, 1.0).into();
                 set_c.call(tc, g.into(), &[code_obj.into(), a_ts]).ok_or_else(|| tc_err(tc, "set_code"))?;
 
-                v8::Global::new(tc, ctx)
+                let k_run = v8::String::new(tc, "__krebs_run_tick").unwrap();
+                let run_fn = g
+                    .get(tc, k_run.into())
+                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                    .map(|f| v8::Global::new(tc, f));
+                (v8::Global::new(tc, ctx), run_fn)
             };
+            let (context, run_tick_fn) = context;
             unsafe { isolate.exit(); }
 
             Ok(Self {
                 isolate,
                 context,
+                run_tick_fn,
                 pf_terrain,
                 api_loaded: true,
                 shard_name: shard_name.to_string(),
@@ -453,9 +461,10 @@ mod imp {
                 let tc = &mut v8::TryCatch::new(scope);
 
                 let g = ctx.global(tc);
-                let k_run = v8::String::new(tc, "__krebs_run_tick").unwrap();
-                let run_fn_opt: Option<v8::Local<v8::Function>> =
-                    g.get(tc, k_run.into()).and_then(|v| v.try_into().ok());
+                let run_fn_opt: Option<v8::Local<v8::Function>> = self
+                    .run_tick_fn
+                    .as_ref()
+                    .map(|f| v8::Local::new(tc, f));
                 let Some(run_fn) = run_fn_opt else {
                     stats.error = Some("missing __krebs_run_tick".into());
                     break 'run;
