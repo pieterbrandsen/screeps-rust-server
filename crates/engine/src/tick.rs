@@ -319,22 +319,17 @@ impl TickEngine {
                         tick_json.push_str("\":null");
                     }
                     tick_json.push('}');
-                    let flush_prev = self
+                    if self
                         .history_buffers
                         .get(&room_name)
-                        .is_some_and(|(prev_base, _)| *prev_base != base);
-                    if flush_prev {
-                        if let Some((prev_base, prev_ticks)) =
-                            self.history_buffers.remove(&room_name)
-                        {
-                            let chunk = format_history_chunk(
-                                world.policy.vclock.now_ms(),
-                                &room_name,
-                                prev_base,
-                                &prev_ticks,
-                            );
-                            cb(world, &room_name, prev_base, &chunk);
-                        }
+                        .is_some_and(|(prev_base, _)| *prev_base != base)
+                    {
+                        flush_one_history(
+                            &mut self.history_buffers,
+                            &cb,
+                            world,
+                            &room_name,
+                        );
                     }
                     self.history_buffers
                         .entry(room_name.clone())
@@ -415,6 +410,20 @@ impl TickEngine {
             p4_ns,
             p5_ns,
             p6_ns,
+        }
+    }
+}
+
+fn flush_one_history(
+    buffers: &mut HashMap<String, (u64, Vec<(u64, String)>)>,
+    cb: &Arc<dyn Fn(&World, &str, u64, &str) + Send + Sync>,
+    world: &World,
+    room: &str,
+) {
+    if let Some((base, ticks)) = buffers.remove(room) {
+        if !ticks.is_empty() {
+            let chunk = format_history_chunk(world.policy.vclock.now_ms(), room, base, &ticks);
+            cb(world, room, base, &chunk);
         }
     }
 }

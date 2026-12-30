@@ -241,75 +241,55 @@ fn process_room_inner(
                     continue;
                 }
                 // harvest
-                if let Some(hv) = oi.get("harvest") {
-                    if let Some(tid) = hv.get("id").and_then(Val::as_str) {
-                        if let Some(target) = room_objects.get(tid) {
-                            if handle_harvest(&obj, &target, &mut bulk, game_time)? {
-                                let (tx, ty) = obj_pos(&target);
-                                record_action_xy(&mut action_logs, &obj_id, "harvest", tx, ty);
-                                mutated_in_place = true;
-                            }
-                        }
+                if let Some(target) = intent_target(&room_objects, oi, "harvest") {
+                    if handle_harvest(&obj, &target, &mut bulk, game_time)? {
+                        let (tx, ty) = obj_pos(&target);
+                        record_action_xy(&mut action_logs, &obj_id, "harvest", tx, ty);
+                        mutated_in_place = true;
                     }
                 }
                 // transfer
-                if let Some(tr) = oi.get("transfer") {
-                    if let Some(tid) = tr.get("id").and_then(Val::as_str) {
-                        if let Some(target) = room_objects.get(tid) {
-                            let res = tr
-                                .get("resourceType")
-                                .and_then(Val::as_str)
-                                .unwrap_or("energy");
-                            let amt = tr.get("amount").and_then(Val::as_f64).unwrap_or(0.0);
-                            if let Some(moved) = handle_transfer(&obj, &target, res, amt, &mut bulk)? {
-                                let action = if res == "energy" {
-                                    "transferEnergy"
-                                } else {
-                                    "transfer"
-                                };
-                                let (tx, ty) = obj_pos(&target);
-                                record_action_xy(&mut action_logs, &obj_id, action, tx, ty);
-                                if let Some(cb) = &hooks.actionlog_amounts {
-                                    cb(&prev.name, &obj_id, action, moved);
-                                }
-                                mutated_in_place = true;
-                            }
+                if let Some((tr, target)) = intent_with_target(&room_objects, oi, "transfer") {
+                    let res = tr
+                        .get("resourceType")
+                        .and_then(Val::as_str)
+                        .unwrap_or("energy");
+                    let amt = tr.get("amount").and_then(Val::as_f64).unwrap_or(0.0);
+                    if let Some(moved) = handle_transfer(&obj, &target, res, amt, &mut bulk)? {
+                        let action = if res == "energy" { "transferEnergy" } else { "transfer" };
+                        let (tx, ty) = obj_pos(&target);
+                        record_action_xy(&mut action_logs, &obj_id, action, tx, ty);
+                        if let Some(cb) = &hooks.actionlog_amounts {
+                            cb(&prev.name, &obj_id, action, moved);
                         }
+                        mutated_in_place = true;
                     }
                 }
                 // withdraw
-                if let Some(wd) = oi.get("withdraw") {
-                    if let Some(tid) = wd.get("id").and_then(Val::as_str) {
-                        if let Some(target) = room_objects.get(tid) {
-                            let res = wd
-                                .get("resourceType")
-                                .and_then(Val::as_str)
-                                .unwrap_or("energy");
-                            let amt = wd.get("amount").and_then(Val::as_f64).unwrap_or(0.0);
-                            if let Some(moved) = handle_withdraw(&obj, &target, res, amt, &mut bulk)? {
-                                let (tx, ty) = obj_pos(&target);
-                                record_action_xy(&mut action_logs, &obj_id, "withdraw", tx, ty);
-                                if let Some(cb) = &hooks.actionlog_amounts {
-                                    cb(&prev.name, &obj_id, "withdraw", moved);
-                                }
-                                mutated_in_place = true;
-                            }
+                if let Some((wd, target)) = intent_with_target(&room_objects, oi, "withdraw") {
+                    let res = wd
+                        .get("resourceType")
+                        .and_then(Val::as_str)
+                        .unwrap_or("energy");
+                    let amt = wd.get("amount").and_then(Val::as_f64).unwrap_or(0.0);
+                    if let Some(moved) = handle_withdraw(&obj, &target, res, amt, &mut bulk)? {
+                        let (tx, ty) = obj_pos(&target);
+                        record_action_xy(&mut action_logs, &obj_id, "withdraw", tx, ty);
+                        if let Some(cb) = &hooks.actionlog_amounts {
+                            cb(&prev.name, &obj_id, "withdraw", moved);
                         }
+                        mutated_in_place = true;
                     }
                 }
                 // pickup
-                if let Some(pu) = oi.get("pickup") {
-                    if let Some(tid) = pu.get("id").and_then(Val::as_str) {
-                        if let Some(target) = room_objects.get(tid) {
-                            if let Some(moved) = handle_pickup(&obj, &target, &mut bulk)? {
-                                let (tx, ty) = obj_pos(&target);
-                                record_action_xy(&mut action_logs, &obj_id, "pickup", tx, ty);
-                                if let Some(cb) = &hooks.actionlog_amounts {
-                                    cb(&prev.name, &obj_id, "pickup", moved);
-                                }
-                                mutated_in_place = true;
-                            }
+                if let Some(target) = intent_target(&room_objects, oi, "pickup") {
+                    if let Some(moved) = handle_pickup(&obj, &target, &mut bulk)? {
+                        let (tx, ty) = obj_pos(&target);
+                        record_action_xy(&mut action_logs, &obj_id, "pickup", tx, ty);
+                        if let Some(cb) = &hooks.actionlog_amounts {
+                            cb(&prev.name, &obj_id, "pickup", moved);
                         }
+                        mutated_in_place = true;
                     }
                 }
                 // drop
@@ -329,139 +309,111 @@ fn process_room_inner(
                     }
                 }
                 // upgradeController
-                if let Some(ug) = oi.get("upgradeController") {
-                    if let Some(tid) = ug.get("id").and_then(Val::as_str) {
-                        if let Some(target) = room_objects.get(tid) {
-                            if let Some((owner, amt)) =
-                                handle_upgrade(&obj, &target, &mut bulk, game_time)?
-                            {
-                                let (tx, ty) = obj_pos(&target);
-                                record_action_xy(&mut action_logs, &obj_id, "upgradeController", tx, ty);
-                                *user_gcl_delta.entry(owner).or_insert(0.0) += amt;
-                                mutated_in_place = true;
-                            }
-                        }
+                if let Some(target) = intent_target(&room_objects, oi, "upgradeController") {
+                    if let Some((owner, amt)) =
+                        handle_upgrade(&obj, &target, &mut bulk, game_time)?
+                    {
+                        let (tx, ty) = obj_pos(&target);
+                        record_action_xy(&mut action_logs, &obj_id, "upgradeController", tx, ty);
+                        *user_gcl_delta.entry(owner).or_insert(0.0) += amt;
+                        mutated_in_place = true;
                     }
                 }
                 // build
-                if let Some(bd) = oi.get("build") {
-                    if let Some(tid) = bd.get("id").and_then(Val::as_str) {
-                        if let Some(target) = room_objects.get(tid) {
-                            if handle_build(&obj, &target, &mut bulk, controller_level, game_time)? {
-                                let (tx, ty) = obj_pos(&target);
-                                record_action_xy(&mut action_logs, &obj_id, "build", tx, ty);
-                                mutated_in_place = true;
-                            }
-                        }
+                if let Some(target) = intent_target(&room_objects, oi, "build") {
+                    if handle_build(&obj, &target, &mut bulk, controller_level, game_time)? {
+                        let (tx, ty) = obj_pos(&target);
+                        record_action_xy(&mut action_logs, &obj_id, "build", tx, ty);
+                        mutated_in_place = true;
                     }
                 }
                 // repair
-                if let Some(rp) = oi.get("repair") {
-                    if let Some(tid) = rp.get("id").and_then(Val::as_str) {
-                        if let Some(target) = room_objects.get(tid) {
-                            if handle_repair(&obj, &target, &mut bulk)? {
-                                let (tx, ty) = obj_pos(&target);
-                                record_action_xy(&mut action_logs, &obj_id, "repair", tx, ty);
-                                mutated_in_place = true;
-                            }
-                        }
+                if let Some(target) = intent_target(&room_objects, oi, "repair") {
+                    if handle_repair(&obj, &target, &mut bulk)? {
+                        let (tx, ty) = obj_pos(&target);
+                        record_action_xy(&mut action_logs, &obj_id, "repair", tx, ty);
+                        mutated_in_place = true;
                     }
                 }
                 // attack (melee)
-                if let Some(att) = oi.get("attack") {
-                    if let Some(tid) = att.get("id").and_then(Val::as_str) {
-                        if let Some(target) = room_objects.get(tid) {
-                            let (cx, cy) = obj_pos(&obj);
-                            let (tx, ty) = obj_pos(&target);
-                            if chebyshev_dist(cx, cy, tx, ty) <= 1 {
-                                let dmg = crate::processor::combat::calc_body_effectiveness(
-                                    &obj,
-                                    "attack",
-                                    ATTACK_POWER,
-                                );
-                                if dmg > 0.0 {
-                                    crate::processor::combat::apply_damage(
-                                        &obj,
-                                        &target,
-                                        dmg,
-                                        crate::processor::combat::AttackType::Melee,
-                                        &room_objects,
-                                        safe_mode_user,
-                                        &mut bulk,
-                                    );
-                                    record_action_xy(&mut action_logs, &obj_id, "attack", tx, ty);
-                                    mutated_in_place = true;
-                                }
-                            }
+                if let Some(target) = intent_target(&room_objects, oi, "attack") {
+                    let (cx, cy) = obj_pos(&obj);
+                    let (tx, ty) = obj_pos(&target);
+                    if chebyshev_dist(cx, cy, tx, ty) <= 1 {
+                        let dmg = crate::processor::combat::calc_body_effectiveness(
+                            &obj,
+                            "attack",
+                            ATTACK_POWER,
+                        );
+                        if dmg > 0.0 {
+                            crate::processor::combat::apply_damage(
+                                &obj,
+                                &target,
+                                dmg,
+                                crate::processor::combat::AttackType::Melee,
+                                &room_objects,
+                                safe_mode_user,
+                                &mut bulk,
+                            );
+                            record_action_xy(&mut action_logs, &obj_id, "attack", tx, ty);
+                            mutated_in_place = true;
                         }
                     }
                 }
                 // rangedAttack
-                if let Some(ra) = oi.get("rangedAttack") {
-                    if let Some(tid) = ra.get("id").and_then(Val::as_str) {
-                        if let Some(target) = room_objects.get(tid) {
-                            let (cx, cy) = obj_pos(&obj);
-                            let (tx, ty) = obj_pos(&target);
-                            if chebyshev_dist(cx, cy, tx, ty) <= 3 {
-                                let dmg = crate::processor::combat::calc_body_effectiveness(
-                                    &obj,
-                                    "ranged_attack",
-                                    RANGED_ATTACK_POWER,
-                                );
-                                if dmg > 0.0 {
-                                    crate::processor::combat::apply_damage(
-                                        &obj,
-                                        &target,
-                                        dmg,
-                                        crate::processor::combat::AttackType::Ranged,
-                                        &room_objects,
-                                        safe_mode_user,
-                                        &mut bulk,
-                                    );
-                                    record_action_xy(&mut action_logs, &obj_id, "rangedAttack", tx, ty);
-                                    mutated_in_place = true;
-                                }
-                            }
+                if let Some(target) = intent_target(&room_objects, oi, "rangedAttack") {
+                    let (cx, cy) = obj_pos(&obj);
+                    let (tx, ty) = obj_pos(&target);
+                    if chebyshev_dist(cx, cy, tx, ty) <= 3 {
+                        let dmg = crate::processor::combat::calc_body_effectiveness(
+                            &obj,
+                            "ranged_attack",
+                            RANGED_ATTACK_POWER,
+                        );
+                        if dmg > 0.0 {
+                            crate::processor::combat::apply_damage(
+                                &obj,
+                                &target,
+                                dmg,
+                                crate::processor::combat::AttackType::Ranged,
+                                &room_objects,
+                                safe_mode_user,
+                                &mut bulk,
+                            );
+                            record_action_xy(&mut action_logs, &obj_id, "rangedAttack", tx, ty);
+                            mutated_in_place = true;
                         }
                     }
                 }
                 // heal / rangedHeal
-                if let Some(hl) = oi.get("heal") {
-                    if let Some(tid) = hl.get("id").and_then(Val::as_str) {
-                        if let Some(target) = room_objects.get(tid) {
-                            let (cx, cy) = obj_pos(&obj);
-                            let (tx, ty) = obj_pos(&target);
-                            if chebyshev_dist(cx, cy, tx, ty) <= 1 {
-                                let amt = crate::processor::combat::calc_body_effectiveness(
-                                    &obj,
-                                    "heal",
-                                    HEAL_POWER,
-                                );
-                                let cur = to_number(&target.get("_healToApply")).max(0.0);
-                                target.set(atom!("_healToApply"), V::Num(cur + amt));
-                                record_action_xy(&mut action_logs, &obj_id, "heal", tx, ty);
-                                mutated_in_place = true;
-                            }
-                        }
+                if let Some(target) = intent_target(&room_objects, oi, "heal") {
+                    let (cx, cy) = obj_pos(&obj);
+                    let (tx, ty) = obj_pos(&target);
+                    if chebyshev_dist(cx, cy, tx, ty) <= 1 {
+                        let amt = crate::processor::combat::calc_body_effectiveness(
+                            &obj,
+                            "heal",
+                            HEAL_POWER,
+                        );
+                        let cur = to_number(&target.get("_healToApply")).max(0.0);
+                        target.set(atom!("_healToApply"), V::Num(cur + amt));
+                        record_action_xy(&mut action_logs, &obj_id, "heal", tx, ty);
+                        mutated_in_place = true;
                     }
                 }
-                if let Some(rhl) = oi.get("rangedHeal") {
-                    if let Some(tid) = rhl.get("id").and_then(Val::as_str) {
-                        if let Some(target) = room_objects.get(tid) {
-                            let (cx, cy) = obj_pos(&obj);
-                            let (tx, ty) = obj_pos(&target);
-                            if chebyshev_dist(cx, cy, tx, ty) <= 3 {
-                                let amt = crate::processor::combat::calc_body_effectiveness(
-                                    &obj,
-                                    "heal",
-                                    RANGED_HEAL_POWER,
-                                );
-                                let cur = to_number(&target.get("_healToApply")).max(0.0);
-                                target.set(atom!("_healToApply"), V::Num(cur + amt));
-                                record_action_xy(&mut action_logs, &obj_id, "rangedHeal", tx, ty);
-                                mutated_in_place = true;
-                            }
-                        }
+                if let Some(target) = intent_target(&room_objects, oi, "rangedHeal") {
+                    let (cx, cy) = obj_pos(&obj);
+                    let (tx, ty) = obj_pos(&target);
+                    if chebyshev_dist(cx, cy, tx, ty) <= 3 {
+                        let amt = crate::processor::combat::calc_body_effectiveness(
+                            &obj,
+                            "heal",
+                            RANGED_HEAL_POWER,
+                        );
+                        let cur = to_number(&target.get("_healToApply")).max(0.0);
+                        target.set(atom!("_healToApply"), V::Num(cur + amt));
+                        record_action_xy(&mut action_logs, &obj_id, "rangedHeal", tx, ty);
+                        mutated_in_place = true;
                     }
                 }
                 // signController
@@ -866,6 +818,28 @@ fn process_room_inner(
         surviving_docs,
         unchanged: false,
     })
+}
+
+#[inline]
+fn intent_target(
+    room_objects: &RoomObjects,
+    oi: &HashMap<String, Obj>,
+    key: &str,
+) -> Option<Rc<Node>> {
+    let tid = oi.get(key)?.get("id").and_then(Val::as_str)?;
+    room_objects.get(tid)
+}
+
+#[inline]
+fn intent_with_target<'a>(
+    room_objects: &RoomObjects,
+    oi: &'a HashMap<String, Obj>,
+    key: &str,
+) -> Option<(&'a Obj, Rc<Node>)> {
+    let payload = oi.get(key)?;
+    let tid = payload.get("id").and_then(Val::as_str)?;
+    let target = room_objects.get(tid)?;
+    Some((payload, target))
 }
 
 fn record_action_xy(
