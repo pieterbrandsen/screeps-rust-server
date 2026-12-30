@@ -84,7 +84,7 @@ function add(name, objects, orders, more = {}) {
     }
     const terrain = Object.assign({ [HOME]: plain, [NEXT]: plain }, more.terrain);
     cases.push({
-        name, time: T, ticks: more.ticks || 2, terrain, objects, intents,
+        name, time: T, ticks: more.ticks || 2, repeat: more.repeat, terrain, objects, intents,
         users: ['owner', 'rival'].map(_id => Object.assign(
             { _id, username: _id, gcl: 5000000, power: 0, money: 0, resources: {} }, (more.users || {})[_id])),
         orders: more.orders || [], powerCreeps: more.powerCreeps || [],
@@ -450,5 +450,11 @@ add('stronghold collapses', [controller(8, { user: '2', downgradeTime: T + 4990 
 add('heal without a wound', [creep('a', 'owner', [10, 10], 'heal move')], { a: { heal: { id: 'a' } } }, { ticks: 3 });
 add('harvest the last mineral', [controller(6), creep('a', 'owner', [10, 10], '10work carry move'), mineral('m', [11, 10], { mineralAmount: 3 }), extractor('x', [11, 10])], { a: { harvest: { id: 'm' } } });
 add('withdraw the same energy twice', [controller(3), creep('a', 'owner', [10, 10], 'carry move'), creep('b', 'owner', [12, 10], 'carry move'), container('c', [11, 10], { store: { energy: 50 } })], { a: { withdraw: { id: 'c', resourceType: 'energy', amount: 50 } }, b: { withdraw: { id: 'c', resourceType: 'energy', amount: 50 } } });
+
+// The same order twice changes no object in the second tick, and still has to be gone in the third.
+add('heal twice without a wound', [creep('a', 'owner', [10, 10], 'heal move')], { a: { heal: { id: 'a' } } }, { ticks: 4, repeat: 2 });
+add('say the same twice', [creep('a', 'owner', [10, 10], 'move')], { a: { say: { message: 'hi', isPublic: true } } }, { ticks: 4, repeat: 2 });
+add('mass attack nobody twice', [creep('a', 'owner', [10, 10], 'ranged_attack move')], { a: { rangedMassAttack: {} } }, { ticks: 4, repeat: 2 });
+add('withdraw without a place to carry it', [controller(3), creep('a', 'owner', [10, 10], 'move'), container('c', [11, 10], { store: { energy: 50 } })], { a: { withdraw: { id: 'c', resourceType: 'energy', amount: 50 } } });
 
 module.exports = cases;

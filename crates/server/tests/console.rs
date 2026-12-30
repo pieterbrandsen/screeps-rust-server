@@ -319,4 +319,17 @@ fn the_console_places_a_stronghold_that_unfolds() {
     assert!(rooms.split(' ').any(is_placed), "{rooms}");
     assert_eq!(count("invaderCore"), "1");
     eventually("its towers stand", || count("tower") != "0");
+    let core = say(cli, r#"storage.db["rooms.objects"].findOne({type:"invaderCore"}).then(c => c.room)"#);
+    assert!(say(cli, &format!("strongholds.spawn('{core}')")).contains("room occupied"));
+    // This map is all highway, where no small core settles.
+    assert!(say(cli, &format!("strongholds.expand('{core}')")).contains("Could not expand"));
+    assert_eq!(count("invaderCore"), "1");
+    // Paused, or the job comes round by itself.
+    assert_eq!(say(cli, "system.pauseSimulation()"), "OK");
+    let left = r#"storage.db["users.power_creeps"].count()"#;
+    let old = r#"storage.db.users.insert({_id:"u9",username:"Nine",power:1000}).then(() => storage.db["users.power_creeps"].insert({user:"u9",name:"old",className:"operator",level:0,deleteTime:1})).then(() => "OK")"#;
+    assert_eq!((say(cli, old).as_str(), say(cli, left).as_str()), ("OK", "1"));
+    assert_eq!(say(cli, "system.runCronjob('deletePowerCreeps')"), "OK");
+    assert_eq!(say(cli, left), "0");
+    assert!(say(cli, "system.runCronjob('nonsense')").contains("not found"));
 }

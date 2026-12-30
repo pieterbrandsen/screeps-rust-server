@@ -51,7 +51,7 @@ pub fn generate(job: &mut Job) {
         }
         if let Some(room) = job.pick(&free) {
             // Nothing fits in some rooms, and then the sector goes without until the next time.
-            let _ = place(job, room, None, DEPLOY_TIME);
+            let _ = place(job, room, &Wanted { deploy_in: DEPLOY_TIME, ..Default::default() });
         }
     }
 }
@@ -74,14 +74,31 @@ fn shield(ends: u64) -> Val {
     ]))])
 }
 
-/// Puts a core and the ramparts that show its plan in the room, a certain plan or any that fits.
-pub fn place(job: &mut Job, room: &str, only: Option<&str>, deploy_in: u64) -> Result<(), String> {
+/// Which stronghold is wanted; what is left out is thrown for.
+#[derive(Default, Clone, Copy)]
+pub struct Wanted<'a> {
+    pub template: Option<&'a str>,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    /// Whose it is, or the Invader's.
+    pub user: Option<&'a str>,
+    pub deploy_in: u64,
+}
+
+/// Puts a core and the ramparts that show its plan in the room. The official server returns without a stronghold when
+/// template, x and y are all given; here it comes at that place, as its own help says, or is refused.
+pub fn place(job: &mut Job, room: &str, wanted: &Wanted) -> Result<(), String> {
+    let (only, deploy_in, user) = (wanted.template, wanted.deploy_in, wanted.user.unwrap_or(INVADER));
     let terrain = job.world.terrain.get(room).cloned().ok_or("invalid room")?;
     if only.is_some_and(|name| rules::stronghold(name).is_none()) {
         return Err("invalid template".into());
     }
     let docs = job.docs(room);
-    if docs.iter().any(|o| is_type(&o.obj, "controller") && is_taken(&o.obj)) {
+    let is_occupied = |o: &DocRef| {
+        let holder = o.get("reservation").and_then(Val::as_obj).map(|r| text(r, "user"));
+        !text(&o.obj, "user").is_empty() || holder.is_some_and(|holder| holder != user)
+    };
+    if docs.iter().any(|o| is_type(&o.obj, "controller") && is_occupied(o)) {
         return Err("room occupied".into());
     }
     let mut is_blocked: Vec<bool> = (0..2500).map(|i| terrain.at(i % 50, i / 50) & 1 != 0).collect();
@@ -92,13 +109,14 @@ pub fn place(job: &mut Job, room: &str, only: Option<&str>, deploy_in: u64) -> R
             is_blocked[at] = true;
         }
     }
+    let is_wanted = |at: &(i32, i32)| wanted.x.is_none_or(|x| x == at.0) && wanted.y.is_none_or(|y| y == at.1);
     let mut plans = Vec::new();
     for name in rules::stronghold_names().into_iter().filter(|name| only.is_none_or(|only| only == *name)) {
         let Some(plan) = rules::stronghold(name) else { continue };
         let fits = |at: &(i32, i32)| {
             plan.structures.iter().all(|p| !is_blocked[((at.1 + p.dy) * 50 + at.0 + p.dx) as usize])
         };
-        let spots: Vec<(i32, i32)> = (4..45).flat_map(|x| (4..45).map(move |y| (x, y))).filter(fits).collect();
+        let spots: Vec<(i32, i32)> = (4..45).flat_map(|x| (4..45).map(move |y| (x, y))).filter(is_wanted).filter(fits).collect();
         if !spots.is_empty() {
             plans.push((name, plan, spots));
         }
@@ -113,7 +131,7 @@ pub fn place(job: &mut Job, room: &str, only: Option<&str>, deploy_in: u64) -> R
             ("type", Val::str(part.kind)),
             ("x", Val::Num((x + part.dx) as f64)),
             ("y", Val::Num((y + part.dy) as f64)),
-            ("user", Val::str(INVADER)),
+            ("user", Val::str(user)),
             ("strongholdId", id.clone()),
         ]);
         let more = match part.kind {
@@ -141,7 +159,7 @@ pub fn place(job: &mut Job, room: &str, only: Option<&str>, deploy_in: u64) -> R
     }
     if let Some(controller) = docs.iter().find(|o| is_type(&o.obj, "controller")) {
         job.change(room, controller, |o| {
-            o.set(atom!("user"), Val::str(INVADER));
+            o.set(atom!("user"), Val::str(user));
             o.set(atom!("level"), Val::Num(8.0));
             o.set(atom!("progress"), Val::Num(0.0));
             o.set(atom!("downgradeTime"), Val::Num(deploy_time as f64));
@@ -151,12 +169,19 @@ pub fn place(job: &mut Job, room: &str, only: Option<&str>, deploy_in: u64) -> R
     Ok(())
 }
 
-/// Lets the stronghold in this room spread now, whatever the time.
-pub fn expand_now(job: &mut Job, room: &str) {
+/// Lets the stronghold in this room spread now, whatever the time, and tells whether it did.
+pub fn expand_now(job: &mut Job, room: &str) -> bool {
     let docs = job.docs(room);
-    if let Some(core) = docs.iter().find(|o| is_core(&o.obj) && num(&o.obj, "level") > 0.0) {
-        spread(job, room, core);
+    docs.iter().find(|o| is_core(&o.obj) && num(&o.obj, "level") > 0.0).is_some_and(|core| expand_core(job, room, core))
+}
+
+fn expand_core(job: &mut Job, room: &str, core: &DocRef) -> bool {
+    if is_sheltered(job, room) {
+        return false;
     }
+    let next = job.tick + INVADER_CORE_EXPAND_TIME[(num(&core.obj, "level") as usize).min(5)];
+    job.change(room, core, |o| o.set(atom!("nextExpandTime"), Val::Num(next as f64)));
+    spread(job, room, core)
 }
 
 /// Every stronghold whose time has come puts a small core in the nearest room that is still free.
@@ -165,10 +190,8 @@ pub fn expand(job: &mut Job) {
         let Some(room) = job.world.rooms.get(&name).cloned() else { continue };
         for core in room.objects.iter().filter(|o| is_core(&o.obj)) {
             let is_unfolded = num(&core.obj, "level") > 0.0 && num(&core.obj, "deployTime") == 0.0;
-            if is_unfolded && num(&core.obj, "nextExpandTime") < job.tick as f64 && !is_sheltered(job, &name) {
-                let next = job.tick + INVADER_CORE_EXPAND_TIME[(num(&core.obj, "level") as usize).min(5)];
-                job.change(&name, core, |o| o.set(atom!("nextExpandTime"), Val::Num(next as f64)));
-                spread(job, &name, core);
+            if is_unfolded && num(&core.obj, "nextExpandTime") < job.tick as f64 {
+                expand_core(job, &name, core);
             }
         }
     }
@@ -181,7 +204,7 @@ fn is_sheltered(job: &Job, room: &str) -> bool {
     meta.index_of(room).is_none_or(|i| lasts(meta.novice[i]) || lasts(meta.respawn_area[i]))
 }
 
-fn spread(job: &mut Job, from: &str, core: &DocRef) {
+fn spread(job: &mut Job, from: &str, core: &DocRef) -> bool {
     let names: HashSet<String> = job.normal_rooms().into_iter().collect();
     let mut seen = HashSet::from([from.to_string()]);
     let mut open = VecDeque::from([from.to_string()]);
@@ -213,11 +236,12 @@ fn spread(job: &mut Job, from: &str, core: &DocRef) {
             }
         }
     }
+    false
 }
 
 /// Puts a small core within five tiles of the controller, with nothing around it.
-fn settle(job: &mut Job, room: &str, docs: &[DocRef], controller: &DocRef, parent: &DocRef) {
-    let Some(terrain) = job.world.terrain.get(room).cloned() else { return };
+fn settle(job: &mut Job, room: &str, docs: &[DocRef], controller: &DocRef, parent: &DocRef) -> bool {
+    let Some(terrain) = job.world.terrain.get(room).cloned() else { return false };
     let (cx, cy) = (num(&controller.obj, "x") as i32, num(&controller.obj, "y") as i32);
     let is_open = |x: i32, y: i32| {
         let is_ground = (-1..=1).all(|dx| (-1..=1).all(|dy| terrain.at((x + dx) as usize, (y + dy) as usize) & 1 == 0));
@@ -233,7 +257,7 @@ fn settle(job: &mut Job, room: &str, docs: &[DocRef], controller: &DocRef, paren
         let y = job.between((cy - 5).max(1), (cy + 5).min(48));
         is_open(x, y).then_some((x, y))
     });
-    let Some((x, y)) = found else { return };
+    let Some((x, y)) = found else { return false };
     let mut o = fields(&[
         ("type", Val::str("invaderCore")),
         ("level", Val::Num(0.0)),
@@ -247,6 +271,7 @@ fn settle(job: &mut Job, room: &str, docs: &[DocRef], controller: &DocRef, paren
         o.set(key.clone(), parent.get(key.as_str()).cloned().unwrap_or(Val::Null));
     }
     job.add(room, o);
+    true
 }
 
 #[cfg(test)]
@@ -276,6 +301,54 @@ mod tests {
             assert!((4..=6).contains(&x) && (4..=6).contains(&y) && (x, y) != (5, 5));
             assert_eq!(num(&core.obj, "deployTime"), 5300.0);
         }
+    }
+
+    #[test]
+    fn a_stronghold_comes_where_and_for_whom_it_is_asked() {
+        let mut world = small_world(12);
+        let mut run = Job::new(&mut world, "test", 100);
+        let any = Wanted { template: Some("bunker1"), deploy_in: 5, ..Default::default() };
+        let room = run.normal_rooms().into_iter().find(|room| place(&mut run, room, &any).is_ok()).unwrap();
+        run.finish();
+        let core = &all(&world, "invaderCore")[0];
+        let (x, y) = (num(&core.obj, "x") as i32, num(&core.obj, "y") as i32);
+
+        // The same room as it was, now kept by the Invader.
+        let mut world = small_world(12);
+        let mut run = Job::new(&mut world, "test", 100);
+        let docs = run.docs(&room);
+        let controller = docs.iter().find(|o| is_type(&o.obj, "controller"));
+        let has_controller = controller.is_some();
+        if let Some(controller) = controller {
+            run.change(&room, controller, |o| {
+                o.set(atom!("reservation"), Val::Obj(fields(&[("user", Val::str(INVADER)), ("endTime", Val::Num(900.0))])));
+            });
+        }
+        let there = |user| Wanted { x: Some(x), y: Some(y), user, ..any };
+        if has_controller {
+            assert_eq!(place(&mut run, &room, &there(Some("me"))), Err("room occupied".into()));
+        }
+        assert_eq!(place(&mut run, &room, &Wanted { x: Some(0), ..any }), Err("No spots".into()));
+        assert_eq!(place(&mut run, &room, &there(None)), Ok(()));
+        run.finish();
+        let core = &all(&world, "invaderCore")[0];
+        assert_eq!((num(&core.obj, "x") as i32, num(&core.obj, "y") as i32), (x, y));
+        assert_eq!((text(&core.obj, "user"), text(&core.obj, "templateName")), (INVADER, "bunker1"));
+        assert_eq!(num(&core.obj, "deployTime"), 105.0);
+
+        let mut run = Job::new(&mut world, "test", 200);
+        assert!(expand_now(&mut run, &room));
+        run.finish();
+        let cores = all(&world, "invaderCore");
+        assert_eq!(cores.len(), 2);
+        let parent = cores.iter().find(|c| num(&c.obj, "level") > 0.0).unwrap();
+        assert_eq!(num(&parent.obj, "nextExpandTime"), (200 + INVADER_CORE_EXPAND_TIME[1]) as f64);
+        let i = world.meta.index_of(&room).unwrap();
+        world.meta.novice[i] = Some(u64::MAX);
+        let mut run = Job::new(&mut world, "test", 300);
+        assert!(!expand_now(&mut run, &room));
+        run.finish();
+        assert_eq!(all(&world, "invaderCore").len(), 2);
     }
 
     /// The jobs and the rooms together: a stronghold comes, unfolds, spreads and is gone in the end.

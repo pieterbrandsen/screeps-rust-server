@@ -199,6 +199,11 @@ fn is_wiped(was: &Obj, now: &Obj) -> bool {
     was.len() == now.len() && was.iter().zip(now.iter()).all(is_same)
 }
 
+fn has_actions(o: &Obj) -> bool {
+    let actions = o.get("actionLog").and_then(Val::as_obj);
+    actions.is_some_and(|all| all.entries.iter().any(|(_, action)| !action.is_null()))
+}
+
 /// Compares every object with what it was. Untouched objects keep their document.
 fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
     let mut res = untouched(prev, None);
@@ -229,9 +234,10 @@ fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
         res.pending_inserts.push(PendingInsert { temp_id: i as u64 + 1, data });
     }
     res.event_log = (!s.events.is_empty()).then(|| format!("[{}]", s.events).into());
-    // An event log lasts one tick, so a room that had one is changed when it is gone.
-    res.is_quiet &= res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
-    res.unchanged = res.event_log.is_none()
+    // What happened is told for one tick, so the room may not rest before that is wiped.
+    let is_told = res.event_log.is_some() || res.surviving_docs.iter().any(|doc| has_actions(&doc.obj));
+    res.is_quiet &= !is_told && res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
+    res.unchanged = !is_told
         && prev.event_log.is_none()
         && res.outcome.updated_docs.is_empty() && res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
     res

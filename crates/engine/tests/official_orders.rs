@@ -273,11 +273,12 @@ fn differences(scenario: &Json, fast: bool, hot_ticks: &mut usize) -> Vec<String
     let mut engine = TickEngine::new(1, None);
     engine.publish_view = !fast;
     engine.processor_hooks.fixed_dice = Some(0.5);
+    let repeat = scenario.get("repeat").and_then(|v| v.as_f64()).unwrap_or(1.0) as usize;
     let mut out = Vec::new();
     for (i, expected) in list(scenario, "expected").iter().enumerate() {
         let summary = engine.step(&mut world, Vec::new(), |_, job| RunOutput {
             user_id: job.user_id.clone(),
-            intents: if i == 0 { orders.get(&job.user_id).cloned().unwrap_or_default() } else { Default::default() },
+            intents: if i < repeat { orders.get(&job.user_id).cloned().unwrap_or_default() } else { Default::default() },
             ..Default::default()
         });
         *hot_ticks += world.hot_rooms.len();

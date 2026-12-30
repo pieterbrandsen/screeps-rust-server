@@ -382,21 +382,31 @@ fn server_call(g: &mut AppState, name: &str, args: &str) -> Result<String, Strin
         "strongholdTemplates" => {
             let about = |name: &str| {
                 let level = rules::stronghold(name).map_or(0, |plan| plan.level);
-                Json::Obj(vec![("description".into(), Json::Str(format!("Level {level} Stronghold")))])
+                Json::Obj(vec![("description".into(), Json::Str(format!("Level {level} bunker-style Stronghold")))])
             };
             Json::Obj(rules::stronghold_names().into_iter().map(|name| (name.to_string(), about(name))).collect())
         }
         "spawnStronghold" => {
             let opt = |key: &str| arg(1).and_then(|o| o.get(key));
-            let template = opt("templateName").and_then(Json::as_str);
-            let deploy_in = opt("deployTime").and_then(Json::as_f64).unwrap_or(1.0).max(1.0) as u64;
-            let place = |job: &mut Job| strongholds::place(job, &first, template, deploy_in);
+            let number = |key: &str| opt(key).and_then(Json::as_f64);
+            let user = opt("user").map(|id| text(Some(id)));
+            if user.as_ref().is_some_and(|id| !g.world.users.contains_key(id.as_str()) && id != engine::processor::scope::INVADER) {
+                return Err(format!("User {} not found", user.unwrap_or_default()));
+            }
+            let wanted = strongholds::Wanted {
+                template: opt("templateName").and_then(Json::as_str),
+                x: number("x").map(|x| x as i32),
+                y: number("y").map(|y| y as i32),
+                user: user.as_deref(),
+                deploy_in: number("deployTime").unwrap_or(1.0).max(1.0) as u64,
+            };
+            let place = |job: &mut Job| strongholds::place(job, &first, &wanted);
             run_now(&mut g.world, "spawnStronghold", place).0?;
             Json::Str("OK".into())
         }
         "expandStronghold" => {
             let room = g.world.index.object_room.get(&first).cloned().ok_or("There is no NPC Stronghold in this room")?;
-            Json::Bool(run_now(&mut g.world, "expandStronghold", |job| strongholds::expand_now(job, &room)).1)
+            Json::Bool(run_now(&mut g.world, "expandStronghold", |job| strongholds::expand_now(job, &room)).0)
         }
         "ucs.randomToken" => Json::Str(new_uuid()?),
         "ucs.whitelist" => Json::Arr(lane_rules::whitelist(&g.rules, &g.world).into_iter().map(Json::Str).collect()),
