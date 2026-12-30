@@ -31,6 +31,10 @@ pub struct PlayerFlags {
     users: HashMap<String, BTreeMap<String, Vec<Flag>>>,
 }
 
+fn escaped(name: &str) -> String {
+    name.replace('|', "$VLINE$").replace('~', "$TILDE$")
+}
+
 fn escaped_name(order: &Obj) -> String {
     order
         .get("name")
@@ -87,6 +91,24 @@ impl PlayerFlags {
         }
         self.insert(user, room, flag);
         Ok(())
+    }
+
+    /// Takes away a flag as the client names it.
+    pub fn take(&mut self, user: &str, room: &str, name: &str) {
+        self.remove(user, room, &escaped(name));
+    }
+
+    pub fn is_named(&self, user: &str, name: &str) -> bool {
+        let name = escaped(name);
+        self.users.get(user).is_some_and(|rooms| rooms.values().flatten().any(|f| f.name == name))
+    }
+
+    pub fn recolor(&mut self, user: &str, room: &str, name: &str, color: u8, secondary_color: u8) {
+        let name = escaped(name);
+        let flags = self.users.get_mut(user).and_then(|rooms| rooms.get_mut(room));
+        for flag in flags.into_iter().flatten().filter(|f| f.name == name) {
+            (flag.color, flag.secondary_color) = (color, secondary_color);
+        }
     }
 
     /// Whether every entry of an official record's `data` is a flag the game allows.

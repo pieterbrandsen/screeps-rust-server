@@ -414,6 +414,13 @@ fn inter_shard_memory_outlives_an_upload() {
 }
 
 #[test]
+fn inter_shard_memory_nobody_wrote_reads_as_null() {
+    // Hivemind parses it as it comes: `null` is JSON, an empty text is not.
+    let mut g = Game::new(&[("alice", "module.exports.loop = () => console.log(JSON.stringify([InterShardMemory.getLocal(), InterShardMemory.getRemote('shard9')]));")]);
+    assert_eq!(lines(&g.tick()["alice"]), ["[null,null]"]);
+}
+
+#[test]
 fn a_bot_can_ask_whether_a_room_is_open() {
     let code = "module.exports.loop = () => console.log(['E1N1', 'E2N1', 'E3N1'].map(r => Game.map.getRoomStatus(r).status));";
     let mut g = Game::new(&[("alice", code), ("bob", ""), ("carol", "")]);

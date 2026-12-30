@@ -229,13 +229,16 @@ impl TickEngine {
         let mut room_orders: HashMap<String, Vec<(String, PlayerOrders)>> = HashMap::new();
         let custom_intents = HashMap::new();
         let mut global_intents: Vec<(String, crate::intents::UserIntents)> = Vec::new();
+        let manual = std::mem::take(&mut world.manual_orders);
         for out in &outputs {
             make::save_run(world, out);
-            if out.wall_reset || out.total_error {
-                continue;
-            }
+        }
+        let of_code = outputs.iter().filter(|o| !o.wall_reset && !o.total_error).map(|o| Given { user_id: &o.user_id, intents: &o.intents });
+        // What a person ordered by hand comes last, so it wins over their code.
+        let by_hand = manual.iter().map(|(user_id, intents)| Given { user_id, intents });
+        for out in of_code.chain(by_hand) {
             if !out.intents.global.is_empty() {
-                global_intents.push((out.user_id.clone(), out.intents.clone()));
+                global_intents.push((out.user_id.to_string(), out.intents.clone()));
             }
             // Route typed intents (used by zero-alloc native runners).
             for ti in &out.intents.typed {
@@ -261,7 +264,7 @@ impl TickEngine {
                             .filter_map(|d| Some((d.id()?, d.get("user").and_then(Val::as_str)?)))
                             .collect()
                     });
-                    if room_owners.get(obj_id.as_str()).is_some_and(|owner| *owner != out.user_id) {
+                    if room_owners.get(obj_id.as_str()).is_some_and(|owner| *owner != out.user_id.as_str()) {
                         continue;
                     }
                     let entry = room_intents
@@ -288,7 +291,7 @@ impl TickEngine {
                         (name.clone(), clean)
                     })
                     .collect();
-                world.flags.apply(&out.user_id, room_name, &orders);
+                world.flags.apply(out.user_id, room_name, &orders);
                 orders.retain(|name, _| name != "createFlag" && name != "removeFlag");
                 // A room without objects can hold flags, but P3 has no snapshot of it to process.
                 if orders.is_empty() || !world.rooms.contains_key(room_name) {
@@ -297,7 +300,7 @@ impl TickEngine {
                 room_orders
                     .entry(room_name.clone())
                     .or_default()
-                    .push((out.user_id.clone(), orders));
+                    .push((out.user_id.to_string(), orders));
                 if let Some(ridx) = world.meta.index_of(room_name) {
                     world.active.insert(ridx);
                 }
@@ -530,6 +533,9 @@ impl TickEngine {
             if let Some(objects) = shown {
                 world.rooms_before.insert(room_name.clone(), objects);
             }
+            if res.is_pvp {
+                crate::db::note_fight(world, &room_name);
+            }
             let mut snap = RoomSnapshot::new(room_name, docs);
             snap.last_active = game_time;
             snap.event_log = res.event_log;
@@ -637,6 +643,12 @@ impl TickEngine {
             p6_ns,
         }
     }
+}
+
+/// The orders of one player for one tick.
+struct Given<'a> {
+    user_id: &'a String,
+    intents: &'a crate::intents::UserIntents,
 }
 
 fn merge_typed_into_room_intents(ri: &mut RoomIntents, ti: &TypedIntent) {

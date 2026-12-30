@@ -72,6 +72,8 @@ pub struct Scope<'a> {
     throws: u64,
     /// Energy in all working spawns and extensions once every order is done.
     pub energy_available: f64,
+    /// One player hurt another here in this tick.
+    pub is_pvp: bool,
 }
 
 // ---- reading and writing one object ----
@@ -302,6 +304,7 @@ impl<'a> Scope<'a> {
             next_key: 0,
             throws: 0,
             energy_available: 0.0,
+            is_pvp: false,
         }
     }
 
@@ -709,6 +712,10 @@ impl<'a> Scope<'a> {
     pub fn damage(&mut self, attacker: &Node, target: &Thing, amount: f64, attack: Attack) {
         if num(target, "hits") == 0.0 {
             return;
+        }
+        let player = |o: &Node| owner_of(o).filter(|u| u != "2" && u != "3");
+        if let (false, Some(from), Some(to)) = (self.is_pvp, player(attacker), player(target)) {
+            self.is_pvp = from != to;
         }
         let mut hit_back = 0.0;
         let is_creep = is_any(target, &["creep", "powerCreep"]);

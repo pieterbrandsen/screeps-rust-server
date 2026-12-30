@@ -17,13 +17,13 @@ type Answer = Result<HttpResponse, (u16, &'static str)>;
 const SEGMENT_LIMIT: usize = 100 * 1024;
 const MEMORY_WRITE_LIMIT: usize = 1024 * 1024;
 
-fn ok(body: Json) -> HttpResponse {
+pub fn ok(body: Json) -> HttpResponse {
     let mut all = vec![("ok".to_string(), Json::Num(1.0))];
     all.extend(body.as_obj().unwrap_or_default().iter().cloned());
     HttpResponse::json(200, Json::Obj(all).to_json_string())
 }
 
-fn object(fields: Vec<(&str, Json)>) -> Json {
+pub fn object(fields: Vec<(&str, Json)>) -> Json {
     Json::Obj(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
@@ -48,7 +48,7 @@ pub fn query_text(query: &str, key: &str) -> Option<String> {
 }
 
 /// `Memory.a.b` for `a.b`. An error where JavaScript would throw, and nothing for `undefined`.
-fn walk<'a>(memory: &'a Json, path: &str) -> Result<Option<&'a Json>, ()> {
+pub fn walk<'a>(memory: &'a Json, path: &str) -> Result<Option<&'a Json>, ()> {
     let mut at = Some(memory);
     for part in path.split('.') {
         at = match at {
@@ -168,7 +168,7 @@ fn brief(world: &World, id: &str) -> Option<(String, Json)> {
     Some((id.to_string(), object(fields)))
 }
 
-fn briefs(world: &World, ids: &BTreeSet<String>) -> Json {
+pub fn briefs(world: &World, ids: &BTreeSet<String>) -> Json {
     Json::Obj(ids.iter().filter_map(|id| brief(world, id)).collect())
 }
 

@@ -681,6 +681,8 @@ pub struct World {
     pub users: HashMap<String, UserState>,
     pub market: MarketState,
     pub flags: crate::flags::PlayerFlags,
+    /// Orders a player gave by hand on the game's page. The next tick carries them out beside those of their code.
+    pub manual_orders: BTreeMap<String, crate::intents::UserIntents>,
     pub active: ActiveSet,
     pub access: AccessSnapshot,
     pub index: WorldIndex,
@@ -714,6 +716,7 @@ impl World {
             users: HashMap::new(),
             market: MarketState::default(),
             flags: crate::flags::PlayerFlags::default(),
+            manual_orders: BTreeMap::new(),
             active: ActiveSet::default(),
             access: AccessSnapshot::default(),
             index: WorldIndex::default(),

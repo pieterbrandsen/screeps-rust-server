@@ -1212,7 +1212,8 @@ impl PathFinder {
                 return Ok(());
             }
             let lc = self.look(terrain, neighbor, room_callback)?;
-            g_cost += n_cost * (pos.range_to(neighbor) - 1) + lc;
+            // An impassable tile on the way costs so much that the sum wraps, as it does in the official pathfinder.
+            g_cost = g_cost.wrapping_add(n_cost.wrapping_mul(pos.range_to(neighbor) - 1)).wrapping_add(lc);
         }
         self.push_node(terrain, index, neighbor, g_cost, room_callback)
     }

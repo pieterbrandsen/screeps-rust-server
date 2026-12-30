@@ -385,7 +385,8 @@ globalThis.__krebs_set_remote_intershard = function(mapObj) {
 
 globalThis.InterShardMemory = Object.freeze({
     getLocal() {
-        return _interShard;
+        // The official game answers null while nobody has written any.
+        return _interShard || null;
     },
     setLocal(value) {
         if (typeof value !== 'string') {
@@ -398,10 +399,10 @@ globalThis.InterShardMemory = Object.freeze({
     },
     getRemote(shard) {
         const k = String(shard);
-        if (k === _shardName) return _interShard;
+        if (k === _shardName) return _interShard || null;
         return Object.prototype.hasOwnProperty.call(_remoteInterShard, k)
             ? String(_remoteInterShard[k])
-            : '';
+            : null;
     }
 });
 

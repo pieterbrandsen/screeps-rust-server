@@ -2,6 +2,7 @@
 //! REST endpoints, and broadcaster (zero V8, zero third-party deps).
 
 pub mod auth;
+pub mod badge;
 pub mod broadcaster;
 pub mod cli;
 pub mod http;

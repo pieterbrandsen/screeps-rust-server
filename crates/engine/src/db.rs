@@ -211,6 +211,15 @@ pub(crate) fn room_doc(world: &World, i: usize) -> Obj {
     with_extra(world, "rooms", name, doc)
 }
 
+/// Players fought in this room now, which its document tells as `lastPvpTime`.
+pub fn note_fight(world: &mut World, room: &str) {
+    let now = Val::Num(world.game_time() as f64);
+    let known = world.custom_data.entry(extra_key("rooms", room)).or_insert_with(|| Val::Obj(Obj::new()));
+    if let Val::Obj(known) = known {
+        known.set(Atom::new("lastPvpTime"), now);
+    }
+}
+
 pub fn put_room_doc(world: &mut World, name: &str, doc: &Obj) -> Result<(), String> {
     let (x, y) = crate::common::room_name_to_xy(name).ok_or_else(|| format!("{name} is no name of a room"))?;
     let is_normal = doc.get("status").and_then(Val::as_str).is_none_or(|s| s == "normal");
