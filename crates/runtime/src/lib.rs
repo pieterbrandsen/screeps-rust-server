@@ -473,6 +473,8 @@ mod tests {
         let observer = object(r#"{"_id":"o1","type":"observer","user":"u1","observeRoom":"W5N0"}"#);
         let guest = object(r#"{"_id":"c2","type":"creep","user":"u2"}"#);
         for (room, docs) in [("W0N0", vec![Doc::new(1, observer), Doc::new(2, guest)]), ("W5N0", Vec::new())] {
+            let (x, y) = engine::common::room_name_to_xy(room).unwrap();
+            world.meta.insert(room.into(), x, y, engine::world::RoomStatus::Normal);
             world.rooms.insert(room.into(), Arc::new(RoomSnapshot::new(room.into(), docs)));
         }
         for user in ["u1", "u2"] {
