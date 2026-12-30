@@ -224,6 +224,15 @@ fn inter_shard_memory_outlives_an_upload() {
 }
 
 #[test]
+fn a_bot_can_ask_whether_a_room_is_open() {
+    let code = "module.exports.loop = () => console.log(['E1N1', 'E2N1', 'E3N1'].map(r => Game.map.getRoomStatus(r).status));";
+    let mut g = Game::new(&[("alice", code), ("bob", ""), ("carol", "")]);
+    g.world.meta.novice[1] = Some(u64::MAX / 2);
+    g.world.meta.statuses[2] = RoomStatus::OutOfBorders;
+    assert_eq!(lines(&g.tick()["alice"]), ["normal,novice,closed"]);
+}
+
+#[test]
 fn a_binary_module_arrives_as_bytes() {
     let mut g = Game::new(&[("alice", "")]);
     let modules = HashMap::from([

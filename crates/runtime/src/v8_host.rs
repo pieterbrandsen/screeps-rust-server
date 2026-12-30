@@ -57,7 +57,7 @@ mod imp {
     use super::V8TickStats;
     use engine::intents::UserIntents;
     use engine::runner::CodeModule;
-    use engine::world::{TerrainStore, World};
+    use engine::world::{RoomStatus, TerrainStore, World};
     use pathfinder::{Goal, MapPos, PathFinder, PfTerrain, RoomCbResult, SearchOptions, WorldPos};
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -750,6 +750,34 @@ mod imp {
         s
     }
 
+    /// The rooms that are not open to everyone, as `Game.map.getRoomStatus` reads them.
+    fn write_room_status_json(world: &World, out: &mut String) {
+        let now = world.policy.vclock.now_ms();
+        let meta = &world.meta;
+        let until = |times: &[Option<u64>], i: usize| times[i].filter(|t| *t > now);
+        let (mut novice, mut respawn, mut closed) = (String::new(), String::new(), String::new());
+        for (i, name) in meta.names.iter().enumerate() {
+            let (group, time) = if let Some(t) = until(&meta.novice, i) {
+                (&mut novice, Some(t))
+            } else if let Some(t) = until(&meta.respawn_area, i) {
+                (&mut respawn, Some(t))
+            } else if let Some(t) = until(&meta.open_times, i) {
+                (&mut closed, Some(t))
+            } else if meta.statuses[i] == RoomStatus::OutOfBorders {
+                (&mut closed, None)
+            } else {
+                continue;
+            };
+            if !group.is_empty() {
+                group.push(',');
+            }
+            json::write_json_string(group, name);
+            group.push(':');
+            group.push_str(&time.map_or("null".to_string(), |t| t.to_string()));
+        }
+        out.push_str(&format!(r#"{{"novice":{{{novice}}},"respawn":{{{respawn}}},"closed":{{{closed}}}}}"#));
+    }
+
     pub fn build_runtime_data_json(world: &World, user_id: &str) -> String {
         let u = world.users.get(user_id);
         let (username, cpu, cpu_avail, gcl, power, money) = match u {
@@ -814,7 +842,9 @@ mod imp {
         json::write_json_string(&mut out, user_id);
         out.push_str(r#","username":"#);
         json::write_json_string(&mut out, username);
-        out.push_str(r#"}},"roomHistory":{}}"#);
+        out.push_str(r#"}},"roomHistory":{},"roomStatusData":"#);
+        write_room_status_json(world, &mut out);
+        out.push('}');
         out
     }
 

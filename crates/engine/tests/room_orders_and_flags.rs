@@ -346,3 +346,42 @@ fn code_comes_with_an_imported_world() {
     engine::runner::write_modules_json(&w.users["u1"].code_modules, &mut code);
     assert_eq!(code, r#"{"lib":{"binary":"AAE="},"main":"new"}"#);
 }
+
+const SPAWN: &str = r#"{"_id":"s","type":"spawn","name":"Home","user":"owner","room":"E1N1","x":30,"y":30,"hits":5000,"hitsMax":5000,"store":{"energy":300},"storeCapacityResource":{"energy":300}}"#;
+
+fn born_at(w: &mut World, order: &str) -> (f64, f64) {
+    tick_with(w, "owner", &[], &[("s", "createCreep", order)]);
+    for _ in 0..5 {
+        tick(w, "owner", &[]);
+    }
+    of_type(w, "creep").iter().find(|c| text(c, "name") == Some("new")).map_or((0.0, 0.0), |c| (num(c, "x"), num(c, "y")))
+}
+
+#[test]
+fn a_creep_leaves_its_spawn_on_the_side_the_bot_chose() {
+    let order = |d: &str| format!(r#"{{"name":"new","body":["move"]{d}}}"#);
+    assert_eq!(born_at(&mut world(2, &[SPAWN]), &order("")), (30.0, 29.0));
+    assert_eq!(born_at(&mut world(2, &[SPAWN]), &order(r#","directions":[5,3]"#)), (30.0, 31.0));
+    assert_eq!(born_at(&mut world(2, &[SPAWN]), &order(r#","directions":[9]"#)), (0.0, 0.0), "refused");
+}
+
+#[test]
+fn a_bot_can_change_the_side_while_the_creep_is_made() {
+    let mut w = world(2, &[SPAWN]);
+    tick_with(&mut w, "owner", &[], &[("s", "createCreep", r#"{"name":"new","body":["move"]}"#)]);
+    tick_with(&mut w, "owner", &[], &[("s", "setSpawnDirections", r#"{"directions":[3]}"#)]);
+    for _ in 0..4 {
+        tick(&mut w, "owner", &[]);
+    }
+    let creeps = of_type(&w, "creep");
+    assert_eq!((num(&creeps[0], "x"), num(&creeps[0], "y")), (31.0, 30.0));
+}
+
+#[test]
+fn a_creep_waits_inside_while_every_chosen_side_is_taken() {
+    let wall = r#"{"_id":"w","type":"constructedWall","room":"E1N1","x":30,"y":29,"hits":1000,"hitsMax":1000}"#;
+    let mut w = world(2, &[SPAWN, wall]);
+    let order = r#"{"name":"new","body":["move"],"directions":[1]}"#;
+    assert_eq!(born_at(&mut w, order), (30.0, 30.0));
+    assert_eq!(of_type(&w, "creep")[0].get("spawning").and_then(Val::as_bool), Some(true));
+}
