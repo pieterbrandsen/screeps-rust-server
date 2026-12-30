@@ -3,6 +3,10 @@
 //! ONLY `runtime` (and transitively `server`) may link `v8`.
 
 pub mod doc_reuse;
+#[cfg(feature = "v8-runtime")]
+pub mod bot_process;
+#[cfg(feature = "v8-runtime")]
+pub mod js_host;
 pub mod native_starter;
 pub mod sched;
 pub mod server_isolate;
@@ -13,6 +17,7 @@ use engine::intents::UserIntents;
 use engine::runner::{RunJob, RunOutput};
 use engine::world::{RoomSnapshot, RoomTerrain, World};
 use engine::doc::{Atom, Obj, Val};
+use engine::system::{intent_schema, sanitize_intent};
 use std::sync::Arc;
 use util::json::Json;
 
@@ -139,24 +144,25 @@ impl<B: NativeBot> BotRunner for NativeBotRunner<B> {
 /// Reads the orders a JS bot gave this tick, as `__krebs_run_tick` returns them.
 pub fn read_intents(result: &Json) -> UserIntents {
     let mut intents = UserIntents::new();
+    let no_custom_orders = Default::default();
     for (id, by_name) in result.get("intents").and_then(|v| v.as_obj()).into_iter().flatten() {
         let Some(by_name) = by_name.as_obj() else { continue };
         for (name, payload) in by_name {
+            if id == "global" {
+                // Market and power creep orders. A bot is not shown its own market orders yet, so
+                // it would place, and pay for, the same order every tick.
+                continue;
+            }
             if id != "room" {
-                let order = match Val::from_json(payload) {
-                    Val::Obj(o) => o,
-                    other => {
-                        let mut o = Obj::new();
-                        o.set(Atom::new("value"), other);
-                        o
-                    }
-                };
-                intents.objects.entry(id.clone()).or_default().insert(name.clone(), order);
+                if let Some(order) = known_fields(name, payload) {
+                    let order = sanitize_intent(name, &order, &no_custom_orders);
+                    intents.objects.entry(id.clone()).or_default().insert(name.clone(), order);
+                }
                 continue;
             }
             for item in payload.as_arr().into_iter().flatten() {
                 let room = item.get("roomName").and_then(|v| v.as_str());
-                if let (Some(room), Val::Obj(order)) = (room, Val::from_json(item)) {
+                if let (Some(room), Some(order)) = (room, known_fields(name, item)) {
                     let orders = intents.rooms.entry(room.to_string()).or_default();
                     orders.entry(name.clone()).or_default().push(order);
                 }
@@ -164,6 +170,27 @@ pub fn read_intents(result: &Json) -> UserIntents {
         }
     }
     intents
+}
+
+/// The fields an order of this name has, or nothing when there is no such order. Players write
+/// the rest, and every field name that becomes an `Atom` stays in memory for good.
+fn known_fields(name: &str, payload: &Json) -> Option<Obj> {
+    let fields = intent_schema(name)?;
+    payload.as_obj()?;
+    let plain = |v: &Json| match v {
+        Json::Obj(_) | Json::Arr(_) => Val::str("[object Object]"),
+        other => Val::from_json(other),
+    };
+    let mut order = Obj::new();
+    for (field, _) in fields {
+        let value = match payload.get(field) {
+            Some(Json::Arr(items)) => Val::Arr(items.iter().map(plain).collect()),
+            Some(other) => plain(other),
+            None => continue,
+        };
+        order.set(Atom::new(field), value);
+    }
+    Some(order)
 }
 
 #[cfg(test)]

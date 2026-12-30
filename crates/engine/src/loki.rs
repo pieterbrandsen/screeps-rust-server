@@ -15,6 +15,8 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
     let root = json::parse(&raw).map_err(|e| format!("parse db.json: {e}"))?;
     let mut world = World::new(Policy::new(1, Compat::Private));
     let mut terrain_store = TerrainStore::new();
+    // The collections come in any order, so code waits until every user is known.
+    let mut code = std::collections::HashMap::new();
     let mut room_objs: std::collections::HashMap<String, Vec<_>> = std::collections::HashMap::new();
 
     if let Some(cols) = root.get("collections").and_then(|v| v.as_arr()) {
@@ -74,6 +76,15 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
                     }
                 }
                 "rooms.flags" => world.flags.import_records(data),
+                "users.code" => {
+                    for cv in data {
+                        let active = cv.get("activeWorld").and_then(|v| v.as_bool()) == Some(true);
+                        let owner = cv.get("user").and_then(|v| v.as_str());
+                        if let (true, Some(owner), Some(modules)) = (active, owner, cv.get("modules")) {
+                            code.insert(owner.to_string(), crate::runner::read_modules_json(modules));
+                        }
+                    }
+                }
                 "users" => {
                     for uv in data {
                         let Some(uid) = uv.get("_id").and_then(|v| v.as_str()) else {
@@ -97,6 +108,15 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
         }
     }
 
+    for (owner, modules) in code {
+        // The database cannot hold these signs in a name.
+        let real_name = |n: String| n.replace("$DOT$", ".").replace("$SLASH$", "/").replace("$BACKSLASH$", "\\");
+        let modules: std::collections::HashMap<_, _> =
+            modules.into_iter().map(|(name, module)| (real_name(name), module)).collect();
+        if let Some(user) = world.users.get_mut(&owner) {
+            user.code_modules = Arc::new(modules);
+        }
+    }
     for (rname, docs) in room_objs {
         world.rooms.insert(rname.clone(), Arc::new(RoomSnapshot::new(rname, docs)));
     }

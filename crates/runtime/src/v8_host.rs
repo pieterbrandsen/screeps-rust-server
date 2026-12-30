@@ -21,10 +21,23 @@ impl Default for V8RuntimeConfig {
             watchdog_poll_us: 500,
             semi_space_mb: 8,
             heap_growing_percent: 100,
-            max_out_message_bytes: 32 * 1024 * 1024,
+            max_out_message_bytes: 8 * 1024 * 1024,
             max_console_bytes: 1024 * 1024,
         }
     }
+}
+
+/// One tick of a bot as it comes out of V8.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RawRun {
+    /// What `__krebs_run_tick` returned, empty when the run did not get that far.
+    pub result: String,
+    /// `Memory`, only when it changed.
+    pub memory: Option<util::jsstr::JsStr>,
+    pub error: Option<String>,
+    pub terminated: bool,
+    pub out_of_memory: bool,
+    pub ns_billed: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -32,6 +45,8 @@ pub struct V8TickStats {
     pub ns_parse: f64,
     pub ns_setup: f64,
     pub ns_loop: f64,
+    /// The time the player pays for.
+    pub ns_billed: f64,
     pub ns_mem: f64,
     pub ns_build_input: f64,
     pub ns_extract: f64,
@@ -40,33 +55,58 @@ pub struct V8TickStats {
     pub error: Option<String>,
     pub log_count: usize,
     pub first_log: Option<String>,
+    /// Console lines of this tick, each with whether the client must escape its HTML.
+    pub logs: Vec<(String, bool)>,
+    /// `Memory` as text, only when it changed this tick.
+    pub memory: Option<util::jsstr::JsStr>,
+    /// Memory segments that changed this tick.
+    pub segments: Vec<(u8, util::jsstr::JsStr)>,
+    /// The run was stopped from outside: it took too long or used too much memory.
+    pub terminated: bool,
+    /// The bot reached its memory limit, so the runner must not be used again.
+    pub out_of_memory: bool,
 }
 
 #[cfg(feature = "v8-runtime")]
 mod imp {
-    use super::V8TickStats;
+    use super::{RawRun, V8TickStats};
     use engine::intents::UserIntents;
-    use engine::world::World;
+    use engine::doc::Val;
+    use engine::runner::CodeModule;
+    use engine::world::{RoomStatus, RoomTerrain, TerrainStore, World};
     use pathfinder::{Goal, MapPos, PathFinder, PfTerrain, RoomCbResult, SearchOptions, WorldPos};
-    use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeSet, HashMap};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use util::json;
+    use util::jsstr::JsStr;
 
     // Thread-local pathfinder workspace & terrain shared by native callback during a tick.
     thread_local! {
-        static TL_PF: RefCell<PathFinder> = RefCell::new(PathFinder::new());
+        static TL_PF: RefCell<Option<PathFinder>> = const { RefCell::new(None) };
+        /// How many searches are under way: a room callback may start another one.
+        static TL_PF_DEPTH: Cell<u32> = const { Cell::new(0) };
+        /// Set from outside to end the run of this thread's bot.
+        static TL_STOP: RefCell<Arc<AtomicBool>> = RefCell::default();
+        static TL_LOOP_START: Cell<u64> = const { Cell::new(0) };
         static TL_TERRAIN: RefCell<Arc<PfTerrain>> = RefCell::new(Arc::new(PfTerrain::new()));
     }
 
+    /// Call this on the main thread before it starts others: only threads that come after it may
+    /// touch V8's code pages, on processors that guard those.
     pub fn init_v8(platform_threads: u32) {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
             std::env::set_var("TZ", "UTC");
             // Apply GC flags matching V8RuntimeConfig defaults before V8::initialize().
             let flags = std::env::var("KREBS_V8_FLAGS")
-                .unwrap_or_else(|_| "--max-semi-space-size=16 --no-lazy".to_string());
+                .unwrap_or_else(|_| "--max-semi-space-size=16 --no-lazy --wasm-max-mem-pages=4096".to_string());
             v8::V8::set_flags_from_string(&flags);
+            // V8 13.0 leaves the stop check out of an endless loop that has a short loop inside it,
+            // so such a bot could never be stopped.
+            v8::V8::set_flags_from_string("--no-turboshaft-loop-unrolling");
             let platform = v8::new_default_platform(platform_threads, false).make_shared();
             v8::V8::initialize_platform(platform);
             v8::V8::initialize();
@@ -82,18 +122,35 @@ mod imp {
         rv.set(v8::Number::new(scope, ns).into());
     }
 
+    /// The bot's own part of the tick begins; what it is billed for counts from here.
+    fn cb_loop_started(_: &mut v8::HandleScope, _: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
+        TL_LOOP_START.with(|t| t.set(util::sys::thread_cpu_time_ns()));
+    }
+
+    /// Native code has to look for a stop order itself; V8 only does so between its own steps.
+    fn stop_asked() -> bool {
+        TL_STOP.with(|s| s.borrow().load(Ordering::Relaxed))
+    }
+
     fn cb_b64_decode(
         scope: &mut v8::HandleScope,
         args: v8::FunctionCallbackArguments,
         mut rv: v8::ReturnValue,
     ) {
-        let s = args.get(0).to_rust_string_lossy(scope);
-        let bytes = util::base64::decode(&s).unwrap_or_default();
-        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-        let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
-        let len = ab.byte_length();
-        let u8arr = v8::Uint8Array::new(scope, ab, 0, len).unwrap();
-        rv.set(u8arr.into());
+        let text = args.get(0).to_rust_string_lossy(scope);
+        let bytes = util::base64::decode(&text).unwrap_or_default();
+        // Without a place to put them, only how many there are: the bot makes that place itself,
+        // so it counts towards its limit.
+        let Ok(target) = v8::Local::<v8::Uint8Array>::try_from(args.get(1)) else {
+            rv.set(v8::Number::new(scope, bytes.len() as f64).into());
+            return;
+        };
+        let start = target.byte_offset();
+        if let Some(store) = target.buffer(scope).map(|b| b.get_backing_store()) {
+            for (cell, byte) in store.iter().skip(start).take(target.byte_length()).zip(&bytes) {
+                cell.set(*byte);
+            }
+        }
     }
 
     fn cb_eval_code(
@@ -124,20 +181,10 @@ mod imp {
             false,
             None,
         );
-        let tc = &mut v8::TryCatch::new(scope);
-        let Some(script) = v8::Script::compile(tc, code_v8, Some(&origin)) else {
-            if let Some(ex) = tc.exception() {
-                tc.throw_exception(ex);
-            }
-            return;
-        };
-        match script.run(tc) {
-            Some(val) => rv.set(val),
-            None => {
-                if let Some(ex) = tc.exception() {
-                    tc.throw_exception(ex);
-                }
-            }
+        // An error of the script goes on to whoever called, so the player gets to see it.
+        let script = v8::Script::compile(scope, code_v8, Some(&origin));
+        if let Some(value) = script.and_then(|s| s.run(scope)) {
+            rv.set(value);
         }
     }
 
@@ -149,6 +196,12 @@ mod imp {
         let ox = args.get(0).uint32_value(scope).unwrap_or(0);
         let oy = args.get(1).uint32_value(scope).unwrap_or(0);
         let origin = WorldPos::new(ox, oy);
+        // The path finder counts rooms in one byte; past that a search would never end.
+        let on_map = |p: WorldPos| p.xx < 256 * 50 && p.yy < 256 * 50;
+        if !on_map(origin) || TL_PF_DEPTH.with(Cell::get) >= 8 {
+            rv.set(v8::Integer::new(scope, -1).into());
+            return;
+        }
 
         let mut goals = Vec::new();
         if let Ok(arr) = v8::Local::<v8::Array>::try_from(args.get(2)) {
@@ -157,6 +210,9 @@ mod imp {
             let k_xx = v8::String::new(scope, "xx").unwrap();
             let k_yy = v8::String::new(scope, "yy").unwrap();
             for i in 0..arr.length() {
+                if stop_asked() {
+                    return;
+                }
                 if let Some(gv) = arr.get_index(scope, i) {
                     if let Ok(gobj) = v8::Local::<v8::Object>::try_from(gv) {
                         let range = gobj
@@ -173,10 +229,10 @@ mod imp {
                                     .get(scope, k_yy.into())
                                     .and_then(|v| v.uint32_value(scope))
                                     .unwrap_or(0);
-                                goals.push(Goal {
-                                    pos: WorldPos::new(xx, yy),
-                                    range,
-                                });
+                                let pos = WorldPos::new(xx, yy);
+                                if on_map(pos) {
+                                    goals.push(Goal { pos, range });
+                                }
                             }
                         }
                     }
@@ -204,9 +260,12 @@ mod imp {
         };
 
         let terrain = TL_TERRAIN.with(|t| t.borrow().clone());
-        let search_res = TL_PF.with(|pf_cell| {
-            let mut pf = pf_cell.borrow_mut();
-            if let Some(func) = js_cb {
+        // Taken out for the search, because a room callback may start a search of its own. A panic
+        // must not cross into V8, which would end the whole server.
+        TL_PF_DEPTH.with(|d| d.set(d.get() + 1));
+        let search_res = catch_unwind(AssertUnwindSafe(|| {
+            let mut pf = TL_PF.with(|cell| cell.borrow_mut().take()).unwrap_or_else(PathFinder::new);
+            let found = if let Some(func) = js_cb {
                 let recv = v8::undefined(scope).into();
                 let mut rust_cb = |mp: MapPos| -> Result<RoomCbResult, String> {
                     let a0 = v8::Integer::new(scope, mp.xx as i32).into();
@@ -226,15 +285,18 @@ mod imp {
                     }
                     Ok(RoomCbResult::Default)
                 };
-                pf.search(&terrain, origin, &goals, opts, Some(&mut rust_cb), || false)
+                pf.search(&terrain, origin, &goals, opts, Some(&mut rust_cb), stop_asked)
             } else {
                 let mut none_cb: Option<&mut fn(MapPos) -> Result<RoomCbResult, String>> = None;
-                pf.search(&terrain, origin, &goals, opts, none_cb.take(), || false)
-            }
-        });
+                pf.search(&terrain, origin, &goals, opts, none_cb.take(), stop_asked)
+            };
+            TL_PF.with(|cell| *cell.borrow_mut() = Some(pf));
+            found
+        }));
+        TL_PF_DEPTH.with(|d| d.set(d.get() - 1));
 
         match search_res {
-            Ok(res) => {
+            Ok(Ok(res)) => {
                 if res.ops == 0 && !res.incomplete && res.path.is_empty() {
                     rv.set(v8::undefined(scope).into());
                     return;
@@ -266,45 +328,233 @@ mod imp {
                 out.set(scope, k_inc.into(), v_inc.into());
                 rv.set(out.into());
             }
-            Err(_) => {
+            _ => {
                 rv.set(v8::Integer::new(scope, -1).into());
             }
         }
     }
 
+    /// What every bot is told about the world once, when it starts.
+    pub struct WorldFacts {
+        pub accessible_json: String,
+        pub terrain_json: String,
+        pf_terrain: Arc<PfTerrain>,
+        source: Arc<TerrainStore>,
+    }
+
+    impl WorldFacts {
+        pub fn of(world: &World) -> Self {
+            let mut terrain_json = String::from("{");
+            let mut names: Vec<&String> = world.terrain.iter().map(|(k, _)| k).collect();
+            names.sort();
+            for (i, name) in names.into_iter().enumerate() {
+                if i > 0 {
+                    terrain_json.push(',');
+                }
+                json::write_json_string(&mut terrain_json, name);
+                terrain_json.push(':');
+                let digits = world.terrain.get(name).unwrap().to_digits_string();
+                json::write_json_string(&mut terrain_json, &digits);
+            }
+            terrain_json.push('}');
+            Self {
+                accessible_json: json_string_array(&world.meta.names),
+                terrain_json,
+                pf_terrain: Arc::new(world.terrain.to_pf_terrain()),
+                source: world.terrain.clone(),
+            }
+        }
+
+        /// The same facts on the other side of a pipe.
+        pub fn from_json(accessible_json: String, terrain_json: String) -> Option<Self> {
+            let mut store = TerrainStore::new();
+            for (room, digits) in json::parse(&terrain_json).ok()?.as_obj()? {
+                let digits = digits.as_str().filter(|d| d.len() == 2500)?.as_bytes();
+                store.insert(room.clone(), Arc::new(RoomTerrain::from_row_major_digits(digits)));
+            }
+            let pf_terrain = Arc::new(store.to_pf_terrain());
+            Some(Self { accessible_json, terrain_json, pf_terrain, source: Arc::new(store) })
+        }
+
+        /// Whether these facts are about this world, and not one it has replaced.
+        pub fn fits(&self, world: &World) -> bool {
+            Arc::ptr_eq(&self.source, &world.terrain)
+        }
+    }
+
+    /// Everything one bot starts with.
+    pub struct BotStart<'a> {
+        pub code: &'a HashMap<String, CodeModule>,
+        pub shard_name: &'a str,
+        pub memory: &'a JsStr,
+        pub segments: &'a HashMap<u8, JsStr>,
+        pub inter_shard_memory: &'a JsStr,
+        pub heap_limit_bytes: usize,
+    }
+
+    /// Buffers live outside the heap, so they have a limit of their own of the same size. A bot
+    /// that asks for more gets the usual `RangeError`.
+    struct BufferQuota {
+        limit: usize,
+        used: AtomicUsize,
+    }
+
+    const BUFFER_ALIGN: usize = 16;
+
+    impl BufferQuota {
+        fn allocator(limit: usize) -> v8::UniqueRef<v8::Allocator> {
+            static VTABLE: v8::RustAllocatorVtable<BufferQuota> = v8::RustAllocatorVtable {
+                allocate: BufferQuota::allocate,
+                allocate_uninitialized: BufferQuota::allocate,
+                free: BufferQuota::free,
+                reallocate: BufferQuota::reallocate,
+                drop: BufferQuota::drop,
+            };
+            let quota = Box::into_raw(Box::new(BufferQuota { limit, used: AtomicUsize::new(0) }));
+            // SAFETY: V8 owns the quota from here and gives it back once, to `drop`.
+            unsafe { v8::new_rust_allocator(quota, &VTABLE) }
+        }
+
+        fn layout(len: usize) -> Option<std::alloc::Layout> {
+            std::alloc::Layout::from_size_align(len.max(1), BUFFER_ALIGN).ok()
+        }
+
+        unsafe extern "C" fn allocate(&self, len: usize) -> *mut std::ffi::c_void {
+            let null = std::ptr::null_mut();
+            let Some(layout) = Self::layout(len) else { return null };
+            if self.used.fetch_add(len, Ordering::Relaxed).saturating_add(len) > self.limit {
+                self.used.fetch_sub(len, Ordering::Relaxed);
+                return null;
+            }
+            let data = std::alloc::alloc_zeroed(layout);
+            if data.is_null() {
+                self.used.fetch_sub(len, Ordering::Relaxed);
+            }
+            data.cast()
+        }
+
+        unsafe extern "C" fn free(&self, data: *mut std::ffi::c_void, len: usize) {
+            if let (false, Some(layout)) = (data.is_null(), Self::layout(len)) {
+                std::alloc::dealloc(data.cast(), layout);
+                self.used.fetch_sub(len, Ordering::Relaxed);
+            }
+        }
+
+        unsafe extern "C" fn reallocate(
+            &self,
+            data: *mut std::ffi::c_void,
+            old_len: usize,
+            new_len: usize,
+        ) -> *mut std::ffi::c_void {
+            let moved = self.allocate(new_len);
+            if !moved.is_null() && !data.is_null() {
+                std::ptr::copy_nonoverlapping(data.cast::<u8>(), moved.cast::<u8>(), old_len.min(new_len));
+                self.free(data, old_len);
+            }
+            moved
+        }
+
+        unsafe extern "C" fn drop(quota: *const BufferQuota) {
+            std::mem::drop(Box::from_raw(quota as *mut BufferQuota));
+        }
+    }
+
+    /// Making `Game` is not billed. A bot could slip work of its own into it, so that has a limit.
+    const FREE_SETUP_NS: u64 = 100_000_000;
+
+    struct HeapGuard {
+        isolate: v8::IsolateHandle,
+        hit: AtomicBool,
+    }
+
+    /// Without this V8 ends the whole process when one bot fills its heap.
+    extern "C" fn on_near_heap_limit(data: *mut std::ffi::c_void, current: usize, _initial: usize) -> usize {
+        // SAFETY: `data` is the boxed guard of the runner whose isolate is calling, which owns it.
+        let guard = unsafe { &*(data as *const HeapGuard) };
+        if guard.hit.swap(true, Ordering::AcqRel) {
+            // It went on all the same. Without more room V8 now ends this bot's process.
+            return current;
+        }
+        guard.isolate.terminate_execution();
+        // The script stops at its next step; this is room to get there.
+        current * 2
+    }
+
     pub struct V8BotRunner {
         isolate: v8::OwnedIsolate,
         context: v8::Global<v8::Context>,
+        // Held here because a bot can overwrite the globals of its own context.
+        run_fn: v8::Global<v8::Function>,
+        memory_fn: v8::Global<v8::Function>,
         pf_terrain: Arc<PfTerrain>,
-        api_loaded: bool,
         shard_name: String,
+        heap_guard: Box<HeapGuard>,
+        stop_asked: Arc<AtomicBool>,
+        /// Whether the last tick counted, so that what it saved is saved.
+        accepted: bool,
+    }
+
+    /// Ends the current run of a bot, from any thread.
+    pub struct StopHandle {
+        isolate: v8::IsolateHandle,
+        asked: Arc<AtomicBool>,
+    }
+
+    impl StopHandle {
+        pub fn stop(&self) {
+            self.asked.store(true, Ordering::Relaxed);
+            self.isolate.terminate_execution();
+        }
     }
 
     impl V8BotRunner {
-        pub fn new(api_bundle_js: &str, world: &World, code_modules: &HashMap<String, String>) -> Result<Self, String> {
+        pub fn new(api_bundle_js: &str, world: &World, code_modules: &HashMap<String, CodeModule>) -> Result<Self, String> {
             Self::new_with_shard(api_bundle_js, world, code_modules, "shard0")
         }
 
         pub fn new_with_shard(
             api_bundle_js: &str,
             world: &World,
-            code_modules: &HashMap<String, String>,
+            code: &HashMap<String, CodeModule>,
             shard_name: &str,
         ) -> Result<Self, String> {
-            let mut params = v8::CreateParams::default();
+            let start = BotStart {
+                code,
+                shard_name,
+                memory: &JsStr::empty(),
+                segments: &HashMap::new(),
+                inter_shard_memory: &JsStr::empty(),
+                heap_limit_bytes: 512 * 1024 * 1024,
+            };
+            Self::start(api_bundle_js, &WorldFacts::of(world), &start)
+        }
+
+        pub fn start(api_bundle_js: &str, facts: &WorldFacts, bot: &BotStart) -> Result<Self, String> {
+            let shard_name = bot.shard_name;
+            let mut params = v8::CreateParams::default()
+                .array_buffer_allocator(BufferQuota::allocator(bot.heap_limit_bytes));
             // Larger initial heap reduces young-gen scavenge storms on 4+ MB bot bundles.
-            params = params.heap_limits(32 * 1024 * 1024, 512 * 1024 * 1024);
+            params = params.heap_limits(32 * 1024 * 1024, bot.heap_limit_bytes.max(64 * 1024 * 1024));
             let mut isolate = v8::Isolate::new(params);
             isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
 
-            let pf_terrain = Arc::new(world.terrain.to_pf_terrain());
+            let heap_guard = Box::new(HeapGuard {
+                isolate: isolate.thread_safe_handle(),
+                hit: AtomicBool::new(false),
+            });
+            let guard_ptr = &*heap_guard as *const HeapGuard as *mut std::ffi::c_void;
+            isolate.add_near_heap_limit_callback(on_near_heap_limit, guard_ptr);
+
+            let pf_terrain = facts.pf_terrain.clone();
             TL_TERRAIN.with(|t| *t.borrow_mut() = pf_terrain.clone());
 
-            let context = {
+            let (context, run_fn, memory_fn) = {
                 let hs = &mut v8::HandleScope::new(&mut isolate);
                 let global_tmpl = v8::ObjectTemplate::new(hs);
                 let k_cpu = v8::String::new(hs, "__krebs_cpu_ns").unwrap();
                 global_tmpl.set(k_cpu.into(), v8::FunctionTemplate::new(hs, cb_cpu_ns).into());
+                let k_started = v8::String::new(hs, "__krebs_loop_started").unwrap();
+                global_tmpl.set(k_started.into(), v8::FunctionTemplate::new(hs, cb_loop_started).into());
                 let k_b64 = v8::String::new(hs, "__krebs_b64_decode").unwrap();
                 global_tmpl.set(k_b64.into(), v8::FunctionTemplate::new(hs, cb_b64_decode).into());
                 let k_eval = v8::String::new(hs, "__krebs_eval_code").unwrap();
@@ -330,56 +580,76 @@ mod imp {
                 script.run(tc).ok_or_else(|| tc_err(tc, "run api_bundle.js"))?;
 
                 // Push world metadata & terrain once.
-                let accessible: Vec<String> = world.meta.names.clone();
-                let acc_json = json_string_array(&accessible);
-                let mut terr_json = String::from("{");
-                let mut first = true;
-                let mut rnames: Vec<&String> = world.terrain.iter().map(|(k, _)| k).collect();
-                rnames.sort();
-                for rn in rnames {
-                    if !first {
-                        terr_json.push(',');
-                    }
-                    first = false;
-                    json::write_json_string(&mut terr_json, rn);
-                    terr_json.push(':');
-                    let digits = world.terrain.get(rn).unwrap().to_digits_string();
-                    json::write_json_string(&mut terr_json, &digits);
-                }
-                terr_json.push('}');
-
                 let g = ctx.global(tc);
                 let k_init_w = v8::String::new(tc, "__krebs_init_world").unwrap();
                 let init_w: v8::Local<v8::Function> = g.get(tc, k_init_w.into()).unwrap().try_into().unwrap();
                 let a_ws = v8::Integer::new(tc, 255).into();
-                let a_acc = v8::String::new(tc, &acc_json).unwrap().into();
-                let a_terr_src = v8::String::new(tc, &terr_json).unwrap();
+                let a_acc = v8::String::new(tc, &facts.accessible_json).unwrap().into();
+                let a_terr_src = v8::String::new(tc, &facts.terrain_json).unwrap();
                 let a_terr = v8::json::parse(tc, a_terr_src).unwrap();
                 let a_shard = v8::String::new(tc, shard_name).unwrap().into();
                 init_w.call(tc, g.into(), &[a_ws, a_acc, a_terr, a_shard]).ok_or_else(|| tc_err(tc, "init_world"))?;
 
                 // Push user code bundle once.
                 let code_obj = v8::Object::new(tc);
-                for (mname, msrc) in code_modules {
-                    let km = v8::String::new(tc, mname).unwrap();
-                    let vm = v8::String::new(tc, msrc).unwrap();
-                    code_obj.set(tc, km.into(), vm.into());
+                for (name, module) in bot.code {
+                    let key = v8::String::new(tc, name).ok_or("module name is too long")?;
+                    let (CodeModule::Text(text) | CodeModule::Binary(text)) = module;
+                    let text = v8::String::new(tc, text).ok_or("module is too long")?;
+                    let value: v8::Local<v8::Value> = if matches!(module, CodeModule::Text(_)) {
+                        text.into()
+                    } else {
+                        let binary = v8::Object::new(tc);
+                        let k_binary = v8::String::new(tc, "binary").unwrap();
+                        binary.set(tc, k_binary.into(), text.into());
+                        binary.into()
+                    };
+                    code_obj.create_data_property(tc, key.into(), value);
                 }
                 let k_set_c = v8::String::new(tc, "__krebs_set_code").unwrap();
                 let set_c: v8::Local<v8::Function> = g.get(tc, k_set_c.into()).unwrap().try_into().unwrap();
                 let a_ts = v8::Number::new(tc, 1.0).into();
                 set_c.call(tc, g.into(), &[code_obj.into(), a_ts]).ok_or_else(|| tc_err(tc, "set_code"))?;
 
-                v8::Global::new(tc, ctx)
+                let function = |tc: &mut v8::TryCatch<v8::HandleScope>, name: &str| -> Result<v8::Global<v8::Function>, String> {
+                    let key = v8::String::new(tc, name).unwrap();
+                    let value = g.get(tc, key.into()).ok_or("api_bundle.js is out of date")?;
+                    let f = v8::Local::<v8::Function>::try_from(value)
+                        .map_err(|_| format!("api_bundle.js has no {name}, generate it again with tools/bundle-api.js"))?;
+                    Ok(v8::Global::new(tc, f))
+                };
+                let load_fn = function(tc, "__krebs_load_user")?;
+                let load_fn = v8::Local::new(tc, load_fn);
+                let a_memory = js_string(tc, bot.memory).ok_or("memory is too long")?.into();
+                let a_segments = v8::Object::new(tc);
+                for (id, text) in bot.segments {
+                    let value = js_string(tc, text).ok_or("segment is too long")?;
+                    a_segments.set_index(tc, *id as u32, value.into());
+                }
+                let a_shared = js_string(tc, bot.inter_shard_memory).ok_or("inter-shard memory is too long")?;
+                load_fn
+                    .call(tc, g.into(), &[a_memory, a_segments.into(), a_shared.into()])
+                    .ok_or_else(|| tc_err(tc, "load_user"))?;
+                let run_fn = function(tc, "__krebs_run_tick")?;
+                let memory_fn = function(tc, "__krebs_changed_memory")?;
+                for name in ["init_world", "set_code", "load_user", "run_tick", "changed_memory"] {
+                    let key = v8::String::new(tc, &format!("__krebs_{name}")).unwrap();
+                    g.delete(tc, key.into());
+                }
+                (v8::Global::new(tc, ctx), run_fn, memory_fn)
             };
             unsafe { isolate.exit(); }
 
             Ok(Self {
                 isolate,
                 context,
+                run_fn,
+                memory_fn,
                 pf_terrain,
-                api_loaded: true,
                 shard_name: shard_name.to_string(),
+                heap_guard,
+                stop_asked: Arc::default(),
+                accepted: true,
             })
         }
 
@@ -425,20 +695,35 @@ mod imp {
         }
 
         pub fn run_tick(&mut self, world: &World, user_id: &str) -> (UserIntents, V8TickStats) {
-            let _ = self.api_loaded;
+            let t0 = util::sys::thread_cpu_time_ns();
+            let data_json = build_runtime_data_json(world, user_id);
+            let ns_build_input = (util::sys::thread_cpu_time_ns() - t0) as f64;
+            let run = self.run_raw(&data_json);
+            let t0 = util::sys::thread_cpu_time_ns();
+            let (intents, mut stats) = read_run(run);
+            stats.ns_extract = (util::sys::thread_cpu_time_ns() - t0) as f64;
+            (intents, V8TickStats { ns_build_input, ..stats })
+        }
+
+        /// Lets another thread stop a run that takes too long.
+        pub fn stop_handle(&self) -> StopHandle {
+            StopHandle { isolate: self.isolate.thread_safe_handle(), asked: self.stop_asked.clone() }
+        }
+
+        /// Runs one tick on the output of `build_runtime_data_json`.
+        pub fn run_raw(&mut self, data_json: &str) -> RawRun {
             TL_TERRAIN.with(|t| *t.borrow_mut() = self.pf_terrain.clone());
 
-            let t_in0 = util::sys::thread_cpu_time_ns();
-            let data_json = build_runtime_data_json(world, user_id);
-            let t_in1 = util::sys::thread_cpu_time_ns();
-
-            let mut stats = V8TickStats {
-                ns_build_input: (t_in1 - t_in0) as f64,
-                ..Default::default()
-            };
+            let mut run = RawRun::default();
+            let accepted = std::mem::replace(&mut self.accepted, false);
+            // A stop that came just after the previous run ended must not hit this one.
+            self.isolate.cancel_terminate_execution();
+            self.stop_asked.store(false, Ordering::Relaxed);
+            TL_STOP.with(|s| *s.borrow_mut() = self.stop_asked.clone());
+            TL_LOOP_START.with(|t| t.set(0));
+            let run_start = util::sys::thread_cpu_time_ns();
 
             unsafe { self.isolate.enter(); }
-            let mut intents = UserIntents::new();
             'run: {
                 let hs = &mut v8::HandleScope::new(&mut self.isolate);
                 let ctx = v8::Local::new(hs, &self.context);
@@ -446,44 +731,100 @@ mod imp {
                 let tc = &mut v8::TryCatch::new(scope);
 
                 let g = ctx.global(tc);
-                let k_run = v8::String::new(tc, "__krebs_run_tick").unwrap();
-                let run_fn_opt: Option<v8::Local<v8::Function>> =
-                    g.get(tc, k_run.into()).and_then(|v| v.try_into().ok());
-                let Some(run_fn) = run_fn_opt else {
-                    stats.error = Some("missing __krebs_run_tick".into());
+                let run_fn = v8::Local::new(tc, &self.run_fn);
+                let Some(arg) = v8::String::new(tc, data_json) else {
+                    run.error = Some("the tick data is too long".into());
                     break 'run;
                 };
-                let arg = v8::String::new(tc, &data_json).unwrap().into();
-                let Some(ret) = run_fn.call(tc, g.into(), &[arg]) else {
-                    stats.error = Some(tc_err(tc, "run_tick"));
+                let accepted = v8::Boolean::new(tc, accepted);
+                let Some(ret) = run_fn.call(tc, g.into(), &[arg.into(), accepted.into()]) else {
+                    run.terminated = tc.has_terminated();
+                    if !run.terminated {
+                        run.error = Some(tc_err(tc, "run_tick"));
+                    }
                     break 'run;
                 };
-                let t_ext0 = util::sys::thread_cpu_time_ns();
-                let out_str = ret.to_rust_string_lossy(tc);
+                // Promise callbacks are part of the run: they cost time, and may not end either.
                 tc.perform_microtask_checkpoint();
-
-                if let Ok(parsed) = json::parse(&out_str) {
-                    stats.ns_parse = parsed.get("nsParse").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    stats.ns_setup = parsed.get("nsSetup").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    stats.ns_loop = parsed.get("nsLoop").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    stats.ns_mem = parsed.get("nsMem").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    stats.intents_cpu = parsed.get("intentsCpu").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    stats.inter_shard_memory = parsed
-                        .get("interShardMemory")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                    stats.log_count = parsed.get("logCount").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
-                    stats.first_log = parsed.get("firstLog").and_then(|v| v.as_str()).map(String::from);
-                    stats.error = parsed.get("error").and_then(|v| v.as_str()).map(String::from);
-
-                    intents = crate::read_intents(&parsed);
+                if tc.has_terminated() || tc.is_execution_terminating() || stop_asked() {
+                    run.terminated = true;
+                    break 'run;
                 }
-                let t_ext1 = util::sys::thread_cpu_time_ns();
-                stats.ns_extract = (t_ext1 - t_ext0) as f64;
+                let limit = super::V8RuntimeConfig::default().max_out_message_bytes;
+                let Some(ret) = v8::Local::<v8::String>::try_from(ret).ok().filter(|s| s.length() <= limit) else {
+                    run.error = Some("The orders and console output of this tick are too large".into());
+                    break 'run;
+                };
+                let result = ret.to_rust_string_lossy(tc);
+                let memory_fn = v8::Local::new(tc, &self.memory_fn);
+                let changed = memory_fn.call(tc, g.into(), &[]);
+                // The last look: from here on the tick counts.
+                if stop_asked() || self.heap_guard.hit.load(Ordering::Acquire) {
+                    run.terminated = true;
+                    break 'run;
+                }
+                if let Some(Ok(text)) = changed.map(v8::Local::<v8::String>::try_from) {
+                    run.memory = Some(rust_string(tc, text));
+                }
+                run.result = result;
+                self.accepted = true;
             }
             unsafe { self.isolate.exit(); }
-            (intents, stats)
+            // Measured here, because a bot can change every figure that comes out of its own world.
+            let now = util::sys::thread_cpu_time_ns();
+            let total = now.saturating_sub(run_start);
+            let own_part = match TL_LOOP_START.with(Cell::get) {
+                0 => total,
+                start => now.saturating_sub(start),
+            };
+            run.ns_billed = own_part.max(total.saturating_sub(FREE_SETUP_NS));
+            if self.heap_guard.hit.load(Ordering::Acquire) {
+                run.out_of_memory = true;
+                run.terminated = true;
+            }
+            run
         }
+    }
+
+    /// Reads what one tick of a bot came to.
+    pub fn read_run(run: RawRun) -> (UserIntents, V8TickStats) {
+        let mut stats = V8TickStats {
+            memory: run.memory,
+            terminated: run.terminated,
+            out_of_memory: run.out_of_memory,
+            ns_billed: run.ns_billed as f64,
+            ..Default::default()
+        };
+        let mut intents = UserIntents::new();
+        if let Ok(parsed) = json::parse(&run.result) {
+            stats.ns_parse = parsed.get("nsParse").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            stats.ns_setup = parsed.get("nsSetup").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            stats.ns_loop = parsed.get("nsLoop").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            stats.ns_mem = parsed.get("nsMem").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            stats.intents_cpu = parsed.get("intentsCpu").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            stats.inter_shard_memory = parsed
+                .get("interShardMemory")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            stats.log_count = parsed.get("logCount").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+            stats.first_log = parsed.get("firstLog").and_then(|v| v.as_str()).map(String::from);
+            stats.error = parsed.get("error").and_then(|v| v.as_str()).map(String::from);
+
+            for line in parsed.get("logs").and_then(|v| v.as_arr()).into_iter().flatten() {
+                let Some([message, escape]) = line.as_arr() else { continue };
+                if let Some(message) = message.as_str() {
+                    stats.logs.push((message.to_string(), escape.as_bool() != Some(false)));
+                }
+            }
+            for (id, text) in parsed.get("segments").and_then(|v| v.as_obj()).into_iter().flatten() {
+                if let (Ok(id @ 0..=99), Some(text)) = (id.parse::<u8>(), text.as_str()) {
+                    stats.segments.push((id, JsStr::from_utf8(text)));
+                }
+            }
+            intents = crate::read_intents(&parsed);
+        }
+        stats.error = run.error.or(stats.error);
+        (intents, stats)
     }
 
     impl Drop for V8BotRunner {
@@ -502,6 +843,25 @@ mod imp {
         format!("{label}: unknown JS error")
     }
 
+    fn js_string<'s>(scope: &mut v8::HandleScope<'s, ()>, s: &JsStr) -> Option<v8::Local<'s, v8::String>> {
+        match s {
+            JsStr::Latin1(b) => v8::String::new_from_one_byte(scope, b, v8::NewStringType::Normal),
+            JsStr::Utf16(u) => v8::String::new_from_two_byte(scope, u, v8::NewStringType::Normal),
+        }
+    }
+
+    fn rust_string(scope: &mut v8::HandleScope, s: v8::Local<v8::String>) -> JsStr {
+        if s.contains_only_onebyte() {
+            let mut buf = vec![0u8; s.length()];
+            s.write_one_byte(scope, &mut buf, 0, v8::WriteOptions::NO_NULL_TERMINATION);
+            JsStr::from_latin1(buf)
+        } else {
+            let mut buf = vec![0u16; s.length()];
+            s.write(scope, &mut buf, 0, v8::WriteOptions::NO_NULL_TERMINATION);
+            JsStr::from_utf16(buf)
+        }
+    }
+
     fn json_string_array(items: &[String]) -> String {
         let mut s = String::from("[");
         for (i, it) in items.iter().enumerate() {
@@ -514,7 +874,52 @@ mod imp {
         s
     }
 
-    fn build_runtime_data_json(world: &World, user_id: &str) -> String {
+    /// The other players whose names the game shows on the objects in these rooms.
+    fn others_in_sight<'a>(world: &'a World, user_id: &str, rooms: &[&String]) -> BTreeSet<&'a str> {
+        let mut ids = BTreeSet::new();
+        for room in rooms {
+            let objects = world.rooms.get(*room).map_or(&[][..], |r| &r.objects);
+            for d in objects {
+                ids.extend(d.get("user").and_then(Val::as_str));
+                for key in ["reservation", "sign", "structure", "creep"] {
+                    let inner = d.get(key).and_then(Val::as_obj);
+                    ids.extend(inner.and_then(|o| o.get("user")).and_then(Val::as_str));
+                }
+            }
+        }
+        ids.remove(user_id);
+        ids
+    }
+
+    /// The rooms that are not open to everyone, as `Game.map.getRoomStatus` reads them.
+    fn write_room_status_json(world: &World, out: &mut String) {
+        let now = world.policy.vclock.now_ms();
+        let meta = &world.meta;
+        let until = |times: &[Option<u64>], i: usize| times[i].filter(|t| *t > now);
+        let (mut novice, mut respawn, mut closed) = (String::new(), String::new(), String::new());
+        for (i, name) in meta.names.iter().enumerate() {
+            let (group, time) = if let Some(t) = until(&meta.novice, i) {
+                (&mut novice, Some(t))
+            } else if let Some(t) = until(&meta.respawn_area, i) {
+                (&mut respawn, Some(t))
+            } else if let Some(t) = until(&meta.open_times, i) {
+                (&mut closed, Some(t))
+            } else if meta.statuses[i] == RoomStatus::OutOfBorders {
+                (&mut closed, None)
+            } else {
+                continue;
+            };
+            if !group.is_empty() {
+                group.push(',');
+            }
+            json::write_json_string(group, name);
+            group.push(':');
+            group.push_str(&time.map_or("null".to_string(), |t| t.to_string()));
+        }
+        out.push_str(&format!(r#"{{"novice":{{{novice}}},"respawn":{{{respawn}}},"closed":{{{closed}}}}}"#));
+    }
+
+    pub fn build_runtime_data_json(world: &World, user_id: &str) -> String {
         let u = world.users.get(user_id);
         let (username, cpu, cpu_avail, gcl, power, money) = match u {
             Some(u) => (u.username.as_str(), u.cpu, u.cpu_available, u.gcl, u.power, u.money),
@@ -578,7 +983,25 @@ mod imp {
         json::write_json_string(&mut out, user_id);
         out.push_str(r#","username":"#);
         json::write_json_string(&mut out, username);
-        out.push_str(r#"}},"roomHistory":{}}"#);
+        out.push('}');
+        for id in others_in_sight(world, user_id, &visible) {
+            let name = match (world.users.get(id), id) {
+                (Some(u), _) => u.username.as_str(),
+                (None, "2") => "Invader",
+                (None, "3") => "Source Keeper",
+                (None, id) => id,
+            };
+            out.push(',');
+            json::write_json_string(&mut out, id);
+            out.push_str(r#":{"_id":"#);
+            json::write_json_string(&mut out, id);
+            out.push_str(r#","username":"#);
+            json::write_json_string(&mut out, name);
+            out.push('}');
+        }
+        out.push_str(r#"},"roomHistory":{},"roomStatusData":"#);
+        write_room_status_json(world, &mut out);
+        out.push('}');
         out
     }
 
@@ -601,4 +1024,4 @@ mod imp {
 }
 
 #[cfg(feature = "v8-runtime")]
-pub use imp::{init_v8, V8BotRunner};
+pub use imp::{build_runtime_data_json, init_v8, read_run, BotStart, StopHandle, V8BotRunner, WorldFacts};

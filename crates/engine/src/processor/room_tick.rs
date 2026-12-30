@@ -580,6 +580,15 @@ fn process_room_inner(
                         mutated_in_place = true;
                     }
                 }
+                let turned = oi.get("setSpawnDirections").map(spawn_directions);
+                if let (Some(Ok(Some(directions))), true) = (turned, truthy(&obj.get("spawning"))) {
+                    let spawning = V::empty_obj();
+                    spawning.set(atom!("directions"), direction_list(&directions));
+                    let p = V::empty_obj();
+                    p.set(atom!("spawning"), spawning);
+                    bulk.update(Target::Obj(obj.clone()), &p).map_err(|e| e.to_string())?;
+                    mutated_in_place = true;
+                }
             }
         }
     }
@@ -1296,6 +1305,9 @@ fn handle_create_creep(
     if name.is_empty() {
         return Ok(false);
     }
+    let Ok(directions) = spawn_directions(intent) else {
+        return Ok(false);
+    };
     let Some(body_vals) = intent.get("body").and_then(Val::as_arr) else {
         return Ok(false);
     };
@@ -1384,10 +1396,33 @@ fn handle_create_creep(
     spawning.set(atom!("name"), V::str(name));
     spawning.set(atom!("needTime"), V::Num(need_time as f64));
     spawning.set(atom!("spawnTime"), V::Num((game_time + need_time) as f64));
+    if let Some(directions) = directions {
+        spawning.set(atom!("directions"), direction_list(&directions));
+    }
     sp.set(atom!("spawning"), spawning);
     bulk.update(Target::Obj(spawn.clone()), &sp)
         .map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// The exits a bot chose, without repeats, or nothing when it left the choice to the spawn.
+/// An order with an exit that does not exist is refused as a whole.
+fn spawn_directions(order: &Obj) -> Result<Option<Vec<u8>>, ()> {
+    let Some(given) = order.get("directions").and_then(Val::as_arr) else {
+        return Ok(None);
+    };
+    let mut directions = Vec::new();
+    for v in given {
+        let d = v.as_f64().filter(|d| d.fract() == 0.0 && (1.0..=8.0).contains(d)).ok_or(())? as u8;
+        if !directions.contains(&d) {
+            directions.push(d);
+        }
+    }
+    Ok(Some(directions).filter(|d| !d.is_empty()))
+}
+
+fn direction_list(directions: &[u8]) -> V {
+    V::from_val(&Val::Arr(directions.iter().map(|d| Val::Num(*d as f64)).collect::<Vec<_>>().into()))
 }
 
 fn tick_source(
@@ -1429,9 +1464,13 @@ fn tick_spawn(
         if spawn_time.is_finite() && spawn_time <= game_time as f64 {
             let name = spawning.get("name").as_str().unwrap_or("").to_string();
             let (sx, sy) = obj_pos(spawn);
-            // Find an open adjacent tile (1..=8).
-            let mut dest = (sx, sy);
-            for dir in 1..=8u8 {
+            // The first open tile, in the order the bot asked for.
+            let mut order = Obj::new();
+            order.set(atom!("directions"), spawning.get("directions").to_val());
+            let directions = spawn_directions(&order).ok().flatten().unwrap_or((1..=8).collect());
+            let mut dest = None;
+            let mut enemy = None;
+            for &dir in &directions {
                 let (dx, dy) = offsets_by_direction(dir).unwrap();
                 let nx = sx + dx;
                 let ny = sy + dy;
@@ -1446,10 +1485,43 @@ fn tick_spawn(
                     .iter()
                     .any(|o| is_obstacle_type(o.get("type").as_str().unwrap_or("")));
                 if !blocked {
-                    dest = (nx, ny);
+                    dest = Some((nx, ny));
                     break;
                 }
+                enemy = enemy.or_else(|| {
+                    let is_enemy = |o: &&Rc<Node>| {
+                        o.get("type").as_str() == Some("creep") && o.get("user").as_str() != spawn.get("user").as_str()
+                    };
+                    room_objects.near(nx, ny).iter().find(is_enemy).map(|o| ((nx, ny), Rc::clone(o)))
+                });
             }
+            // An enemy that closes in the spawn is crushed, unless the bot itself kept to exits
+            // that are taken while another is open.
+            if let (None, Some((tile, creep))) = (dest, enemy) {
+                let other_exit_open = (1..=8).filter(|d| !directions.contains(d)).any(|dir| {
+                    let (dx, dy) = offsets_by_direction(dir).unwrap();
+                    let (nx, ny) = (sx + dx, sy + dy);
+                    (0..50).contains(&nx)
+                        && (0..50).contains(&ny)
+                        && (terrain.at(nx as usize, ny as usize) & TERRAIN_MASK_WALL) == 0
+                        && !room_objects.near(nx, ny).iter().any(|o| is_obstacle_type(o.get("type").as_str().unwrap_or("")))
+                });
+                if !other_exit_open {
+                    spawn_tombstone(&creep, bulk, game_time);
+                    bulk.remove(Target::Obj(creep));
+                    dest = Some(tile);
+                }
+            }
+            let Some(dest) = dest else {
+                // Every exit is taken, so the creep waits inside.
+                let spawning = V::empty_obj();
+                spawning.set(atom!("spawnTime"), V::Num((game_time + 1) as f64));
+                let sp = V::empty_obj();
+                sp.set(atom!("spawning"), spawning);
+                bulk.update(Target::Obj(spawn.clone()), &sp)
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
+            };
             for (_, obj) in room_objects.iter() {
                 if obj.get("type").as_str() == Some("creep")
                     && truthy(&obj.get("spawning"))

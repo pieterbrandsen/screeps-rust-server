@@ -12,6 +12,7 @@ use crate::runner::{make, RunJob, RunOutput};
 use crate::system::sanitize_intent;
 use crate::world::{vision_owner, Command, RoomSnapshot, World, WorldView};
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use util::pool::Pool;
@@ -113,7 +114,15 @@ impl TickEngine {
         let w_ref: &World = world;
         let outputs: Vec<RunOutput> = self
             .pool
-            .map_dyn(jobs.len(), |i| run_job(w_ref, &jobs[i]));
+            .map_dyn(jobs.len(), |i| {
+                // The pool waits forever for a worker that panicked.
+                let run = AssertUnwindSafe(|| run_job(w_ref, &jobs[i]));
+                catch_unwind(run).unwrap_or_else(|_| RunOutput {
+                    user_id: jobs[i].user_id.clone(),
+                    total_error: true,
+                    ..Default::default()
+                })
+            });
         let p1_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p1);
 
         // P2: Serial save, billing, and intent routing.
@@ -130,9 +139,21 @@ impl TickEngine {
             if !out.intents.global.is_empty() {
                 global_intents.push((out.user_id.clone(), out.intents.clone()));
             }
-            // Route object intents to their owning room.
+            // Route object intents to their owning room. A player's code can hand in any order it
+            // likes, so an order for another player's object is dropped here.
+            let mut owners: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
             for (obj_id, obj_map) in &out.intents.objects {
                 if let Some(room_name) = world.index.object_room.get(obj_id) {
+                    let room_owners = owners.entry(room_name.as_str()).or_insert_with(|| {
+                        let objects = world.rooms.get(room_name).map_or(&[][..], |s| &s.objects);
+                        objects
+                            .iter()
+                            .filter_map(|d| Some((d.id()?, d.get("user").and_then(Val::as_str)?)))
+                            .collect()
+                    });
+                    if room_owners.get(obj_id.as_str()).is_some_and(|owner| *owner != out.user_id) {
+                        continue;
+                    }
                     let entry = room_intents
                         .entry(room_name.clone())
                         .or_default()
@@ -488,7 +509,7 @@ mod tests {
 
         // Register a player and claim controller + place spawn.
         let mut user = UserState::new("u1".into(), "alice".into(), 20, world.policy.vclock.now_ms());
-        user.code_modules.insert("main".into(), "// starter".into());
+        Arc::make_mut(&mut user.code_modules).insert("main".into(), "// starter".into());
         world.users.insert("u1".into(), user);
         world.index.presence.entry("u1".into()).or_default().insert(home.clone());
 
@@ -737,7 +758,7 @@ mod tests {
         world.terrain = Arc::new(terrain);
 
         let mut user = UserState::new("u1".into(), "alice".into(), 20, world.policy.vclock.now_ms());
-        user.code_modules.insert("main".into(), "// test".into());
+        Arc::make_mut(&mut user.code_modules).insert("main".into(), "// test".into());
         world.users.insert("u1".into(), user);
         world.index.presence.entry("u1".into()).or_default().insert(room.clone());
 
