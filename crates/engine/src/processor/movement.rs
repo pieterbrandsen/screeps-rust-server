@@ -45,6 +45,15 @@ impl Movement {
         }
     }
 
+    /// Clears all per-tick maps while retaining heap capacity for reuse.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.matrix.clear();
+        self.resolved.clear();
+        self.objects.clear();
+        self.affected_cnt.clear();
+    }
+
     pub fn add(&mut self, obj: &Rc<Node>, dx: i32, dy: i32) {
         let x = (to_number(&obj.get("x")) as i32 + dx).clamp(0, 49);
         let y = (to_number(&obj.get("y")) as i32 + dy).clamp(0, 49);

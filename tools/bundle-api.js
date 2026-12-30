@@ -181,7 +181,23 @@ const pathFinder = {
         const ret = __krebs_pf_search(o.xx, o.yy, goals, cb, plainCost, swampCost, maxRooms, maxOps, maxCost, flee, heuristicWeight);
         if (ret === undefined) return { path: [], ops: 0, cost: 0, incomplete: false };
         if (ret === -1) return { path: [], ops: 0, cost: 0, incomplete: true };
-        ret.path = ret.path.map(wp => new pfGlobals.RoomPosition(wp[0] % 50, wp[1] % 50, generateRoomName(Math.floor(wp[0] / 50), Math.floor(wp[1] / 50))));
+        const flat = ret.path;
+        const n = flat.length >> 1;
+        const path = new Array(n);
+        let lastRx = -1, lastRy = -1, lastRoom = '';
+        for (let i = 0; i < n; i++) {
+            const xx = flat[i << 1];
+            const yy = flat[(i << 1) | 1];
+            const rx = Math.floor(xx / 50);
+            const ry = Math.floor(yy / 50);
+            if (rx !== lastRx || ry !== lastRy) {
+                lastRx = rx;
+                lastRy = ry;
+                lastRoom = generateRoomName(rx, ry);
+            }
+            path[i] = new pfGlobals.RoomPosition(xx % 50, yy % 50, lastRoom);
+        }
+        ret.path = path;
         return ret;
     }
 };

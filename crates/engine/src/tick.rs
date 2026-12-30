@@ -36,6 +36,7 @@ pub struct TickEngine {
     pub paused: bool,
     pub tick_rate_ms: u64,
     pub drop_tx: Option<Sender<Arc<WorldView>>>,
+    pub publish_view: bool,
     pub history_chunk_size: u64,
     history_buffers: HashMap<String, (u64, Vec<(u64, String)>)>,
 }
@@ -49,6 +50,7 @@ impl TickEngine {
             paused: false,
             tick_rate_ms: 0,
             drop_tx,
+            publish_view: true,
             history_chunk_size: 20,
             history_buffers: HashMap::new(),
         }
@@ -109,9 +111,12 @@ impl TickEngine {
         let jobs = make::users_to_run(world);
         let jobs_run = jobs.len();
         let w_ref: &World = world;
-        let outputs: Vec<RunOutput> = self
-            .pool
-            .map_dyn(jobs.len(), |i| run_job(w_ref, &jobs[i]));
+        let outputs: Vec<RunOutput> = if jobs.len() <= 1 {
+            jobs.iter().map(|job| run_job(w_ref, job)).collect()
+        } else {
+            self.pool
+                .map_dyn(jobs.len(), |i| run_job(w_ref, &jobs[i]))
+        };
         let p1_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p1);
 
         // P2: Serial save, billing, and intent routing.
@@ -197,22 +202,43 @@ impl TickEngine {
         let hooks_ref = &self.processor_hooks;
         let empty_intents = RoomIntents::new();
 
-        let p3_results = self.pool.map_dyn(active_rooms.len(), |i| {
-            let rname = &active_rooms[i];
-            let snap = rooms_ref.get(rname).unwrap();
-            let terrain = terrain_ref.get(rname).unwrap();
-            let r_intents = intents_ref.get(rname).unwrap_or(&empty_intents);
-            let mut gcl_delta: HashMap<String, f64> = HashMap::new();
-            let res = process_room_m1(
-                snap,
-                terrain,
-                r_intents,
-                &mut gcl_delta,
-                game_time,
-                hooks_ref,
-            );
-            (res, gcl_delta)
-        });
+        let p3_results = if active_rooms.len() <= 2 {
+            active_rooms
+                .iter()
+                .map(|rname| {
+                    let snap = rooms_ref.get(rname).unwrap();
+                    let terrain = terrain_ref.get(rname).unwrap();
+                    let r_intents = intents_ref.get(rname).unwrap_or(&empty_intents);
+                    let mut gcl_delta: HashMap<String, f64> = HashMap::new();
+                    let res = process_room_m1(
+                        snap,
+                        terrain,
+                        r_intents,
+                        &mut gcl_delta,
+                        game_time,
+                        hooks_ref,
+                    );
+                    (res, gcl_delta)
+                })
+                .collect()
+        } else {
+            self.pool.map_dyn(active_rooms.len(), |i| {
+                let rname = &active_rooms[i];
+                let snap = rooms_ref.get(rname).unwrap();
+                let terrain = terrain_ref.get(rname).unwrap();
+                let r_intents = intents_ref.get(rname).unwrap_or(&empty_intents);
+                let mut gcl_delta: HashMap<String, f64> = HashMap::new();
+                let res = process_room_m1(
+                    snap,
+                    terrain,
+                    r_intents,
+                    &mut gcl_delta,
+                    game_time,
+                    hooks_ref,
+                );
+                (res, gcl_delta)
+            })
+        };
 
         let p3_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p3);
 
@@ -378,9 +404,11 @@ impl TickEngine {
         }
 
         // Only rebuild and publish immutable `WorldView` when consumers (snapshot-drop/broadcaster) are attached.
-        if let Some(tx) = &self.drop_tx {
-            let old_view = world.publish_view();
-            let _ = tx.send(old_view);
+        if self.publish_view {
+            if let Some(tx) = &self.drop_tx {
+                let old_view = world.publish_view();
+                let _ = tx.send(old_view);
+            }
         }
         let p6_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p6);
 

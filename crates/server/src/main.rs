@@ -514,18 +514,21 @@ fn cmd_serve(args: &[String]) {
         let t0 = Instant::now();
         let report = {
             let mut guard = state.lock().unwrap();
+            let has_subs = guard.broadcaster.has_subscribers();
+            engine.publish_view = has_subs;
             let cmds = std::mem::take(&mut guard.pending_cmds);
             let sum = engine.step(&mut guard.world, cmds, |w, job| {
                 let mut runner = NativeBotRunner::new(StarterNativeBot);
                 runner.run(w, job)
             });
-            let view = guard.world.latest_view.clone();
             let report = TickReport {
                 game_time: sum.game_time,
-                view,
+                view: guard.world.latest_view.clone(),
                 active_rooms: sum.active_rooms,
             };
-            guard.broadcaster.broadcast(&report);
+            if has_subs {
+                guard.broadcaster.broadcast(&report);
+            }
             report
         };
         ticks_done += 1;
@@ -599,20 +602,41 @@ fn cmd_bench(args: &[String]) {
         }
     }
 
-    let (drop_tx, drop_h) = spawn_snapshot_drop_thread();
-    let mut engine = TickEngine::new(util::sys::physical_cores(), Some(drop_tx));
+    let mut engine = TickEngine::new(util::sys::physical_cores(), None);
+    engine.publish_view = false;
+    let mut p1 = 0u64;
+    let mut p2 = 0u64;
+    let mut p3 = 0u64;
+    let mut p4 = 0u64;
+    let mut p5 = 0u64;
+    let mut p6 = 0u64;
     let t0 = Instant::now();
     for _ in 0..ticks {
-        let _ = engine.step(&mut world, Vec::new(), |w, job| {
+        let sum = engine.step(&mut world, Vec::new(), |w, job| {
             let mut r = NativeBotRunner::new(StarterNativeBot);
             r.run(w, job)
         });
+        p1 += sum.p1_ns;
+        p2 += sum.p2_ns;
+        p3 += sum.p3_ns;
+        p4 += sum.p4_ns;
+        p5 += sum.p5_ns;
+        p6 += sum.p6_ns;
     }
     let elapsed = t0.elapsed();
     let tps = (ticks as f64) / elapsed.as_secs_f64().max(1e-9);
-    println!("bench: {ticks} ticks on {w}x{h} in {:.3}s ({tps:.1} ticks/s)", elapsed.as_secs_f64());
+    let d = (ticks.max(1) as f64) * 1_000_000.0;
+    println!(
+        "bench: {ticks} ticks on {w}x{h} in {:.3}s ({tps:.1} ticks/s) [P1={:.3} P2={:.3} P3={:.3} P4={:.3} P5={:.3} P6={:.3} ms/t]",
+        elapsed.as_secs_f64(),
+        p1 as f64 / d,
+        p2 as f64 / d,
+        p3 as f64 / d,
+        p4 as f64 / d,
+        p5 as f64 / d,
+        p6 as f64 / d
+    );
     drop(engine);
-    let _ = drop_h.join();
 }
 
 #[cfg(feature = "v8-runtime")]
@@ -695,8 +719,8 @@ fn cmd_bench_world_65k() {
             world.meta.insert(name, rx, ry, engine::world::RoomStatus::Normal);
         }
     }
-    let (drop_tx, drop_h) = spawn_snapshot_drop_thread();
-    let mut engine = TickEngine::new(util::sys::physical_cores(), Some(drop_tx));
+    let mut engine = TickEngine::new(util::sys::physical_cores(), None);
+    engine.publish_view = false;
     let ticks = 100u64;
     let t0 = Instant::now();
     for _ in 0..ticks {
@@ -713,7 +737,6 @@ fn cmd_bench_world_65k() {
         elapsed.as_secs_f64()
     );
     drop(engine);
-    let _ = drop_h.join();
 }
 
 #[cfg(feature = "v8-runtime")]

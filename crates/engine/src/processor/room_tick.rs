@@ -83,9 +83,23 @@ fn process_room_inner(
     game_time: u64,
     hooks: &ProcessorHooks,
 ) -> Result<P3RoomResult, String> {
-    let room_objects = RoomObjects::from_docs(prev.objects.iter().cloned());
+    thread_local! {
+        static SCRATCH_ROOM_OBJECTS: std::cell::RefCell<Option<RoomObjects>> =
+            const { std::cell::RefCell::new(None) };
+        static SCRATCH_MOVEMENT: std::cell::RefCell<Option<Movement>> =
+            const { std::cell::RefCell::new(None) };
+        static SCRATCH_ACTION_LOGS: std::cell::RefCell<Option<HashMap<String, V>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let mut room_objects = SCRATCH_ROOM_OBJECTS
+        .with(|r| r.borrow_mut().take())
+        .unwrap_or_else(RoomObjects::new);
+    room_objects.load_docs(prev.objects.iter().cloned());
     let mut bulk = Bulk::new();
-    let mut movement = Movement::new();
+    let mut movement = SCRATCH_MOVEMENT
+        .with(|m| m.borrow_mut().take())
+        .unwrap_or_else(Movement::new);
+    movement.clear();
     let mut notifications: Vec<(String, String)> = Vec::new();
     let mut mutated_in_place = false;
 
@@ -114,7 +128,10 @@ fn process_room_inner(
     let keys = room_objects.keys_snapshot();
 
     // 1. Pre-save `_oldFatigue` and clear ephemeral actionLog.
-    let mut action_logs: HashMap<String, V> = HashMap::new();
+    let mut action_logs: HashMap<String, V> = SCRATCH_ACTION_LOGS
+        .with(|a| a.borrow_mut().take())
+        .unwrap_or_default();
+    action_logs.clear();
 
     for k in &keys {
         if let Some(obj) = room_objects.get(k.as_str()) {
@@ -729,8 +746,8 @@ fn process_room_inner(
         }
     }
 
-    // 5b. Flush collected per-tick actionLog entries.
-    for (id, al) in action_logs {
+    // 5b. Flush collected per-tick actionLog entries and return scratch map capacity.
+    for (id, al) in action_logs.drain() {
         if let Some(obj) = room_objects.get(id.as_str()) {
             let p = V::empty_obj();
             p.set(atom!("actionLog"), al);
@@ -738,6 +755,11 @@ fn process_room_inner(
                 .map_err(|e| e.to_string())?;
         }
     }
+    SCRATCH_ACTION_LOGS.with(|a| *a.borrow_mut() = Some(action_logs));
+    movement.clear();
+    SCRATCH_MOVEMENT.with(|m| *m.borrow_mut() = Some(movement));
+    room_objects.clear();
+    SCRATCH_ROOM_OBJECTS.with(|r| *r.borrow_mut() = Some(room_objects));
 
     // 6. Execute bulk ops and compute surviving docs + pending inserts + object-index deltas.
     let ops = bulk.execute();

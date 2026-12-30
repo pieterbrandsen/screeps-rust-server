@@ -91,6 +91,43 @@ impl<'a> BotView<'a> {
     pub fn terrain(&self, name: &str) -> Option<&'a Arc<RoomTerrain>> {
         self.world.terrain.get(name)
     }
+
+    /// Zero-copy slice of objects in a visible room.
+    pub fn room_objects(&self, name: &str) -> Option<&'a [engine::doc::DocRef]> {
+        self.room(name).map(|s| s.objects.as_slice())
+    }
+
+    pub fn user(&self) -> Option<&'a engine::world::UserState> {
+        self.world.users.get(self.user_id)
+    }
+
+    pub fn gcl(&self) -> f64 {
+        self.user().map(|u| u.gcl).unwrap_or(0.0)
+    }
+
+    pub fn power(&self) -> f64 {
+        self.user().map(|u| u.power).unwrap_or(0.0)
+    }
+
+    pub fn money(&self) -> f64 {
+        self.user().map(|u| u.money).unwrap_or(0.0)
+    }
+
+    pub fn cpu_limit(&self) -> u32 {
+        self.user().map(|u| u.cpu).unwrap_or(0)
+    }
+
+    pub fn bucket(&self) -> i64 {
+        self.user().map(|u| u.cpu_available).unwrap_or(0)
+    }
+
+    pub fn inter_shard_memory(&self) -> Option<&'a util::jsstr::JsStr> {
+        self.user().map(|u| &u.inter_shard_memory)
+    }
+
+    pub fn market_orders(&self) -> &'a [engine::doc::DocRef] {
+        self.world.market.orders.as_slice()
+    }
 }
 
 /// Unified trait implemented by `Strict`, `FastJs`, and `Native` runners.

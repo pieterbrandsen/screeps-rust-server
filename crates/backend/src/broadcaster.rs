@@ -56,6 +56,11 @@ impl Broadcaster {
         self.subs.retain(|s| s.id != id);
     }
 
+    #[inline]
+    pub fn has_subscribers(&self) -> bool {
+        !self.subs.is_empty()
+    }
+
     /// Computes room diffs ONCE per subscribed room and pushes frames to subscribers.
     pub fn broadcast(&mut self, report: &TickReport) -> usize {
         if self.subs.is_empty() {
