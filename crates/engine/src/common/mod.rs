@@ -5,6 +5,16 @@
 use crate::doc::{Atom, DocRef, Obj, Val};
 use std::collections::HashMap;
 
+/// The number in the room's name: 3 for W3 as well as for E3.
+pub fn room_number(coordinate: i32) -> i32 {
+    if coordinate < 0 { -coordinate - 1 } else { coordinate }
+}
+
+/// The nine rooms in the middle of a sector.
+pub fn is_center(x: i32, y: i32) -> bool {
+    [x, y].iter().all(|c| (4..=6).contains(&(room_number(*c) % 10)))
+}
+
 pub fn get_room_name_from_xy(x: i32, y: i32) -> String {
     let sx = if x < 0 {
         format!("W{}", -x - 1)

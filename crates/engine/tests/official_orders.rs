@@ -250,6 +250,7 @@ fn differences(scenario: &Json, fast: bool, hot_ticks: &mut usize) -> Vec<String
         ["objects", "orders", "powerCreeps", "users"].into_iter().flat_map(ids).collect();
     let mut engine = TickEngine::new(1, None);
     engine.publish_view = !fast;
+    engine.processor_hooks.fixed_dice = Some(0.5);
     let mut out = Vec::new();
     for (i, expected) in list(scenario, "expected").iter().enumerate() {
         let summary = engine.step(&mut world, Vec::new(), |_, job| RunOutput {

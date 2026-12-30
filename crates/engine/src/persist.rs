@@ -7,7 +7,7 @@ use crate::doc::{Atom, Doc, Obj, Val};
 use crate::flags::PlayerFlags;
 use crate::policy::{Compat, Policy};
 use crate::world::{
-    MarketState, RoomSnapshot, RoomStatus, RoomTerrain, RoomsMeta, TerrainStore, UserAuth, UserState, World,
+    MarketState, RoomPlans, RoomSnapshot, RoomStatus, RoomTerrain, RoomsMeta, TerrainStore, UserAuth, UserState, World,
     TERRAIN_PACKED_LEN,
 };
 use std::collections::HashMap;
@@ -208,21 +208,58 @@ fn read_user(uv: &json::Json, now_ms: u64) -> UserState {
     u
 }
 
-/// Per room what `RoomsMeta` holds besides its name, left out where it is the usual.
+/// What `RoomsMeta` holds about a room besides its name, with the names the official database uses,
+/// left out where it is the usual.
+pub(crate) fn room_facts(meta: &RoomsMeta, i: usize) -> Obj {
+    let mut o = Obj::new();
+    let plans = &meta.plans[i];
+    if meta.statuses[i] == RoomStatus::OutOfBorders {
+        o.set(atom!("status"), Val::str("out of borders"));
+    }
+    if plans.is_highway {
+        o.set(atom!("bus"), Val::Bool(true));
+    }
+    if let Some(kind) = &plans.deposit_type {
+        o.set(atom!("depositType"), Val::str(kind.as_str()));
+    }
+    let numbers = [
+        ("openTime", meta.open_times[i].map(|t| t as f64)),
+        ("novice", meta.novice[i].map(|t| t as f64)),
+        ("respawnArea", meta.respawn_area[i].map(|t| t as f64)),
+        ("invaderGoal", plans.invader_goal),
+        ("powerBankTime", plans.power_bank_time.map(|t| t as f64)),
+        ("nextNpcMarketOrder", plans.next_npc_order.map(|t| t as f64)),
+    ];
+    for (key, value) in numbers {
+        if let Some(value) = value {
+            o.set(Atom::new(key), Val::Num(value));
+        }
+    }
+    o
+}
+
+pub(crate) fn take_room_facts(meta: &mut RoomsMeta, i: usize, o: &json::Json) {
+    if o.get("status").and_then(|v| v.as_str()) == Some("out of borders") {
+        meta.statuses[i] = RoomStatus::OutOfBorders;
+    }
+    let number = |key: &str| o.get(key).and_then(|v| v.as_f64());
+    let time = |key: &str| number(key).map(|v| v as u64);
+    (meta.open_times[i], meta.novice[i], meta.respawn_area[i]) = (time("openTime"), time("novice"), time("respawnArea"));
+    meta.plans[i] = RoomPlans {
+        is_highway: o.get("bus").and_then(|v| v.as_bool()).unwrap_or(false),
+        deposit_type: o.get("depositType").and_then(|v| v.as_str()).map(String::from),
+        invader_goal: number("invaderGoal"),
+        power_bank_time: time("powerBankTime"),
+        next_npc_order: time("nextNpcMarketOrder"),
+    };
+}
+
 fn write_room_facts(meta: &RoomsMeta, out: &mut String) {
     let mut all = Obj::new();
     for (i, name) in meta.names.iter().enumerate() {
-        let mut o = Obj::new();
-        if meta.statuses[i] == RoomStatus::OutOfBorders {
-            o.set(atom!("status"), Val::str("out of borders"));
-        }
-        for (key, times) in [("openTime", &meta.open_times), ("novice", &meta.novice), ("respawnArea", &meta.respawn_area)] {
-            if let Some(time) = times[i] {
-                o.set(Atom::new(key), Val::Num(time as f64));
-            }
-        }
-        if !o.is_empty() {
-            all.set(Atom::new(name), Val::Obj(o));
+        let facts = room_facts(meta, i);
+        if !facts.is_empty() {
+            all.set(Atom::new(name), Val::Obj(facts));
         }
     }
     all.write_json(out);
@@ -230,12 +267,9 @@ fn write_room_facts(meta: &RoomsMeta, out: &mut String) {
 
 fn read_room_facts(meta: &mut RoomsMeta, facts: Option<&json::Json>) {
     for (name, o) in facts.and_then(|v| v.as_obj()).into_iter().flatten() {
-        let Some(i) = meta.index_of(name) else { continue };
-        if o.get("status").is_some() {
-            meta.statuses[i] = RoomStatus::OutOfBorders;
+        if let Some(i) = meta.index_of(name) {
+            take_room_facts(meta, i, o);
         }
-        let time = |key: &str| o.get(key).and_then(|v| v.as_f64()).map(|v| v as u64);
-        (meta.open_times[i], meta.novice[i], meta.respawn_area[i]) = (time("openTime"), time("novice"), time("respawnArea"));
     }
 }
 
@@ -634,6 +668,13 @@ mod tests {
         world.policy.vclock.ms_per_tick = 250;
         (world.meta.novice[1], world.meta.respawn_area[2], world.meta.open_times[3]) = (Some(11), Some(12), Some(13));
         world.meta.statuses[2] = RoomStatus::OutOfBorders;
+        world.meta.plans[1] = RoomPlans {
+            is_highway: true,
+            deposit_type: Some("mist".into()),
+            invader_goal: Some(1.0),
+            power_bank_time: Some(2),
+            next_npc_order: Some(3),
+        };
         world.custom_data.insert("whitelist".into(), Val::Arr(vec![Val::str("alice")]));
         let mut u = UserState::new("u1".into(), "alice".into(), 30, 5);
         (u.email, u.active, u.last_used_cpu, u.last_used_dirty_time) = (Some("a@b.c".into()), 77, 3, 4);
@@ -657,7 +698,8 @@ mod tests {
         let loaded = load_checkpoint(&dir).unwrap();
         assert_eq!(format!("{:?}", loaded.users["u1"]), format!("{:?}", world.users["u1"]));
         let facts = |m: &RoomsMeta| {
-            (m.names.clone(), m.statuses.clone(), m.open_times.clone(), m.novice.clone(), m.respawn_area.clone())
+            let times = (m.open_times.clone(), m.novice.clone(), m.respawn_area.clone());
+            (m.names.clone(), m.statuses.clone(), times, m.plans.clone())
         };
         assert_eq!(facts(&loaded.meta), facts(&world.meta));
         assert_eq!(loaded.policy.vclock, world.policy.vclock);

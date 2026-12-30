@@ -46,6 +46,7 @@ pub fn tick_object(s: &mut Scope, o: &Thing) {
             }
         }
         "keeperLair" => tick_lair(s, o),
+        "invaderCore" => super::stronghold::tick_core(s, o),
         "portal" => tick_portal(s, o),
         "nuke" => tick_nuke(s, o),
         _ => {}

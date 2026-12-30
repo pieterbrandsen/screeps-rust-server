@@ -7,8 +7,8 @@
 //! with flood-fill connectivity check ensuring all sources & controller are reachable.
 
 use crate::atom;
-use crate::common::get_room_name_from_xy;
-use crate::constants::{SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY};
+use crate::common::{get_room_name_from_xy, is_center, room_number};
+use crate::constants::{TERMINAL_HITS, SOURCE_ENERGY_CAPACITY, SOURCE_ENERGY_NEUTRAL_CAPACITY};
 use crate::doc::{Doc, DocRef, Obj, Val};
 use crate::world::{RoomSnapshot, RoomStatus, RoomTerrain, RoomsMeta, World, ROOM_SIZE, ROOM_TILES};
 use std::collections::VecDeque;
@@ -107,7 +107,13 @@ pub fn generate_world(world: &mut World, opts: &MapGenOptions) -> Result<Vec<Str
             let wx = min_x + rx as i32;
             let wy = min_y + ry as i32;
             let name = get_room_name_from_xy(wx, wy);
-            world.meta.insert(name.clone(), wx, wy, RoomStatus::Normal);
+            let i = world.meta.insert(name.clone(), wx, wy, RoomStatus::Normal);
+            if matches!(RoomKind::of(wx, wy, w), RoomKind::Highway | RoomKind::Crossing) {
+                // One kind of deposit for each quarter of the map.
+                let kind = ["mist", "biomass", "metal", "silicon"][(wx < 0) as usize * 2 + (wy < 0) as usize];
+                world.meta.plans[i].is_highway = true;
+                world.meta.plans[i].deposit_type = Some(kind.to_string());
+            }
             coords.push((rx, ry, wx, wy, name));
         }
     }
@@ -130,12 +136,7 @@ pub fn generate_world(world: &mut World, opts: &MapGenOptions) -> Result<Vec<Str
         let raw_terrain = gen_room_terrain(&mut rng, &top, &right, &bottom, &left);
         let terrain = Arc::new(RoomTerrain::from_row_major_digits(&raw_terrain));
 
-        let mx = wx.rem_euclid(10);
-        let my = wy.rem_euclid(10);
-        let is_highway = mx == 0 || my == 0;
-        let is_center = mx == 5 && my == 5;
-        let is_sk = (4..=6).contains(&mx) && (4..=6).contains(&my) && !is_center && w >= 10;
-        let placements = place_features(&mut rng, terrain.unpacked(), is_highway && w >= 10, is_center, is_sk);
+        let placements = place_features(&mut rng, terrain.unpacked(), RoomKind::of(wx, wy, w));
         (name.clone(), terrain, placements)
     });
 
@@ -174,6 +175,12 @@ pub fn generate_world(world: &mut World, opts: &MapGenOptions) -> Result<Vec<Str
                     obj.set(atom!("mineralAmount"), Val::Num(70_000.0));
                     obj.set(atom!("density"), Val::Num(2.0));
                 }
+                FeatureKind::Terminal => {
+                    obj.set(atom!("type"), Val::str("terminal"));
+                    obj.set(atom!("store"), Val::Obj(Obj::new()));
+                    obj.set(atom!("hits"), Val::Num(TERMINAL_HITS));
+                    obj.set(atom!("hitsMax"), Val::Num(TERMINAL_HITS));
+                }
                 FeatureKind::KeeperLair => {
                     obj.set(atom!("type"), Val::str("keeperLair"));
                     obj.set(atom!("nextSpawnTime"), Val::Num(1.0));
@@ -199,7 +206,33 @@ pub fn generate_world(world: &mut World, opts: &MapGenOptions) -> Result<Vec<Str
     Ok(room_names)
 }
 
+/// What a room is for, from the last digits in its name. Worlds less than a sector wide have only
+/// rooms to live in.
+#[derive(Clone, Copy, PartialEq)]
+enum RoomKind {
+    Plain,
+    Highway,
+    Crossing,
+    Center,
+    Keepers,
+}
+
+impl RoomKind {
+    fn of(x: i32, y: i32, width: usize) -> Self {
+        let digits = (room_number(x) % 10, room_number(y) % 10);
+        match digits {
+            _ if width < 10 => Self::Plain,
+            (0, 0) => Self::Crossing,
+            (0, _) | (_, 0) => Self::Highway,
+            (5, 5) => Self::Center,
+            _ if is_center(x, y) => Self::Keepers,
+            _ => Self::Plain,
+        }
+    }
+}
+
 enum FeatureKind {
+    Terminal,
     Source,
     Controller,
     Mineral(&'static str),
@@ -357,11 +390,9 @@ fn ensure_center_connected(grid: &mut [u8]) {
 fn place_features(
     rng: &mut Rng,
     terrain: &[u8; ROOM_TILES],
-    is_highway: bool,
-    is_center: bool,
-    is_sk: bool,
+    room: RoomKind,
 ) -> Vec<Placement> {
-    if is_highway {
+    if room == RoomKind::Highway {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -398,6 +429,10 @@ fn place_features(
         (25, 25)
     };
 
+    if room == RoomKind::Crossing {
+        let (x, y) = pick_open(rng, &[], 0);
+        return vec![Placement { x, y, kind: FeatureKind::Terminal }];
+    }
     let mut used = Vec::new();
     let s1 = pick_open(rng, &used, 5);
     used.push(s1);
@@ -413,7 +448,7 @@ fn place_features(
         y: s2.1,
         kind: FeatureKind::Source,
     });
-    if !is_center {
+    if room == RoomKind::Plain {
         let c = pick_open(rng, &used, 6);
         used.push(c);
         out.push(Placement {
@@ -430,7 +465,7 @@ fn place_features(
         y: m.1,
         kind: FeatureKind::Mineral(mtype),
     });
-    if is_sk {
+    if room == RoomKind::Keepers {
         for &(fx, fy) in &[s1, s2, m] {
             let lx = (fx + 1).min(ROOM_SIZE - 2);
             let ly = fy.min(ROOM_SIZE - 2);
@@ -475,6 +510,34 @@ mod tests {
                 .filter(|d| d.get("type").and_then(Val::as_str) == Some("source"))
                 .count();
             assert_eq!(sources, 2);
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_room_tells_what_it_is_for() {
+        let mut world = World::new(Policy::default());
+        generate_world(&mut world, &MapGenOptions { width: 22, height: 22, ..Default::default() }).unwrap();
+        for (i, name) in world.meta.names.iter().enumerate() {
+            let digits: Vec<u32> = name
+                .split(|c: char| c.is_alphabetic())
+                .filter(|n| !n.is_empty())
+                .map(|n| n.parse::<u32>().unwrap() % 10)
+                .collect();
+            let count = |kind: &str| {
+                let is_kind = |d: &&DocRef| d.get("type").and_then(Val::as_str) == Some(kind);
+                world.rooms[name].objects.iter().filter(is_kind).count()
+            };
+            let found = [count("controller"), count("source"), count("keeperLair"), count("terminal")];
+            let is_middle = digits.iter().all(|d| (4..=6).contains(d));
+            let expected = match digits[..] {
+                [0, 0] => [0, 0, 0, 1],
+                [0, _] | [_, 0] => [0, 0, 0, 0],
+                [5, 5] => [0, 2, 0, 0],
+                _ if is_middle => [0, 2, 3, 0],
+                _ => [1, 2, 0, 0],
+            };
+            assert_eq!(found, expected, "{name}");
+            assert_eq!(world.meta.plans[i].is_highway, digits.contains(&0), "{name}");
         }
     }
 }
