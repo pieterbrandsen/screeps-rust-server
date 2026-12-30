@@ -256,7 +256,6 @@ pub struct RoomBlob {
 pub struct RoomSnapshot {
     pub name: String,
     pub objects: Vec<DocRef>,
-    pub flags: Vec<DocRef>,
     pub event_log: Option<Arc<str>>,
     pub map_view: Option<Arc<str>>,
     pub controller_user: Option<String>,
@@ -282,7 +281,6 @@ impl RoomSnapshot {
         Self {
             name,
             objects,
-            flags: Vec::new(),
             event_log: None,
             map_view: None,
             controller_user,
@@ -455,6 +453,14 @@ pub struct AccessSnapshot {
     pub accessible_rooms: HashMap<String, Vec<String>>, // room -> userIds
 }
 
+/// The player who sees the room because of this object. A construction site gives no vision.
+pub fn vision_owner(obj: &Obj) -> Option<&str> {
+    if obj.get("type").and_then(Val::as_str) == Some("constructionSite") {
+        return None;
+    }
+    obj.get("user").and_then(Val::as_str)
+}
+
 /// Cross-room indexes maintained incrementally via P3 deltas.
 #[derive(Clone, Debug, Default)]
 pub struct WorldIndex {
@@ -512,6 +518,7 @@ pub struct World {
     pub rooms: HashMap<String, Arc<RoomSnapshot>>,
     pub users: HashMap<String, UserState>,
     pub market: MarketState,
+    pub flags: crate::flags::PlayerFlags,
     pub active: ActiveSet,
     pub access: AccessSnapshot,
     pub index: WorldIndex,
@@ -538,6 +545,7 @@ impl World {
             rooms: HashMap::new(),
             users: HashMap::new(),
             market: MarketState::default(),
+            flags: crate::flags::PlayerFlags::default(),
             active: ActiveSet::default(),
             access: AccessSnapshot::default(),
             index: WorldIndex::default(),

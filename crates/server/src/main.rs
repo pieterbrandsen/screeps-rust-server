@@ -1078,8 +1078,8 @@ fn run_v8_bench(
                     }
                 }
                 for m in intents.rooms.values() {
-                    for k in m.keys() {
-                        *ic.entry(format!("room:{k}")).or_insert(0) += 1;
+                    for (k, list) in m {
+                        *ic.entry(format!("room:{k}")).or_insert(0) += list.len();
                     }
                 }
             }

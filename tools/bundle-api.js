@@ -260,6 +260,8 @@ try { 'a'.localeCompare('b'); } catch (_) {
         return a < b ? -1 : a > b ? 1 : 0;
     };
 }
+// Bundled bots reach Game through "global", as the official isolate provides it.
+globalThis.global = globalThis;
 const _driver = __req('host', '~runtime-driver');
 const _game = __req('host', '@screeps/engine/src/game/game');
 const _fakeConsole = __req('host', '@screeps/engine/src/game/console');

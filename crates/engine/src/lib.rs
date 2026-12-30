@@ -8,6 +8,7 @@ pub mod common;
 pub mod constants;
 pub mod cron;
 pub mod doc;
+pub mod flags;
 pub mod hooks;
 pub mod ids;
 pub mod intents;

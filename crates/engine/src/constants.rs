@@ -99,6 +99,8 @@ pub const EXTRACTOR_HITS: f64 = 500.0;
 
 pub const TOMBSTONE_DECAY_PER_PART: u64 = 5;
 pub const RUIN_DECAY: u64 = 500;
+pub const CONSTRUCTION_COST_ROAD_SWAMP_RATIO: f64 = 5.0;
+pub const CONSTRUCTION_COST_ROAD_WALL_RATIO: f64 = 150.0;
 pub const MAX_CREEP_SIZE: usize = 50;
 pub const MAX_CONSTRUCTION_SITES: usize = 100;
 pub const INTER_SHARD_MEMORY_LIMIT: usize = 102_400;
@@ -221,7 +223,9 @@ pub fn controller_structures(structure_type: &str, rcl: u8) -> usize {
         "powerSpawn" => CONTROLLER_STRUCTURES_POWER_SPAWN[idx],
         "nuker" => CONTROLLER_STRUCTURES_NUKER[idx],
         "extractor" => CONTROLLER_STRUCTURES_EXTRACTOR[idx],
-        "road" | "container" | "constructedWall" | "rampart" => 2500,
+        "road" => 2500,
+        "container" => 5,
+        "constructedWall" | "rampart" if idx >= 2 => 2500,
         _ => 0,
     }
 }

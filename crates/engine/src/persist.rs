@@ -150,6 +150,11 @@ pub fn save_checkpoint(world: &World, dir: &Path) -> io::Result<()> {
     usrs.push(']');
     write_framed_section(&mut out, b"USRS", usrs.as_bytes());
 
+    // Section 5: FLAG (player flags as official `rooms.flags` records)
+    let mut flags = String::new();
+    world.flags.write_all_json(&mut flags);
+    write_framed_section(&mut out, b"FLAG", flags.as_bytes());
+
     let final_path = dir.join("world.bin");
     let prev_path = dir.join("world.bin.prev");
     let tmp_path = dir.join("world.bin.tmp");
@@ -258,7 +263,7 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
                                                 world.ids.reserve_imported(parsed_id);
                                             }
                                         }
-                                        if let Some(u) = obj.get("user").and_then(Val::as_str) {
+                                        if let Some(u) = crate::world::vision_owner(&obj) {
                                             world.index.presence.entry(u.to_string()).or_default().insert(rname.clone());
                                         }
                                         docs.push(Doc::new(seq, obj));
@@ -296,6 +301,15 @@ pub fn load_checkpoint(dir: &Path) -> io::Result<World> {
                         }
                         world.users.insert(id, u);
                     }
+                }
+            }
+            b"FLAG" => {
+                let s = std::str::from_utf8(&payload)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad FLAG utf8"))?;
+                let j = json::parse(s)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                if let Some(records) = j.as_arr() {
+                    world.flags.import_records(records);
                 }
             }
             _ => {}
