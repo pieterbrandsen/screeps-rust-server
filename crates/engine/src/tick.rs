@@ -36,6 +36,8 @@ pub struct TickEngine {
     pub paused: bool,
     pub tick_rate_ms: u64,
     pub drop_tx: Option<Sender<Arc<WorldView>>>,
+    pub history_chunk_size: u64,
+    history_buffers: HashMap<String, (u64, Vec<(u64, String)>)>,
 }
 
 impl TickEngine {
@@ -47,6 +49,26 @@ impl TickEngine {
             paused: false,
             tick_rate_ms: 0,
             drop_tx,
+            history_chunk_size: 20,
+            history_buffers: HashMap::new(),
+        }
+    }
+
+    /// Flushes all buffered room history chunks to `engine_hooks.history_buffered`.
+    pub fn flush_history(&mut self, world: &World) {
+        let Some(cb) = self.engine_hooks.history_buffered.clone() else {
+            self.history_buffers.clear();
+            return;
+        };
+        let now_ms = world.policy.vclock.now_ms();
+        let drained: Vec<(String, (u64, Vec<(u64, String)>))> =
+            self.history_buffers.drain().collect();
+        for (room, (base, ticks)) in drained {
+            if ticks.is_empty() {
+                continue;
+            }
+            let chunk = format_history_chunk(now_ms, &room, base, &ticks);
+            cb(world, &room, base, &chunk);
         }
     }
 
@@ -216,6 +238,7 @@ impl TickEngine {
             }
             let mut docs: Vec<DocRef> = res.surviving_docs;
             let mut new_presence: Vec<(String, String)> = Vec::new();
+            let mut inserted_docs: Vec<DocRef> = Vec::new();
             for mut ins in res.pending_inserts {
                 let id = world.ids.next_id();
                 let seq = world.ids.next_seq();
@@ -230,7 +253,11 @@ impl TickEngine {
                     .index
                     .object_room
                     .insert(id.to_string(), room_name.clone());
-                docs.push(Doc::new(seq, ins.data));
+                let doc = Doc::new(seq, ins.data);
+                if self.engine_hooks.history_buffered.is_some() {
+                    inserted_docs.push(doc.clone());
+                }
+                docs.push(doc);
             }
             for (u, r) in new_presence {
                 world.index.presence.entry(u).or_default().insert(r);
@@ -242,6 +269,62 @@ impl TickEngine {
                     if let Some(id) = d.id() {
                         world.index.terminal_sends.push((room_name.clone(), id.to_string()));
                     }
+                }
+            }
+            if let Some(cb) = self.engine_hooks.history_buffered.clone() {
+                if !res.outcome.updated_docs.is_empty()
+                    || !inserted_docs.is_empty()
+                    || !res.outcome.removed_ids.is_empty()
+                {
+                    let chunk_size = self.history_chunk_size.max(1);
+                    let base = (game_time / chunk_size) * chunk_size;
+                    let mut tick_json = String::with_capacity(256);
+                    tick_json.push('{');
+                    let mut first = true;
+                    for d in res.outcome.updated_docs.iter().chain(inserted_docs.iter()) {
+                        if let Some(id) = d.id() {
+                            if !first {
+                                tick_json.push(',');
+                            }
+                            first = false;
+                            tick_json.push('"');
+                            tick_json.push_str(id);
+                            tick_json.push_str("\":");
+                            tick_json.push_str(d.json());
+                        }
+                    }
+                    for rid in &res.outcome.removed_ids {
+                        if !first {
+                            tick_json.push(',');
+                        }
+                        first = false;
+                        tick_json.push('"');
+                        tick_json.push_str(rid);
+                        tick_json.push_str("\":null");
+                    }
+                    tick_json.push('}');
+                    let flush_prev = self
+                        .history_buffers
+                        .get(&room_name)
+                        .is_some_and(|(prev_base, _)| *prev_base != base);
+                    if flush_prev {
+                        if let Some((prev_base, prev_ticks)) =
+                            self.history_buffers.remove(&room_name)
+                        {
+                            let chunk = format_history_chunk(
+                                world.policy.vclock.now_ms(),
+                                &room_name,
+                                prev_base,
+                                &prev_ticks,
+                            );
+                            cb(world, &room_name, prev_base, &chunk);
+                        }
+                    }
+                    self.history_buffers
+                        .entry(room_name.clone())
+                        .or_insert_with(|| (base, Vec::new()))
+                        .1
+                        .push((game_time, tick_json));
                 }
             }
             let mut snap = RoomSnapshot::new(room_name.clone(), docs);
@@ -286,6 +369,14 @@ impl TickEngine {
             }
         }
 
+        // Flush completed history chunks on chunk boundaries when history is enabled.
+        if self.engine_hooks.history_buffered.is_some()
+            && !self.history_buffers.is_empty()
+            && next_tick % self.history_chunk_size.max(1) == 0
+        {
+            self.flush_history(world);
+        }
+
         // Only rebuild and publish immutable `WorldView` when consumers (snapshot-drop/broadcaster) are attached.
         if let Some(tx) = &self.drop_tx {
             let old_view = world.publish_view();
@@ -307,6 +398,33 @@ impl TickEngine {
             p6_ns,
         }
     }
+}
+
+fn format_history_chunk(
+    timestamp_ms: u64,
+    room: &str,
+    base: u64,
+    ticks: &[(u64, String)],
+) -> String {
+    let mut out = String::with_capacity(128 + ticks.iter().map(|(_, s)| s.len() + 12).sum::<usize>());
+    out.push_str("{\"timestamp\":");
+    out.push_str(&timestamp_ms.to_string());
+    out.push_str(",\"room\":\"");
+    out.push_str(room);
+    out.push_str("\",\"base\":");
+    out.push_str(&base.to_string());
+    out.push_str(",\"ticks\":{");
+    for (i, (t, json)) in ticks.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(&t.to_string());
+        out.push_str("\":");
+        out.push_str(json);
+    }
+    out.push_str("}}");
+    out
 }
 
 /// Spawns the dedicated `snapshot-drop` background thread so replaced `WorldView`
@@ -584,6 +702,141 @@ mod tests {
             "expected RCL >= 2 after 3,000 ticks, got RCL {} (objects: {})",
             final_snap.controller_level,
             final_snap.objects.len()
+        );
+    }
+
+    #[test]
+    fn history_records_move_withdraw_and_clears_stale_action_log() {
+        let mut world = World::new(Policy::default());
+        let room = "W0N0".to_string();
+        world.meta.insert(room.clone(), 0, 0, crate::world::RoomStatus::Normal);
+        let raw_terrain = vec![b'0'; 2500];
+        let mut terrain = crate::world::TerrainStore::new();
+        terrain.insert(
+            room.clone(),
+            Arc::new(crate::world::RoomTerrain::from_row_major_digits(&raw_terrain)),
+        );
+        world.terrain = Arc::new(terrain);
+
+        let mut user = UserState::new("u1".into(), "alice".into(), 20, world.policy.vclock.now_ms());
+        user.code_modules.insert("main".into(), "// test".into());
+        world.users.insert("u1".into(), user);
+        world.index.presence.entry("u1".into()).or_default().insert(room.clone());
+
+        let mut docs = Vec::new();
+        // Creep at (10, 10)
+        let creep_id = "c1";
+        let mut creep = Obj::new();
+        creep.set(atom!("_id"), Val::str(creep_id));
+        creep.set(atom!("type"), Val::str("creep"));
+        creep.set(atom!("name"), Val::str("c1"));
+        creep.set(atom!("user"), Val::str("u1"));
+        creep.set(atom!("room"), Val::str(room.as_str()));
+        creep.set(atom!("x"), Val::Num(10.0));
+        creep.set(atom!("y"), Val::Num(10.0));
+        creep.set(atom!("hits"), Val::Num(200.0));
+        creep.set(atom!("hitsMax"), Val::Num(200.0));
+        creep.set(atom!("fatigue"), Val::Num(0.0));
+        creep.set(atom!("spawning"), Val::Bool(false));
+        creep.set(atom!("ageTime"), Val::Num(10_000.0));
+        let mut body = Vec::new();
+        for p in ["move", "carry"] {
+            let mut po = Obj::new();
+            po.set(atom!("type"), Val::str(p));
+            po.set(atom!("hits"), Val::Num(100.0));
+            body.push(Val::Obj(po));
+        }
+        creep.set(atom!("body"), Val::Arr(body));
+        let mut cstore = Obj::new();
+        cstore.set(atom!("energy"), Val::Num(0.0));
+        creep.set(atom!("store"), Val::Obj(cstore));
+        creep.set(atom!("storeCapacity"), Val::Num(50.0));
+        docs.push(Doc::new(world.ids.next_seq(), creep));
+        world.index.object_room.insert(creep_id.into(), room.clone());
+
+        // Container at (10, 11) with energy
+        let cont_id = "k1";
+        let mut cont = Obj::new();
+        cont.set(atom!("_id"), Val::str(cont_id));
+        cont.set(atom!("type"), Val::str("container"));
+        cont.set(atom!("room"), Val::str(room.as_str()));
+        cont.set(atom!("x"), Val::Num(10.0));
+        cont.set(atom!("y"), Val::Num(11.0));
+        cont.set(atom!("hits"), Val::Num(250_000.0));
+        cont.set(atom!("hitsMax"), Val::Num(250_000.0));
+        cont.set(atom!("nextDecayTime"), Val::Num(10_000.0));
+        let mut kstore = Obj::new();
+        kstore.set(atom!("energy"), Val::Num(100.0));
+        cont.set(atom!("store"), Val::Obj(kstore));
+        cont.set(atom!("storeCapacity"), Val::Num(2000.0));
+        docs.push(Doc::new(world.ids.next_seq(), cont));
+        world.index.object_room.insert(cont_id.into(), room.clone());
+
+        world.rooms.insert(room.clone(), Arc::new(RoomSnapshot::new(room.clone(), docs)));
+
+        let chunks: Arc<std::sync::Mutex<Vec<(String, u64, String)>>> = Default::default();
+        let chunks_c = chunks.clone();
+        let amounts: Arc<std::sync::Mutex<Vec<(String, String, f64)>>> = Default::default();
+        let amounts_c = amounts.clone();
+
+        let mut engine = TickEngine::new(1, None);
+        engine.history_chunk_size = 5;
+        engine.engine_hooks.history_buffered = Some(Arc::new(move |_w, r, base, json| {
+            chunks_c.lock().unwrap().push((r.to_string(), base, json.to_string()));
+        }));
+        engine.processor_hooks.actionlog_amounts = Some(Arc::new(move |_r, id, act, amt| {
+            amounts_c.lock().unwrap().push((id.to_string(), act.to_string(), amt));
+        }));
+
+        // Tick 0: withdraw + move east (direction 3 -> x+1)
+        engine.step(&mut world, Vec::new(), |_w, job| {
+            let mut intents = UserIntents::default();
+            let mut wd = Obj::new();
+            wd.set(atom!("id"), Val::str(cont_id));
+            wd.set(atom!("resourceType"), Val::str("energy"));
+            wd.set(atom!("amount"), Val::Num(50.0));
+            let mut mv = Obj::new();
+            mv.set(atom!("direction"), Val::Num(3.0));
+            let cm = intents.objects.entry(creep_id.into()).or_default();
+            cm.insert("withdraw".into(), wd);
+            cm.insert("move".into(), mv);
+            RunOutput {
+                user_id: job.user_id.clone(),
+                intents,
+                ..Default::default()
+            }
+        });
+
+        // Tick 1: idle — stale actionLog must be cleared to null.
+        engine.step(&mut world, Vec::new(), |_w, job| RunOutput {
+            user_id: job.user_id.clone(),
+            ..Default::default()
+        });
+
+        engine.flush_history(&world);
+
+        let recorded_amounts = amounts.lock().unwrap();
+        assert_eq!(recorded_amounts.as_slice(), &[("c1".into(), "withdraw".into(), 50.0)]);
+
+        let flushed = chunks.lock().unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].0, "W0N0");
+        assert_eq!(flushed[0].1, 0);
+        let chunk_json = &flushed[0].2;
+        assert!(chunk_json.contains(r#""withdraw":{"x":10,"y":11}"#), "chunk={chunk_json}");
+        assert!(chunk_json.contains(r#""move":{"x":11,"y":10}"#), "chunk={chunk_json}");
+
+        let c_after = world
+            .rooms
+            .get(&room)
+            .unwrap()
+            .objects
+            .iter()
+            .find(|d| d.id() == Some(creep_id))
+            .unwrap();
+        assert!(
+            matches!(c_after.get("actionLog"), Some(Val::Null)),
+            "expected stale actionLog cleared on idle tick"
         );
     }
 }

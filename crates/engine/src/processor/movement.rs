@@ -250,15 +250,15 @@ impl Movement {
         safe_mode_active: bool,
         game_time: u64,
         on_stomp_site: &mut impl FnMut(i32, i32, f64),
-    ) {
+    ) -> Option<(i32, i32)> {
         let Some(V::Str(id)) = Some(obj.get("_id")) else {
-            return;
+            return None;
         };
         let Some(Some((mx, my))) = self.objects.get(id.as_ref()).copied() else {
-            return;
+            return None;
         };
         if !can_move(obj) {
-            return;
+            return None;
         }
         let cell = room_objects.near(mx, my);
         let mut fatigue_rate = 2.0f64;
@@ -334,6 +334,7 @@ impl Movement {
                 let _ = bulk.update(Target::Obj(obj.clone()), &fp);
             }
         }
+        Some((mx, my))
     }
 }
 

@@ -27,6 +27,8 @@ pub struct HistoryStore {
     pub config: HistoryConfig,
     /// `(room_name, base_tick)` -> gzipped chunk JSON bytes.
     chunks: Mutex<HashMap<(String, u64), Vec<u8>>>,
+    /// Real resource amounts recorded by `processor.actionlog_amounts`.
+    amounts: Mutex<Vec<(String, String, String, f64)>>,
 }
 
 impl HistoryStore {
@@ -34,7 +36,19 @@ impl HistoryStore {
         Self {
             config,
             chunks: Mutex::new(HashMap::new()),
+            amounts: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn record_amount(&self, room: &str, obj_id: &str, action: &str, amount: f64) {
+        self.amounts
+            .lock()
+            .unwrap()
+            .push((room.to_string(), obj_id.to_string(), action.to_string(), amount));
+    }
+
+    pub fn take_amounts(&self) -> Vec<(String, String, String, f64)> {
+        std::mem::take(&mut *self.amounts.lock().unwrap())
     }
 
     pub fn store_chunk(&self, room: &str, base_tick: u64, json: &str) {
@@ -51,6 +65,12 @@ impl HistoryStore {
             .unwrap()
             .get(&(room.to_string(), base_tick))
             .cloned()
+    }
+
+    pub fn get_chunk_json(&self, room: &str, base_tick: u64) -> Option<String> {
+        let gz = self.get_chunk_gz(room, base_tick)?;
+        let bytes = deflate::gzip_decompress(&gz).ok()?;
+        String::from_utf8(bytes).ok()
     }
 
     pub fn prune(&self, current_tick: u64) {
@@ -75,10 +95,14 @@ impl Mod for HistoryMod {
         }
     }
 
-    fn register(&self, engine: &mut EngineHooks, _processor: &mut ProcessorHooks) {
+    fn register(&self, engine: &mut EngineHooks, processor: &mut ProcessorHooks) {
         let store = self.store.clone();
         engine.history_buffered = Some(Arc::new(move |_world, room, base, json| {
             store.store_chunk(room, base, json);
+        }));
+        let store_amt = self.store.clone();
+        processor.actionlog_amounts = Some(Arc::new(move |room, obj_id, action, amount| {
+            store_amt.record_amount(room, obj_id, action, amount);
         }));
     }
 }
@@ -112,5 +136,23 @@ mod tests {
         hs.prune(250);
         assert!(hs.get_chunk_gz("W0N0", 40).is_none());
         assert!(hs.get_chunk_gz("W0N0", 200).is_some());
+    }
+
+    #[test]
+    fn history_mod_registers_buffered_and_amounts_hooks() {
+        let store = Arc::new(HistoryStore::new(HistoryConfig::default()));
+        let hmod = HistoryMod {
+            store: store.clone(),
+        };
+        let mut eh = EngineHooks::default();
+        let mut ph = ProcessorHooks::default();
+        hmod.register(&mut eh, &mut ph);
+        assert!(eh.history_buffered.is_some());
+        assert!(ph.actionlog_amounts.is_some());
+        (ph.actionlog_amounts.unwrap())("W0N0", "c1", "withdraw", 50.0);
+        assert_eq!(
+            store.take_amounts(),
+            vec![("W0N0".into(), "c1".into(), "withdraw".into(), 50.0)]
+        );
     }
 }
