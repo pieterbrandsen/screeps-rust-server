@@ -2,9 +2,9 @@
 
 use crate::sockjs::MAX_WS_QUEUE_BYTES;
 use engine::common::get_diff;
-use engine::doc::DocRef;
-use engine::world::WorldView;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use engine::doc::{DocRef, Obj, Val};
+use engine::world::{RoomSnapshot, WorldView};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -21,8 +21,12 @@ pub struct Subscriber {
     pub id: u64,
     pub user_id: Option<String>,
     pub rooms: HashSet<String>,
-    /// The player's own channels this client follows: `console` and `cpu`.
+    /// The rooms whose dots this client follows on the world map.
+    pub map_rooms: HashSet<String>,
+    /// The player's own channels this client follows, such as `console`, `cpu` and `memory/a.b`.
     pub own_channels: HashSet<String>,
+    /// What the token this client came with may do, when that is not everything.
+    pub rights: Option<Obj>,
     /// Bytes sent to the client that it has not taken yet; its writer counts them down.
     pub waiting: Arc<AtomicUsize>,
     pub tx: Sender<String>,
@@ -34,7 +38,9 @@ impl Subscriber {
             id,
             user_id: None,
             rooms: HashSet::new(),
+            map_rooms: HashSet::new(),
             own_channels: HashSet::new(),
+            rights: None,
             waiting: Arc::default(),
             tx,
         }
@@ -50,6 +56,10 @@ impl Subscriber {
     }
 }
 
+/// So many rooms a client has on its world map at once, and so many channels of its own.
+const MAP_ROOMS: usize = 2000;
+const OWN_CHANNELS: usize = 60;
+
 /// The world map, among the channels a client follows.
 const MAP: &str = "map";
 
@@ -57,6 +67,8 @@ pub struct Broadcaster {
     pub user_room_limit: usize,
     pub socket_update_throttle: u64,
     baselines: HashMap<String, Vec<DocRef>>,
+    /// The rooms as they were when their dots were last sent.
+    dots: HashMap<String, Arc<RoomSnapshot>>,
     subs: Vec<Subscriber>,
 }
 
@@ -72,6 +84,7 @@ impl Broadcaster {
             user_room_limit: 2,
             socket_update_throttle: 1,
             baselines: HashMap::new(),
+            dots: HashMap::new(),
             subs: Vec::new(),
         }
     }
@@ -91,6 +104,41 @@ impl Broadcaster {
     #[inline]
     pub fn has_subscribers(&self) -> bool {
         !self.subs.is_empty()
+    }
+
+    pub fn limit(&mut self, id: u64, rights: Option<Obj>) {
+        if let Some(sub) = self.sub_mut(id) {
+            sub.rights = rights;
+        }
+    }
+
+    pub fn limit_of(&self, id: u64) -> Option<&Obj> {
+        self.subs.iter().find(|s| s.id == id)?.rights.as_ref()
+    }
+
+    /// The channels that players follow and that start like this, each with its player.
+    pub fn followed(&self, start: &str) -> BTreeSet<(String, String)> {
+        let of = |s: &Subscriber| {
+            let user = s.user_id.clone().unwrap_or_default();
+            s.own_channels.iter().filter(|c| c.starts_with(start)).map(move |c| (user.clone(), c.clone())).collect::<Vec<_>>()
+        };
+        self.subs.iter().flat_map(of).collect()
+    }
+
+    /// Sends the dots of the rooms on somebody's world map that changed since the last time.
+    pub fn send_dots(&mut self, view: &WorldView) {
+        let asked: BTreeSet<&String> = self.subs.iter().flat_map(|s| &s.map_rooms).collect();
+        let mut news: HashMap<String, String> = HashMap::new();
+        let mut shown = HashMap::new();
+        for room in asked {
+            let Some(snap) = view.rooms.get(room) else { continue };
+            if !self.dots.get(room).is_some_and(|old| Arc::ptr_eq(old, snap)) {
+                news.insert(room.clone(), dots_message(room, &snap.objects));
+            }
+            shown.insert(room.clone(), snap.clone());
+        }
+        self.dots = shown;
+        self.subs.retain(|s| s.map_rooms.iter().filter_map(|room| news.get(room)).all(|msg| s.send(msg.clone())));
     }
 
     pub fn user_of(&self, id: u64) -> Option<String> {
@@ -117,6 +165,7 @@ impl Broadcaster {
         if sub.user_id != user_id {
             sub.own_channels.clear();
             sub.rooms.clear();
+            sub.map_rooms.clear();
         }
         sub.user_id = user_id;
     }
@@ -129,6 +178,11 @@ impl Broadcaster {
         if let Some(owner) = channel.strip_prefix("mapVisual:") {
             if owner.split('/').next() == Some(user_id) {
                 sub.own_channels.insert(MAP.into());
+            }
+        } else if let Some(room) = channel.strip_prefix("roomMap2:") {
+            let Some(snap) = view.rooms.get(room) else { return };
+            if sub.map_rooms.len() < MAP_ROOMS && sub.map_rooms.insert(room.to_string()) {
+                sub.send(dots_message(room, &snap.objects));
             }
         } else if let Some(room) = channel.strip_prefix("room:") {
             let Some(snap) = view.rooms.get(room) else { return };
@@ -143,7 +197,9 @@ impl Broadcaster {
                 self.baselines.insert(room.to_string(), snap.objects.clone());
             }
         } else if let Some((owner, topic)) = channel.strip_prefix("user:").and_then(|c| c.split_once('/')) {
-            if owner == user_id && matches!(topic, "console" | "cpu") {
+            let is_known = matches!(topic, "console" | "cpu" | "newMessage" | "resources" | "code" | "set-active-branch");
+            let is_one_of_many = topic.starts_with("message:") || topic.starts_with("memory/");
+            if owner == user_id && (is_known || is_one_of_many) && sub.own_channels.len() < OWN_CHANNELS {
                 sub.own_channels.insert(topic.to_string());
             }
         }
@@ -153,6 +209,8 @@ impl Broadcaster {
         let Some(sub) = self.sub_mut(id) else { return };
         if let Some(room) = channel.strip_prefix("room:") {
             sub.rooms.remove(room);
+        } else if let Some(room) = channel.strip_prefix("roomMap2:") {
+            sub.map_rooms.remove(room);
         } else if channel.starts_with("mapVisual:") {
             sub.own_channels.remove(MAP);
         } else if let Some((_, topic)) = channel.split_once('/') {
@@ -166,7 +224,8 @@ impl Broadcaster {
         }
     }
 
-    fn send_own(&mut self, user_id: &str, topic: &str, body: &str) {
+    /// Tells one player, on a channel they follow.
+    pub fn send_own(&mut self, user_id: &str, topic: &str, body: &str) {
         let msg = || format!(r#"["user:{user_id}/{topic}",{body}]"#);
         let follows = |s: &Subscriber| s.user_id.as_deref() == Some(user_id) && s.own_channels.contains(topic);
         self.subs.retain(|s| !follows(s) || s.send(msg()));
@@ -253,6 +312,36 @@ impl Broadcaster {
     }
 }
 
+/// Where things stand in a room, as the engine's `mapView` tells the world map.
+fn dots_message(room: &str, objects: &[DocRef]) -> String {
+    let mut groups: BTreeMap<&str, Vec<String>> = ["w", "r", "pb", "p", "s", "c", "m", "k"].map(|k| (k, Vec::new())).into();
+    for d in objects {
+        let text = |key: &str| d.get(key).and_then(Val::as_str);
+        let is_set = |key: &str| d.get(key).and_then(Val::as_bool) == Some(true);
+        let Some(kind) = text("type") else { continue };
+        let group = match (text("user"), kind) {
+            (Some(_), "constructionSite" | "ruin" | "tombstone") => continue,
+            (Some(_), "rampart") if is_set("isPublic") => continue,
+            (Some(_), _) if is_set("newbieWall") => continue,
+            (Some(user), _) => user,
+            (None, "constructedWall") => "w",
+            (None, "road") => "r",
+            (None, "powerBank") => "pb",
+            (None, "portal") => "p",
+            (None, "source") => "s",
+            (None, "mineral" | "deposit") => "m",
+            (None, "controller") => "c",
+            (None, "keeperLair") => "k",
+            (None, "energy") if text("resourceType") == Some("power") => "pb",
+            _ => continue,
+        };
+        let at = |key: &str| d.get(key).and_then(Val::as_f64).unwrap_or(0.0);
+        groups.entry(group).or_default().push(format!("[{},{}]", at("x"), at("y")));
+    }
+    let groups: Vec<String> = groups.iter().map(|(key, at)| format!(r#""{key}":[{}]"#, at.join(","))).collect();
+    format!(r#"["roomMap2:{room}",{{{}}}]"#, groups.join(","))
+}
+
 fn room_message(room: &str, objects: &str, game_time: u64) -> String {
     format!(r#"["room:{room}",{{"objects":{objects},"gameTime":{game_time}}}]"#)
 }
@@ -269,8 +358,7 @@ fn escape_html(s: &str) -> String {
 mod tests {
     use super::*;
     use engine::atom;
-    use engine::doc::{Doc, Obj, Val};
-    use engine::world::RoomSnapshot;
+    use engine::doc::Doc;
     use std::sync::mpsc::channel;
 
     #[test]

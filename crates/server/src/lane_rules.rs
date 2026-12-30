@@ -1,6 +1,7 @@
 //! The rules of our own lanes, from `ucs.json`: CPU by control level, the list of players who may
 //! play, and a world without the bots it came with.
 
+use engine::constants::{GCL_MULTIPLY, GCL_POW};
 use engine::db;
 use engine::doc::Val;
 use crate::AppState;
@@ -8,9 +9,6 @@ use engine::world::World;
 use util::json::{self, Json};
 use util::jsstr::JsStr;
 
-/// The official `GCL_MULTIPLY` and `GCL_POW`.
-const GCL_MULTIPLY: f64 = 1_000_000.0;
-const GCL_POW: f64 = 2.4;
 const WHITELIST: &str = "whitelist";
 const WATCHED_SEGMENT: u8 = 98;
 
@@ -73,7 +71,7 @@ pub fn before_tick(rules: &LaneRules, world: &mut World) {
     for id in world.users.values().filter(|u| u.active >= 10_000).map(|u| u.id.clone()).collect::<Vec<_>>() {
         let fixed = db::extra(world, "users", &id, "fixedCPU").and_then(Val::as_f64).filter(|n| *n > 0.0);
         let Some(u) = world.users.get_mut(&id) else { continue };
-        let level = (u.gcl / GCL_MULTIPLY).powf(1.0 / GCL_POW).floor() + 1.0;
+        let level = (u.gcl / GCL_MULTIPLY.get()).powf(1.0 / GCL_POW.get()).floor() + 1.0;
         u.cpu = fixed.unwrap_or((level * step + least).min(most)) as u32;
     }
 }

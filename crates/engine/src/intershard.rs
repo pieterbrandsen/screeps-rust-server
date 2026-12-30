@@ -417,7 +417,7 @@ pub fn install_incoming_transfers(
             _ => true,
         };
         if needs_age {
-            obj.set(atom!("ageTime"), Val::Num((game_time + CREEP_LIFE_TIME) as f64));
+            obj.set(atom!("ageTime"), Val::Num((game_time + CREEP_LIFE_TIME.get()) as f64));
         }
 
         let mut docs = prev.objects.clone();

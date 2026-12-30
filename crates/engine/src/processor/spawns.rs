@@ -91,7 +91,7 @@ fn create_creep(s: &mut Scope, spawn: &Thing, order: &Obj) {
     if !charge(s, spawn, cost, listed) {
         return;
     }
-    let mut need = CREEP_SPAWN_TIME as f64 * body.len() as f64;
+    let mut need = CREEP_SPAWN_TIME.get() as f64 * body.len() as f64;
     if let Some(level) = power_level(spawn, PWR_OPERATE_SPAWN, s.time, false) {
         need = (need * rules::power(PWR_OPERATE_SPAWN, "effect", level).unwrap_or(1.0)).ceil();
     }
@@ -106,7 +106,7 @@ fn create_creep(s: &mut Scope, spawn: &Thing, order: &Obj) {
     spawn.set(atom!("spawning"), V::Obj(spawning));
 
     let hits = V::Num(body.len() as f64 * 100.0);
-    let carry = body.iter().filter(|p| **p == "carry").count() as f64 * CARRY_CAPACITY;
+    let carry = body.iter().filter(|p| **p == "carry").count() as f64 * CARRY_CAPACITY.get();
     let part = |p: &&str| V::Obj(object_from(vec![("type", V::str(*p)), ("hits", V::Num(100.0))]));
     let creep = object_from(vec![
         ("name", V::str(name)),
@@ -173,13 +173,13 @@ fn renew_creep(s: &mut Scope, spawn: &Thing, order: &Obj) {
     if has_part(&creep, "claim") || body.is_empty() {
         return;
     }
-    let share = CREEP_SPAWN_TIME as f64 * body.len() as f64;
-    let gained = (SPAWN_RENEW_RATIO * CREEP_LIFE_TIME as f64 / share).floor();
-    if num(&creep, "ageTime") + gained > (s.time + CREEP_LIFE_TIME) as f64 {
+    let share = CREEP_SPAWN_TIME.get() as f64 * body.len() as f64;
+    let gained = (SPAWN_RENEW_RATIO.get() * CREEP_LIFE_TIME.get() as f64 / share).floor();
+    if num(&creep, "ageTime") + gained > (s.time + CREEP_LIFE_TIME.get()) as f64 {
         return;
     }
     let worth: f64 = body.iter().filter_map(|p| bodypart_cost(&text(p, "type"))).sum();
-    if !charge(s, spawn, (SPAWN_RENEW_RATIO * worth / share).ceil(), None) {
+    if !charge(s, spawn, (SPAWN_RENEW_RATIO.get() * worth / share).ceil(), None) {
         return;
     }
     s.log_at(&creep, "healed", spawn);
@@ -233,7 +233,7 @@ pub fn give_birth(s: &mut Scope, spawn: &Thing, creep: &Thing) -> bool {
             return false;
         }
         place = Some(pos(&enemy));
-        s.die(&enemy, CREEP_CORPSE_RATE, None);
+        s.die(&enemy, CREEP_CORPSE_RATE.get(), None);
     }
     let Some((x, y)) = place else { return false };
     put(creep, atom!("x"), x as f64);
@@ -264,7 +264,7 @@ pub fn tick_spawn(s: &mut Scope, spawn: &Thing) {
     if s.level() < 1 || !s.owns_room(spawn) || truthy(&spawn.get("tutorial")) {
         return;
     }
-    if s.energy_available < SPAWN_ENERGY_CAPACITY && stored(spawn, "energy") < SPAWN_ENERGY_CAPACITY {
+    if s.energy_available < SPAWN_ENERGY_CAPACITY.get() && stored(spawn, "energy") < SPAWN_ENERGY_CAPACITY.get() {
         let Some(controller) = s.controller.clone() else { return };
         if !beyond_limit(&s.all("spawn"), &controller, "spawn", s.level()).contains(&id_of(spawn)) {
             add_stored(spawn, "energy", 1.0);

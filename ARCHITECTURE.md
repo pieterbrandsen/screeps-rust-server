@@ -92,6 +92,23 @@ A player's `runner_mode` decides. `crates/server/src/bots.rs::run` picks the run
 At full speed there is no time between ticks, and an API call waits for the tick that is running. Give a server that people use a tick
 rate.
 
+## What a client can ask
+
+The routes, the answers and the refusals are those of an official private server with the launcher's usual mods, so the
+game's page and the usual tools work unchanged.
+
+- `crates/server/src/player_api.rs`: accounts, logins, code, Memory, console and the first spawn.
+- `crates/server/src/client_api.rs`: what the game's page needs to play by hand. An order given there waits in
+  `World::manual_orders` and joins the player's own in the next tick, under the same rules.
+- `crates/server/src/launcher_api.rs`: names, passwords, lasting tokens and tokens with limited rights (`screepsmod-auth`),
+  server numbers, nukes and battles (`screepsmod-admin-utils`).
+- `crates/server/src/channels.rs` and `crates/backend/src/broadcaster.rs`: rooms, the dots of the world map, console, CPU, Memory
+  paths, resources, code and messages over the socket.
+- A player whose document says `codeHidden: true` has code that nobody can read, not even with their login, and a console that
+  takes no commands; uploading still works.
+- Not here: more than one branch of code (asking for another is refused), logging in with Steam, GitHub or GitLab, the admin
+  page under `/web`, and what bots draw with `RoomVisual`.
+
 ## Rules that keep the game right
 
 - **Same seed, same game.** Chance, time and order come only from `crates/engine/src/policy.rs::Policy`. Rooms are worked out
@@ -139,6 +156,14 @@ All of it is in the `data` folder. Without one, everything is gone when the serv
 `world.original` (a world from an official private server), `engine` (tick rate, history size, time between saves, jobs to leave out) and
 `runner` (threads, time limit, memory per bot, API bundle). `<data>/ucs.json` holds what our own lanes need: the shard's name,
 the folder of the browser client, history, and the rules in `crates/server/src/lane_rules.rs::LaneRules`. `KREBS_V8_FLAGS` replaces the V8 settings of every bot.
+
+`constants` changes the rules of the game by their official names, such as `{"CREEP_LIFE_TIME": 3000, "CONTROLLER_LEVELS": {"3": 9}}`
+(`crates/engine/src/constants.rs::set_rules`). They are set once, before the world is read; a name or a value that cannot be
+used stops the server. The same change goes to every bot, in front of its API bundle (`crates/server/src/bots.rs`), and to the
+console (`crates/runtime/src/cli_js.rs`). The fast path of P3 knows only the normal rules, so it is not used then.
+
+`krebs new --sectors 3x3 --seed 7 --out world.json` makes a new map of whole sectors (`crates/engine/src/sectors.rs::generate_sectors`)
+as a file for `world.original`. A seed always gives the same map. It holds only the rooms, their terrain and their objects.
 
 ## Not finished
 

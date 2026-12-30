@@ -8,7 +8,7 @@ use crate::processor::scope::*;
 
 /// A novice area has no pause between safe modes.
 fn safe_mode_cooldown(s: &Scope) -> V {
-    if s.around.novice { V::Null } else { V::Num((s.time + SAFE_MODE_COOLDOWN) as f64) }
+    if s.around.novice { V::Null } else { V::Num((s.time + SAFE_MODE_COOLDOWN.get()) as f64) }
 }
 
 fn give_up(s: &Scope, controller: &Thing) {
@@ -37,7 +37,7 @@ pub fn activate_safe_mode(s: &mut Scope, controller: &Thing) {
     if owner_of(controller).is_none() || level == 0 {
         return;
     }
-    let kept_up = s.now() + CONTROLLER_DOWNGRADE[level] as f64 / 2.0 - CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD;
+    let kept_up = s.now() + CONTROLLER_DOWNGRADE.get()[level] as f64 / 2.0 - CONTROLLER_DOWNGRADE_SAFEMODE_THRESHOLD;
     if num(controller, "safeModeAvailable") > 0.0
         && (num(controller, "safeModeCooldown") < s.now())
         && num(controller, "upgradeBlocked") <= s.now()
@@ -65,10 +65,10 @@ pub fn tick_controller(s: &mut Scope, controller: &Thing) {
     let is_blocked = num(controller, "upgradeBlocked") > s.now();
     if num(controller, "_safeModeActivated") > 0.0 && !is_blocked {
         put(controller, atom!("safeModeAvailable"), num(controller, "safeModeAvailable") - 1.0);
-        put(controller, atom!("safeMode"), (s.time + SAFE_MODE_DURATION) as f64);
+        put(controller, atom!("safeMode"), (s.time + SAFE_MODE_DURATION.get()) as f64);
         controller.set(atom!("safeModeCooldown"), safe_mode_cooldown(s));
     }
-    let full = (s.time + CONTROLLER_DOWNGRADE[level.min(8)] + 1) as f64;
+    let full = (s.time + CONTROLLER_DOWNGRADE.get()[level.min(8)] + 1) as f64;
     let downgrades = num(controller, "downgradeTime");
     if downgrades == 0.0 || truthy(&controller.get("tutorial")) {
         return put(controller, atom!("downgradeTime"), full);
@@ -85,9 +85,9 @@ pub fn tick_controller(s: &mut Scope, controller: &Thing) {
             return;
         }
         put(controller, atom!("level"), level as f64);
-        let next = num(controller, "downgradeTime") + CONTROLLER_DOWNGRADE[level] as f64 / 2.0 + 1.0;
+        let next = num(controller, "downgradeTime") + CONTROLLER_DOWNGRADE.get()[level] as f64 / 2.0 + 1.0;
         put(controller, atom!("downgradeTime"), next);
-        let kept = num(controller, "progress") + (CONTROLLER_LEVELS[level] * 0.9).round();
+        let kept = num(controller, "progress") + (CONTROLLER_LEVELS.get()[level] * 0.9).round();
         put(controller, atom!("progress"), kept);
         put(controller, atom!("safeModeAvailable"), 0.0);
         controller.set(atom!("safeModeCooldown"), safe_mode_cooldown(s));

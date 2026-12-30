@@ -4,12 +4,12 @@
 
 use crate::atom;
 use crate::common::calc_rooms_distance;
-use crate::constants::{MARKET_TRANSACTIONS_KEPT, PWR_OPERATE_TERMINAL};
+use crate::constants::{MARKET_TRANSACTIONS_KEPT, PWR_OPERATE_TERMINAL, TERMINAL_COOLDOWN};
 use crate::doc::{Atom, Doc, Obj, Val};
 use crate::intents::UserIntents;
 use crate::processor::global::{given, num, text, RoomEdits};
 use crate::processor::market::{
-    calc_market_fee, calc_transaction_cost, MARKET_FEE, MARKET_ORDER_LIFE_TIME_MS, TERMINAL_COOLDOWN,
+    calc_market_fee, calc_transaction_cost, MARKET_FEE, MARKET_ORDER_LIFE_TIME_MS,
 };
 use crate::processor::rules;
 use crate::world::World;
@@ -58,7 +58,7 @@ impl Terminal {
     }
 
     fn rest(&mut self, tick: u64) {
-        let cooldown = (TERMINAL_COOLDOWN as f64 * self.ease(tick)).round();
+        let cooldown = (TERMINAL_COOLDOWN.get() as f64 * self.ease(tick)).round();
         self.set(atom!("cooldownTime"), Val::Num(tick as f64 + cooldown));
     }
 }

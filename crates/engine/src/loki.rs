@@ -1,9 +1,8 @@
 //! Official Loki `db.json` import/export and `world.original` support.
 
 use crate::common::room_name_to_xy;
-use crate::atom;
 use crate::db::{module_name, put_room_doc, write, Write};
-use crate::doc::{Doc, Id, Obj, Val};
+use crate::doc::{Doc, Id, Val};
 use crate::policy::{Compat, Policy};
 use crate::world::{RoomSnapshot, RoomStatus, RoomTerrain, TerrainStore, World};
 use std::fs;
@@ -116,17 +115,11 @@ pub fn import_db_json(path: &Path) -> Result<World, String> {
 pub fn export_db_json(world: &World, path: &Path) -> Result<(), String> {
     let mut out = String::from(r#"{"collections":["#);
     out.push_str(r#"{"name":"rooms","data":["#);
-    for (i, rname) in world.meta.names.iter().enumerate() {
+    for i in 0..world.meta.len() {
         if i > 0 {
             out.push(',');
         }
-        let mut room = Obj::new();
-        room.set(atom!("_id"), Val::str(rname.as_str()));
-        room.set(atom!("status"), Val::str("normal"));
-        for (key, value) in crate::persist::room_facts(&world.meta, i).entries.iter() {
-            room.set(key.clone(), value.clone());
-        }
-        room.write_json(&mut out);
+        crate::db::room_doc(world, i).write_json(&mut out);
     }
     out.push_str(r#"]},{"name":"rooms.terrain","data":["#);
     let mut tnames: Vec<&String> = world.terrain.iter().map(|(k, _)| k).collect();

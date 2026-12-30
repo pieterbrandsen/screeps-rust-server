@@ -345,7 +345,7 @@ pub fn calc_resources_weight(obj: &Rc<Node>) -> usize {
                 Some("XKH2O") => 4.0,
                 _ => 1.0,
             };
-            total_carry -= total_carry.min(CARRY_CAPACITY * boost);
+            total_carry -= total_carry.min(CARRY_CAPACITY.get() * boost);
             weight += 1;
         }
     }

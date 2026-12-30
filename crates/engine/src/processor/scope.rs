@@ -72,6 +72,8 @@ pub struct Scope<'a> {
     throws: u64,
     /// Energy in all working spawns and extensions once every order is done.
     pub energy_available: f64,
+    /// One player hurt another here in this tick.
+    pub is_pvp: bool,
 }
 
 // ---- reading and writing one object ----
@@ -270,7 +272,7 @@ pub fn recalc_body(creep: &Node) {
     }
     if !truthy(&creep.get("noCapacityRecalc")) {
         let carry = parts(creep).into_iter().filter(|p| is(p, "carry") && num(p, "hits") > 0.0);
-        let room = carry.map(|p| CARRY_CAPACITY * part_boost(&p, "carry", "capacity")).sum();
+        let room = carry.map(|p| CARRY_CAPACITY.get() * part_boost(&p, "carry", "capacity")).sum();
         put(creep, atom!("storeCapacity"), room);
     }
 }
@@ -302,6 +304,7 @@ impl<'a> Scope<'a> {
             next_key: 0,
             throws: 0,
             energy_available: 0.0,
+            is_pvp: false,
         }
     }
 
@@ -591,7 +594,7 @@ impl<'a> Scope<'a> {
         }
         let body = parts(creep);
         let own_decay = num(creep, "tombstoneDecay");
-        let decay = if own_decay > 0.0 { own_decay } else { (body.len() as u64 * TOMBSTONE_DECAY_PER_PART) as f64 };
+        let decay = if own_decay > 0.0 { own_decay } else { (body.len() as u64 * TOMBSTONE_DECAY_PER_PART.get()) as f64 };
         let tombstone = object_from(vec![
             ("type", V::str("tombstone")),
             ("room", creep.get("room")),
@@ -612,7 +615,7 @@ impl<'a> Scope<'a> {
         let store = child(&tombstone, "store");
         let is_guest = truthy(&creep.get("userSummoned")) || truthy(&creep.get("strongholdId"));
         if rate > 0.0 && !is_guest {
-            let life = if has_part(creep, "claim") { CREEP_CLAIM_LIFE_TIME } else { CREEP_LIFE_TIME } as f64;
+            let life = if has_part(creep, "claim") { CREEP_CLAIM_LIFE_TIME.get() } else { CREEP_LIFE_TIME.get() } as f64;
             let share = rate * num(creep, "_ticksToLive") / life;
             let mut left: Vec<(String, f64)> = vec![("energy".into(), 0.0)];
             for part in &body {
@@ -668,7 +671,7 @@ impl<'a> Scope<'a> {
             ("hits", V::Num(0.0)),
             ("hitsMax", structure.get("hitsMax")),
         ]);
-        let mut decays = self.now() + rules::ruin_decay(&kind).unwrap_or(RUIN_DECAY as f64);
+        let mut decays = self.now() + rules::ruin_decay(&kind).unwrap_or(RUIN_DECAY.get() as f64);
         for e in effects(structure) {
             if num(&e, "effect") == EFFECT_COLLAPSE_TIMER {
                 decays = decays.max(num(&e, "endTime"));
@@ -710,12 +713,16 @@ impl<'a> Scope<'a> {
         if num(target, "hits") == 0.0 {
             return;
         }
+        let player = |o: &Node| owner_of(o).filter(|u| u != "2" && u != "3");
+        if let (false, Some(from), Some(to)) = (self.is_pvp, player(attacker), player(target)) {
+            self.is_pvp = from != to;
+        }
         let mut hit_back = 0.0;
         let is_creep = is_any(target, &["creep", "powerCreep"]);
         if is_creep {
             let (x, y) = pos(attacker);
             if is(target, "creep") && attack == Attack::Melee && self.at(x, y, "rampart").is_none() {
-                hit_back = strength(target, "attack", "attack", ATTACK_POWER);
+                hit_back = strength(target, "attack", "attack", ATTACK_POWER.get());
             }
             put(target, atom!("_damage"), num(target, "_damage") + amount);
         } else {

@@ -4,7 +4,6 @@
 
 pub const MARKET_FEE: f64 = 0.05;
 pub const MARKET_ORDER_LIFE_TIME_MS: u64 = 1000 * 60 * 60 * 24 * 30;
-pub const TERMINAL_COOLDOWN: u64 = 10;
 
 /// Exact vanilla order creation/extension/price-increase fee (`Math.ceil(price * amount * 0.05)`).
 #[inline]

@@ -33,8 +33,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod bots;
+mod channels;
+mod client_api;
 mod history_api;
 mod lane_rules;
+mod launcher_api;
 mod player_api;
 mod shared;
 mod tools_api;
@@ -58,6 +61,10 @@ pub struct AppState {
     pub history_chunk_size: u64,
     pub rules: lane_rules::LaneRules,
     pub history: Arc<HistoryStore>,
+    /// How long the last ticks took from one to the next, in milliseconds, the newest first.
+    pub tick_times: std::collections::VecDeque<u64>,
+    /// When the channels that cost much to fill were last filled.
+    pub channels_sent: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +144,9 @@ fn load_krebs_config(path: &std::path::Path) -> Result<KrebsConfig, String> {
         .and_then(|v| v.as_str())
     {
         cfg.world_original = Some(orig.to_string());
+    }
+    if let Some(constants) = root.get("constants") {
+        engine::constants::set_rules(constants)?;
     }
     if let Some(eng) = root.get("engine") {
         if let Some(cs) = eng.get("historyChunkSize").and_then(|v| v.as_f64()) {
@@ -268,26 +278,34 @@ fn arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
+/// `--world 4x4` is counted in rooms. `--sectors 3x3` makes whole sectors as the official game does, and `--out` keeps
+/// the world as an official `db.json`, which `world.original` takes.
 fn cmd_new(args: &[String]) {
     let (w, h) = arg_val(args, "--world").map(parse_dims).unwrap_or((2, 2));
     let seed: u64 = arg_val(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
     let mut world = World::new(Policy::new(seed, engine::policy::Compat::Private));
-    let rooms = generate_world(
-        &mut world,
-        &MapGenOptions {
-            width: w,
-            height: h,
-            seed,
-            portals: false,
-            threads: util::sys::physical_cores(),
-        },
-    )
-    .expect("mapgen failed");
-    println!(
-        "generated {w}x{h} world (seed={seed}, rooms={}): {}",
-        rooms.len(),
-        rooms.join(", ")
-    );
+    let threads = util::sys::physical_cores();
+    let made = if let Some(sectors) = arg_val(args, "--sectors") {
+        sectors
+            .split_once('x')
+            .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+            .ok_or_else(|| format!("--sectors {sectors}: expected a size such as 3x3"))
+            .and_then(|(w, h)| engine::sectors::generate_sectors(&mut world, w, h, seed, threads))
+            .map(|()| println!("generated {sectors} sectors (seed={seed}, rooms={})", world.meta.len()))
+    } else {
+        let options = MapGenOptions { width: w, height: h, seed, portals: false, threads };
+        generate_world(&mut world, &options).map(|rooms| {
+            println!("generated {w}x{h} world (seed={seed}, rooms={}): {}", rooms.len(), rooms.join(", "))
+        })
+    };
+    let written = made.and_then(|()| match arg_val(args, "--out") {
+        Some(out) => engine::loki::export_db_json(&world, std::path::Path::new(out)),
+        None => Ok(()),
+    });
+    if let Err(e) = written {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
 }
 
 fn parse_shards(s: Option<&str>) -> Vec<String> {
@@ -454,6 +472,8 @@ fn cmd_serve(args: &[String]) {
         history_chunk_size: cfg.history_chunk_size,
         rules: cfg.rules.clone(),
         history: history_store.clone(),
+        tick_times: Default::default(),
+        channels_sent: None,
     }));
 
     let listener = TcpListener::bind((http_host.as_str(), port)).expect("bind HTTP port");
@@ -497,6 +517,7 @@ fn cmd_serve(args: &[String]) {
     };
     modlist::Mod::register(&hmod, &mut engine.engine_hooks, &mut engine.processor_hooks);
     let mut ticks_done = 0u64;
+    let mut last_tick: Option<Instant> = None;
     let mut saver = data_dir.map(|dir| Saver {
         dir,
         every: Duration::from_secs(cfg.save_seconds),
@@ -553,6 +574,10 @@ fn cmd_serve(args: &[String]) {
                 active_rooms: sum.active_rooms,
             };
             guard.broadcaster.broadcast(&report);
+            channels::send(&mut guard, &report.view);
+            if let Some(last) = last_tick.replace(t0) {
+                launcher_api::note_tick(&mut guard, (t0 - last).as_millis() as u64);
+            }
             (report, guard.tick_rate_ms)
         };
         ticks_done += 1;
@@ -1364,7 +1389,7 @@ fn route_http(req: &HttpRequest, state: &Arc<Shared>) -> HttpResponse {
     }
     if let Some(resp) = {
         let g = state.lock().unwrap();
-        backend::routes::handle_common_routes_with_shards(&g.world, req, &g.shards)
+        backend::routes::handle_common_routes(&g.world, req)
     } {
         return resp;
     }

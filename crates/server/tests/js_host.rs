@@ -414,8 +414,15 @@ fn inter_shard_memory_outlives_an_upload() {
 }
 
 #[test]
+fn inter_shard_memory_nobody_wrote_reads_as_null() {
+    // Hivemind parses it as it comes: `null` is JSON, an empty text is not.
+    let mut g = Game::new(&[("alice", "module.exports.loop = () => console.log(JSON.stringify([InterShardMemory.getLocal(), InterShardMemory.getRemote('shard9')]));")]);
+    assert_eq!(lines(&g.tick()["alice"]), ["[null,null]"]);
+}
+
+#[test]
 fn inter_shard_memory_can_be_written_every_tick() {
-    let mut g = Game::new(&[("alice", "module.exports.loop = () => InterShardMemory.setLocal(InterShardMemory.getLocal() + 'x');")]);
+    let mut g = Game::new(&[("alice", "module.exports.loop = () => InterShardMemory.setLocal((InterShardMemory.getLocal() || '') + 'x');")]);
     for _ in 0..3 {
         g.tick();
     }

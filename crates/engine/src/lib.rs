@@ -21,6 +21,7 @@ pub mod persist;
 pub mod policy;
 pub mod processor;
 pub mod runner;
+pub mod sectors;
 pub mod system;
 pub mod tick;
 pub mod wire;

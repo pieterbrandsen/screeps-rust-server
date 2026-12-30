@@ -187,7 +187,7 @@ fn spawn(world: &mut World, rooms: &mut RoomEdits, user: &str, order: &Obj, tick
         (atom!("x"), Val::Num(x)),
         (atom!("y"), Val::Num(y)),
         (atom!("hits"), Val::Num(num(&obj, "hitsMax"))),
-        (atom!("ageTime"), Val::Num((tick + POWER_CREEP_LIFE_TIME) as f64)),
+        (atom!("ageTime"), Val::Num((tick + POWER_CREEP_LIFE_TIME.get()) as f64)),
         (atom!("actionLog"), Val::Obj(log)),
         (atom!("notifyWhenAttacked"), Val::Bool(true)),
     ] {

@@ -201,7 +201,7 @@ fn put_code(world: &mut World, doc: &Obj) -> Result<Obj, String> {
     Ok(stored)
 }
 
-fn room_doc(world: &World, i: usize) -> Obj {
+pub(crate) fn room_doc(world: &World, i: usize) -> Obj {
     let (meta, name) = (&world.meta, &world.meta.names[i]);
     let mut doc = Obj::new();
     let mut put = |key: &str, val: Val| doc.set(Atom::new(key), val);
@@ -209,6 +209,15 @@ fn room_doc(world: &World, i: usize) -> Obj {
     put("status", Val::str(if meta.statuses[i] == RoomStatus::OutOfBorders { "out of borders" } else { "normal" }));
     crate::persist::room_facts(meta, i).entries.into_iter().for_each(|(key, val)| doc.set(key, val));
     with_extra(world, "rooms", name, doc)
+}
+
+/// Players fought in this room now, which its document tells as `lastPvpTime`.
+pub fn note_fight(world: &mut World, room: &str) {
+    let now = Val::Num(world.game_time() as f64);
+    let known = world.custom_data.entry(extra_key("rooms", room)).or_insert_with(|| Val::Obj(Obj::new()));
+    if let Val::Obj(known) = known {
+        known.set(Atom::new("lastPvpTime"), now);
+    }
 }
 
 pub fn put_room_doc(world: &mut World, name: &str, doc: &Obj) -> Result<(), String> {

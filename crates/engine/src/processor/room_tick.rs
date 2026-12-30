@@ -44,6 +44,8 @@ pub struct P3RoomResult {
     pub event_log: Option<Arc<str>>,
     /// Nothing happened: at most the action logs of the tick before were wiped.
     pub is_quiet: bool,
+    /// One player hurt another here.
+    pub is_pvp: bool,
 }
 
 fn untouched(prev: &RoomSnapshot, crash: Option<String>) -> P3RoomResult {
@@ -63,6 +65,7 @@ fn untouched(prev: &RoomSnapshot, crash: Option<String>) -> P3RoomResult {
         unchanged: true,
         event_log: None,
         is_quiet: true,
+        is_pvp: false,
     }
 }
 
@@ -243,6 +246,7 @@ fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
         data.remove("_id");
         res.pending_inserts.push(PendingInsert { temp_id: i as u64 + 1, data, is_shown_now: false });
     }
+    res.is_pvp = s.is_pvp;
     res.event_log = (!s.events.is_empty()).then(|| format!("[{}]", s.events).into());
     // What happened is told for one tick, so the room may not rest before that is wiped.
     let is_told = res.event_log.is_some() || res.surviving_docs.iter().any(|doc| has_actions(&doc.obj));

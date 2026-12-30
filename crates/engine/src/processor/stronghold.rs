@@ -162,13 +162,13 @@ fn deploy(s: &mut Scope, fort: &Fort) {
                 o.set(atom!("user"), core.get("user"));
             }
             "tower" => {
-                set(TOWER_HITS, TOWER_HITS);
-                put(&child(&o, "store"), atom!("energy"), TOWER_CAPACITY);
-                put(&child(&o, "storeCapacityResource"), atom!("energy"), TOWER_CAPACITY);
+                set(TOWER_HITS.get(), TOWER_HITS.get());
+                put(&child(&o, "store"), atom!("energy"), TOWER_CAPACITY.get());
+                put(&child(&o, "storeCapacityResource"), atom!("energy"), TOWER_CAPACITY.get());
                 o.set(atom!("user"), core.get("user"));
             }
             "container" => {
-                set(CONTAINER_HITS, CONTAINER_HITS);
+                set(CONTAINER_HITS.get(), CONTAINER_HITS.get());
                 put(&o, atom!("nextDecayTime"), ends);
                 put(&o, atom!("storeCapacity"), 0.0);
                 o.set(atom!("notifyWhenAttacked"), V::Bool(false));
@@ -192,7 +192,7 @@ fn clear_tile(s: &mut Scope, x: i32, y: i32) {
             continue;
         }
         if is(&o, "creep") {
-            s.die(&o, CREEP_CORPSE_RATE, None);
+            s.die(&o, CREEP_CORPSE_RATE.get(), None);
         } else if is(&o, "powerCreep") {
             put(&o, atom!("hits"), 0.0);
         } else if is(&o, "constructionSite") {
@@ -406,7 +406,7 @@ fn spread(tiles: &[Tile], defenders: Vec<Thing>) -> BTreeMap<i32, Thing> {
 
 fn fill_tower(s: &mut Scope, fort: &Fort, wishes: &mut Wishes) -> bool {
     const CHANCE: [f64; 6] = [0.0, 0.01, 0.1, 0.3, 1.0, 1.0];
-    let is_low = |t: &&Thing| stored(t, "energy") <= 2.0 * TOWER_ENERGY_COST && is_covered(fort, t);
+    let is_low = |t: &&Thing| stored(t, "energy") <= 2.0 * TOWER_ENERGY_COST.get() && is_covered(fort, t);
     let low: Vec<Thing> = fort.towers.iter().filter(is_low).cloned().collect();
     let Some(tower) = lowest(&low, |t| stored(t, "energy")) else { return false };
     if CHANCE[fort.level] < s.dice() {
@@ -479,15 +479,15 @@ fn strike_closest(fort: &Fort, wishes: &mut Wishes) {
 
 /// Everything aims at the enemy that can be hurt most.
 fn strike_hardest(s: &Scope, fort: &Fort, wishes: &mut Wishes) {
-    let is_loaded = |t: &&Thing| stored(t, "energy") >= TOWER_ENERGY_COST;
+    let is_loaded = |t: &&Thing| stored(t, "energy") >= TOWER_ENERGY_COST.get();
     let towers: Vec<Thing> = fort.towers.iter().filter(is_loaded).cloned().collect();
     let damage = |enemy: &Thing| {
-        let shots = towers.iter().map(|t| super::structures::tower_power(s, t, enemy, TOWER_POWER_ATTACK));
+        let shots = towers.iter().map(|t| super::structures::tower_power(s, t, enemy, TOWER_POWER_ATTACK.get()));
         let blows = fort.defenders.iter().map(|d| {
             let reaches = |reach: i32, part: &str, action: &str, power: f64| {
                 if range(d, enemy) <= reach { strength(d, part, action, power) } else { 0.0 }
             };
-            reaches(3, "ranged_attack", "rangedAttack", RANGED_ATTACK_POWER) + reaches(1, "attack", "attack", ATTACK_POWER)
+            reaches(3, "ranged_attack", "rangedAttack", RANGED_ATTACK_POWER.get()) + reaches(1, "attack", "attack", ATTACK_POWER.get())
         });
         shots.chain(blows).sum::<f64>()
     };
@@ -583,7 +583,7 @@ fn create_creep(s: &mut Scope, core: &Thing, order: &Obj) {
         ("notifyWhenAttacked", V::Bool(false)),
         ("ageTime", core.get("decayTime")),
     ]);
-    put(&creep, atom!("storeCapacity"), strength(&creep, "carry", "capacity", CARRY_CAPACITY));
+    put(&creep, atom!("storeCapacity"), strength(&creep, "carry", "capacity", CARRY_CAPACITY.get()));
     s.make(creep);
     let spawning = vec![("name", name), ("needTime", V::Num(need)), ("spawnTime", V::Num(s.now() + need))];
     core.set(atom!("spawning"), V::Obj(object_from(spawning)));
@@ -599,15 +599,15 @@ fn reserve(s: &mut Scope, core: &Thing, controller: &Thing) {
     } else {
         s.now() + 1.0
     };
-    let ends = ends + INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE;
-    if ends > s.now() + CONTROLLER_RESERVE_MAX {
+    let ends = ends + INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE.get();
+    if ends > s.now() + CONTROLLER_RESERVE_MAX.get() {
         return;
     }
     let reservation = child(controller, "reservation");
     reservation.set(atom!("user"), core.get("user"));
     put(&reservation, atom!("endTime"), ends);
     s.log_at(core, "reserveController", controller);
-    let amount = V::Num(INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE);
+    let amount = V::Num(INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE.get());
     s.event(EVENT_RESERVE_CONTROLLER, core, &[("amount", amount)]);
 }
 
@@ -623,7 +623,7 @@ fn attack(s: &mut Scope, core: &Thing, controller: &Thing) {
     }
     if is_reserved {
         let reservation = child(controller, "reservation");
-        let less = INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE;
+        let less = INVADER_CORE_CONTROLLER_POWER * CONTROLLER_RESERVE.get();
         put(&reservation, atom!("endTime"), num(&reservation, "endTime") - less);
     }
     if is_owned {

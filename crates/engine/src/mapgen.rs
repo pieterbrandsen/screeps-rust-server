@@ -157,13 +157,13 @@ pub fn generate_world(world: &mut World, opts: &MapGenOptions) -> Result<Vec<Str
             match p.kind {
                 FeatureKind::Source => {
                     obj.set(atom!("type"), Val::str("source"));
-                    obj.set(atom!("energy"), Val::Num(SOURCE_ENERGY_NEUTRAL_CAPACITY));
+                    obj.set(atom!("energy"), Val::Num(SOURCE_ENERGY_NEUTRAL_CAPACITY.get()));
                     obj.set(
                         atom!("energyCapacity"),
-                        Val::Num(SOURCE_ENERGY_NEUTRAL_CAPACITY),
+                        Val::Num(SOURCE_ENERGY_NEUTRAL_CAPACITY.get()),
                     );
                     obj.set(atom!("ticksToRegeneration"), Val::Num(300.0));
-                    let _ = SOURCE_ENERGY_CAPACITY;
+                    let _ = SOURCE_ENERGY_CAPACITY.get();
                 }
                 FeatureKind::Controller => {
                     obj.set(atom!("type"), Val::str("controller"));
