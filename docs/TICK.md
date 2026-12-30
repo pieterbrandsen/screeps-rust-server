@@ -1,0 +1,165 @@
+# One tick, from start to finish
+
+What happens between two game times, where the time goes, and what can still be made faster. `crates/engine/tests/docs.rs`
+fails when a phase of the tick is missing here or when a name below no longer exists in the code.
+
+```
+        serve loop (crates/server/src/main.rs), holds the state lock from P0 to P6
+ P0 commands
+ P1 bots            one worker per bot, all at once ---> bot process: parse, build Game, loop, answer
+ P2 save and route  one thread
+ P3 rooms           one worker per room, all at once
+ P4 install         one thread
+ P5 global          one thread
+ P6 next time       one thread ---> history thread writes and compresses; snapshot-drop thread frees the old view
+ P7 send and wait   sockets, then sleep until the tick rate
+```
+
+A phase starts when the one before it is completely done. Phases that touch the whole world run on one thread, so the
+result does not depend on which worker was first: the same seed and the same bots give the same game.
+
+## P0: commands
+
+`crates/engine/src/tick.rs::step` takes the commands that came in since the last tick (pause, resume, tick rate). When the
+game is paused the tick ends here.
+
+## P1: bots
+
+1. `crates/engine/src/runner/make.rs::users_to_run` lists the players who are active, have CPU and have code.
+2. `crates/engine/src/runner/data.rs::build_input` gives each its saved memory and segments.
+3. `crates/server/src/bots.rs::run` picks what plays: JavaScript, or a Rust bot that is built into the server.
+4. `crates/engine/src/tick.rs::step` waits for the slowest bot. With enough threads that one bot decides how long P1 takes.
+
+**A JavaScript bot** has a process of its own, so a bot that crashes or fills its memory costs only its own tick.
+
+| Step | Where |
+|---|---|
+| Write everything the player sees as JSON text | `crates/runtime/src/v8_host.rs::build_runtime_data_json` |
+| Send it through a pipe and wait | `crates/runtime/src/js_host.rs::run` |
+| Parse it, build `Game`, run the loop, write `Memory` and the orders as text | `__krebs_run_tick` in `tools/bundle-api.js` |
+| Read the orders back | `crates/runtime/src/v8_host.rs::read_run` |
+
+The text of an object is made once and kept with the object (`crates/engine/src/doc.rs::json`), so only what changed is
+written again. The bot still parses all of it.
+
+**A Rust bot** implements `crates/runtime/src/lib.rs::NativeBot`. It reads the world in place through
+`crates/runtime/src/lib.rs::BotView` and hands back orders: no text, no process, no `Game`. Such a bot is compiled into the
+server; `serve` only knows the starter bot.
+
+## P2: save and route
+
+`crates/engine/src/runner/make.rs::save_run` stores memory and bills CPU. Then every order goes to the room of the object it is
+for. An order for another player's object is dropped here. A room is active when it has an order, or when something in it
+is due (`crates/engine/src/world.rs::due`); all other rooms cost nothing this tick.
+
+## P3: rooms
+
+Each active room is worked out by itself from its own state of the last tick.
+
+- **Normal path**, `crates/engine/src/processor/room_tick.rs::process_room_m1`: room orders, then the orders of every object in
+  the official order, then movement (`crates/engine/src/processor/movement.rs`), then the upkeep of every object
+  (`crates/engine/src/processor/upkeep.rs::tick_object`). A room that fails keeps its last state.
+- **Fast path**, `crates/engine/src/processor/hot_room.rs::process_tick`: plain columns of numbers in place of objects. It needs
+  typed orders from a Rust bot, a room with nothing but creeps, sources, a mineral, a controller and one spawn
+  (`crates/engine/src/processor/hot_room.rs::is_eligible`), and no view and no history. `serve` always keeps history, so **only
+  the benchmark uses the fast path today**.
+
+## P4: install
+
+New objects get their id and their place in the order here, on one thread, because ids must not depend on timing. Changed
+rooms replace the old ones (`crates/engine/src/world.rs::install_room`), and the changes go into the room history
+(`crates/engine/src/tick.rs::record_history`).
+
+## P5: global
+
+What reaches beyond one room, in `crates/engine/src/processor/global.rs::process_global`: creeps that cross into another room, power
+creeps, and the market.
+
+## P6: next time
+
+The clock goes up and the repeating jobs run (`crates/engine/src/cron/cronjobs.rs::run_all`). A full piece of history goes to the
+history thread, which writes, compresses and stores it (`crates/modlist/src/builtins.rs::HistoryMod`). When a client follows
+along, the new view of the world is published for it (`crates/engine/src/world.rs::publish_view`).
+
+## P7: send and wait
+
+Still in the lock, `serve` sends console lines, CPU use and room changes to whoever watches
+(`crates/backend/src/broadcaster.rs::broadcast`). Then it lets go of the lock and sleeps until the tick rate is reached.
+
+## Where the time goes
+
+Measured on eight efficiency cores of a home server (`dist-fast` build), in thousandths of a millisecond (us). Compare the
+columns, not the numbers with another computer.
+
+**One JavaScript bot, one room, 1,500 ticks: 3,100 us a tick.** The bot is a large one, at the start of its game.
+
+| Step | us | Part |
+|---|---|---|
+| The bot's own code | 2,190 | 70% |
+| Build `Game` | 440 | 14% |
+| Write `Memory` and the orders | 155 | 5% |
+| P3 rooms | 120 | 4% |
+| Parse what the player sees | 52 | 2% |
+| Write what the player sees | 38 | 1% |
+| Read the orders back | 30 | 1% |
+| P2, P4, P5 and P6 together | 47 | 2% |
+
+This benchmark runs V8 in the same process. In `serve` the two pipes come on top.
+
+**One Rust bot, everything that `serve` keeps** (`multiroom_bench served`, two creeps a room):
+
+| Rooms | Whole tick | P1, the bot | P2 | P3 | P4 | P5 | P6 |
+|---|---|---|---|---|---|---|---|
+| 1 | 41 | 8 | 1 | 24 | 3 | 0.4 | 2 |
+| 4 | 274 | 196 | 2 | 13 | 11 | 0.6 | 3 |
+| 10 | 512 | 379 | 5 | 16 | 23 | 0.6 | 4 |
+| 50 | 2,266 | 1,721 | 20 | 40 | 107 | 1 | 10 |
+
+The phases show the CPU time of the main thread. In P3 the other workers do most of the work, so the whole tick is longer
+than the sum. The bot spends most of its time on finding paths.
+
+The same 50 rooms on the fast path of P3 take 1,745 us, so everything but the bot goes from 545 us to about 95 us.
+
+## What can still be gained
+
+Largest first, for each kind of bot.
+
+**JavaScript bots**
+
+1. **The bot's own code (70%).** Only the bot can change this much. V8 settings help a little: `--max-semi-space-size=64` in
+   `KREBS_V8_FLAGS` took 7% less CPU with five bots, but twice the memory (2.0 GB in place of 1.1 GB). Compiling lazily,
+   the baseline compiler and a single thread for clean-up gave nothing that beats the noise.
+2. **Keep `Game` between ticks (up to 17%).** Every tick the bot parses all it sees and builds every object anew. Sending
+   only what changed, and keeping the rest, saves most of the parsing and part of the building. The official API makes new
+   objects each tick, so a bot must not be able to tell the difference.
+
+**Rust bots**
+
+1. **The fast path in `serve` (up to 80% of what is not the bot).** It is off because the history and the clients need
+   complete objects. It could run and write out only the rooms that someone follows, and the history once per piece.
+2. **P4 (20% of what is not the bot, at 50 rooms).** One thread rebuilds the lookup data of each changed room. The workers of
+   P3 could prepare most of it.
+3. **Rust bots that keep something between ticks**, such as paths. `serve` makes the bot anew every tick.
+
+**Both**
+
+1. **Let go of the lock between phases.** It does not make a tick shorter, but at full speed API calls wait for seconds.
+   Clients could read the published view without the lock.
+
+## What a tick does not do yet
+
+These make a tick look cheaper than on the official server, so keep them in mind with every comparison.
+
+- The repeating jobs for invaders, strongholds, power banks, deposits, market prices and the computer players' orders exist
+  by name but do nothing (`crates/engine/src/cron/cronjobs.rs::run_all`).
+- Source keepers are born, but nothing makes them move or fight.
+- `Room.getEventLog()` is always empty (`crates/runtime/src/v8_host.rs::build_runtime_data_json`).
+
+## Measuring
+
+- One JavaScript bot, with every step apart: `krebs bench --world 11x11 --ticks 1500 --bot main.js`.
+- Rust bots: `multiroom_bench`, with every phase apart. `multiroom_bench served 50 2000` runs one mode, number of rooms and
+  number of ticks. `fast`, `normal` and `served` must end with the same `gcl`; when they do not, `KREBS_BENCH_TRACE=1` prints
+  every object of every tick, and the first line that differs is the bug.
+- The real server: `krebs serve --config krebs.json --ticks 500` with a tick rate of 0.
+- On a busy computer compare CPU time, not the clock, and run old and new in turns. Check that both games end the same.
