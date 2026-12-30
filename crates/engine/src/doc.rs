@@ -4,10 +4,10 @@
 //! then string keys in insertion order), `undefined` vs `null`, and lazy JSON
 //! serialization cached on immutable `Doc` snapshots.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
+use util::hash::{FxHashMap, FxHasher};
 use util::json::{self, Json};
 use util::num::format_json_number;
 
@@ -18,12 +18,17 @@ use util::num::format_json_number;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Atom(Arc<str>);
 
-static INTERNER: OnceLock<Mutex<HashMap<Arc<str>, Atom>>> = OnceLock::new();
+/// Split up, because rooms are worked out at the same time and all look names up here.
+type InternerPart = Mutex<FxHashMap<Arc<str>, Atom>>;
+static INTERNER: OnceLock<[InternerPart; 64]> = OnceLock::new();
 
 impl Atom {
     pub fn new(s: &str) -> Self {
-        let map = INTERNER.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut g = map.lock().unwrap();
+        let parts = INTERNER.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+        let mut hasher = FxHasher::default();
+        s.hash(&mut hasher);
+        // The map itself uses the other end of the same hash.
+        let mut g = parts[(hasher.finish() >> 40) as usize % parts.len()].lock().unwrap();
         if let Some(existing) = g.get(s) {
             return existing.clone();
         }

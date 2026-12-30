@@ -1,8 +1,9 @@
 //! Built-in `history` (chunked room history with gap fill & gzip) and `devtools` mods.
 
 use crate::{Manifest, Mod};
-use engine::hooks::{EngineHooks, ProcessorHooks};
+use engine::hooks::{EngineHooks, HistoryChunk, ProcessorHooks};
 use std::collections::HashMap;
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use util::deflate;
 
@@ -27,8 +28,6 @@ pub struct HistoryStore {
     pub config: HistoryConfig,
     /// `(room_name, base_tick)` -> gzipped chunk JSON bytes.
     chunks: Mutex<HashMap<(String, u64), Vec<u8>>>,
-    /// Real resource amounts recorded by `processor.actionlog_amounts`.
-    amounts: Mutex<Vec<(String, String, String, f64)>>,
 }
 
 impl HistoryStore {
@@ -36,19 +35,7 @@ impl HistoryStore {
         Self {
             config,
             chunks: Mutex::new(HashMap::new()),
-            amounts: Mutex::new(Vec::new()),
         }
-    }
-
-    pub fn record_amount(&self, room: &str, obj_id: &str, action: &str, amount: f64) {
-        self.amounts
-            .lock()
-            .unwrap()
-            .push((room.to_string(), obj_id.to_string(), action.to_string(), amount));
-    }
-
-    pub fn take_amounts(&self) -> Vec<(String, String, String, f64)> {
-        std::mem::take(&mut *self.amounts.lock().unwrap())
     }
 
     pub fn store_chunk(&self, room: &str, base_tick: u64, json: &str) {
@@ -82,6 +69,9 @@ impl HistoryStore {
     }
 }
 
+/// How many finished pieces of history may wait to be written.
+const QUEUED_CHUNKS: usize = 1024;
+
 pub struct HistoryMod {
     pub store: Arc<HistoryStore>,
 }
@@ -95,14 +85,26 @@ impl Mod for HistoryMod {
         }
     }
 
-    fn register(&self, engine: &mut EngineHooks, processor: &mut ProcessorHooks) {
+    fn register(&self, engine: &mut EngineHooks, _processor: &mut ProcessorHooks) {
+        // Writing and compressing takes longer than many a tick. The queue is short, so a game that
+        // runs faster than that waits instead of filling the memory.
+        let (chunks, waiting) = sync_channel::<HistoryChunk>(QUEUED_CHUNKS);
         let store = self.store.clone();
-        engine.history_buffered = Some(Arc::new(move |_world, room, base, json| {
-            store.store_chunk(room, base, json);
-        }));
-        let store_amt = self.store.clone();
-        processor.actionlog_amounts = Some(Arc::new(move |room, obj_id, action, amount| {
-            store_amt.record_amount(room, obj_id, action, amount);
+        std::thread::Builder::new()
+            .name("history".into())
+            .spawn(move || {
+                let mut newest = 0;
+                for chunk in waiting {
+                    store.store_chunk(&chunk.room, chunk.base, &chunk.to_json());
+                    if chunk.base > newest {
+                        newest = chunk.base;
+                        store.prune(newest);
+                    }
+                }
+            })
+            .expect("spawn history thread");
+        engine.history_buffered = Some(Arc::new(move |chunk| {
+            let _ = chunks.send(chunk);
         }));
     }
 }
@@ -139,20 +141,27 @@ mod tests {
     }
 
     #[test]
-    fn history_mod_registers_buffered_and_amounts_hooks() {
-        let store = Arc::new(HistoryStore::new(HistoryConfig::default()));
-        let hmod = HistoryMod {
-            store: store.clone(),
+    fn finished_history_is_written_and_old_history_goes() {
+        let store = Arc::new(HistoryStore::new(HistoryConfig { chunk_size: 20, keep_ticks: 100 }));
+        let mut hooks = EngineHooks::default();
+        HistoryMod { store: store.clone() }.register(&mut hooks, &mut ProcessorHooks::default());
+        let finish = |base| {
+            let chunk = HistoryChunk { room: "W0N0".into(), base, timestamp_ms: 7, ticks: vec![(base, vec![("c1".into(), None)])] };
+            hooks.history_buffered.as_ref().unwrap()(chunk);
         };
-        let mut eh = EngineHooks::default();
-        let mut ph = ProcessorHooks::default();
-        hmod.register(&mut eh, &mut ph);
-        assert!(eh.history_buffered.is_some());
-        assert!(ph.actionlog_amounts.is_some());
-        (ph.actionlog_amounts.unwrap())("W0N0", "c1", "withdraw", 50.0);
-        assert_eq!(
-            store.take_amounts(),
-            vec![("W0N0".into(), "c1".into(), "withdraw".into(), 50.0)]
-        );
+        let wait_for = |done: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !done() {
+                assert!(start.elapsed().as_secs() < 10, "the history thread did not get to it");
+                std::thread::yield_now();
+            }
+        };
+        finish(40);
+        wait_for(&|| store.get_chunk_json("W0N0", 40).is_some());
+        let json = store.get_chunk_json("W0N0", 40).unwrap();
+        assert_eq!(json, r#"{"timestamp":7,"room":"W0N0","base":40,"ticks":{"40":{"c1":null}}}"#);
+        finish(200);
+        wait_for(&|| store.get_chunk_json("W0N0", 40).is_none());
+        assert!(store.get_chunk_json("W0N0", 200).is_some());
     }
 }

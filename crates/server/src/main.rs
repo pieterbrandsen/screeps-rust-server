@@ -465,6 +465,8 @@ fn cmd_serve(args: &[String]) {
             let mut guard = state.lock().unwrap();
             let cmds = std::mem::take(&mut guard.pending_cmds);
             let news = Mutex::new(Vec::new());
+            // Copying the list of rooms on every tick is only worth it when a client follows along.
+            engine.publish_view = guard.broadcaster.has_subscribers();
             let sum = engine.step(&mut guard.world, cmds, |w, job| {
                 let out = bots.run(w, job);
                 let memory = out.memory.as_ref().unwrap_or(&job.input.memory).len_utf16();

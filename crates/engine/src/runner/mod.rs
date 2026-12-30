@@ -4,7 +4,6 @@ pub mod data;
 pub mod make;
 
 use crate::intents::UserIntents;
-use crate::world::RoomBlob;
 use std::collections::HashMap;
 use std::sync::Arc;
 use util::json::{self, Json};
@@ -94,14 +93,9 @@ pub struct RunJob {
 
 #[derive(Clone, Debug)]
 pub struct RunInput {
-    pub meta_json: Arc<str>,
-    pub room_blobs: Vec<(String, Arc<RoomBlob>)>,
-    pub event_logs: Vec<(String, Arc<str>)>,
-    pub visible_rooms: Vec<String>,
     pub memory: JsStr,
     pub segments: HashMap<u8, JsStr>,
     pub inter_shard_memory: JsStr,
-    pub allow_doc_reuse: bool,
 }
 
 #[derive(Clone, Debug, Default)]

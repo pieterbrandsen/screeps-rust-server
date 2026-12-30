@@ -245,13 +245,6 @@ impl TerrainStore {
     }
 }
 
-/// Serialized JSON blob for a room snapshot + element byte offsets for fast slicing.
-#[derive(Debug)]
-pub struct RoomBlob {
-    pub json: Arc<[u8]>,
-    pub offsets: Vec<(usize, usize)>,
-}
-
 /// Immutable snapshot of one room's state at a tick barrier.
 #[derive(Debug)]
 pub struct RoomSnapshot {
@@ -269,7 +262,6 @@ pub struct RoomSnapshot {
     pub last_active: u64,
     /// `(player, room)` for every room an observer here looks into.
     pub observed: Vec<(String, String)>,
-    blob: OnceLock<Arc<RoomBlob>>,
 }
 
 /// The earliest tick on which a timer of this object runs out by itself. Every rule acts on the tick
@@ -329,7 +321,6 @@ impl RoomSnapshot {
             settled: AtomicBool::new(false),
             last_active: 0,
             observed,
-            blob: OnceLock::new(),
         }
     }
 
@@ -341,29 +332,6 @@ impl RoomSnapshot {
     /// Records that a tick without orders changed nothing.
     pub fn settle(&self) {
         self.settled.store(true, Ordering::Relaxed);
-    }
-
-    /// Lazily builds the room JSON array blob + per-object byte offsets.
-    pub fn blob(&self) -> &Arc<RoomBlob> {
-        self.blob.get_or_init(|| {
-            let mut buf = String::with_capacity(self.objects.len() * 128 + 2);
-            let mut offsets = Vec::with_capacity(self.objects.len());
-            buf.push('[');
-            for (i, doc) in self.objects.iter().enumerate() {
-                if i > 0 {
-                    buf.push(',');
-                }
-                let start = buf.len();
-                buf.push_str(doc.json());
-                let end = buf.len();
-                offsets.push((start, end));
-            }
-            buf.push(']');
-            Arc::new(RoomBlob {
-                json: Arc::from(buf.into_bytes()),
-                offsets,
-            })
-        })
     }
 }
 
