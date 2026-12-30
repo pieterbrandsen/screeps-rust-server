@@ -570,6 +570,9 @@ fn cmd_bench(args: &[String]) {
     let seed: u64 = arg_val(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
     let fast_js = args.iter().any(|a| a == "--fast-js");
     let shards = parse_shards(arg_val(args, "--shards"));
+    let active_rooms_n: usize = arg_val(args, "--active-rooms")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
 
     let mut world = World::new(Policy::new(seed, engine::policy::Compat::Private));
     let rooms = generate_world(
@@ -599,6 +602,90 @@ fn cmd_bench(args: &[String]) {
             let _ = (bp, &rooms, fast_js, &shards);
             eprintln!("error: --bot requires building with --features v8-runtime");
             std::process::exit(2);
+        }
+    }
+
+    // Seed N active claimed colonies with a spawn + 4 active creeps each for realistic P1-P4 profiling.
+    if active_rooms_n > 0 {
+        let count = active_rooms_n.min(rooms.len());
+        let mut user = UserState::new("u1".into(), "native_bot".into(), 300, world.policy.vclock.now_ms());
+        user.code_modules.insert("main".into(), "// native".into());
+        world.users.insert("u1".into(), user);
+        for rname in rooms.iter().take(count) {
+            let Some(prev) = world.rooms.get(rname).cloned() else { continue };
+            let mut docs = prev.objects.clone();
+            let mut src_pos = (20.0, 20.0);
+            for d in &mut docs {
+                match d.get("type").and_then(Val::as_str) {
+                    Some("controller") => {
+                        let mut o = d.obj.clone();
+                        o.set(atom!("user"), Val::str("u1"));
+                        o.set(atom!("level"), Val::Num(1.0));
+                        o.set(atom!("progress"), Val::Num(0.0));
+                        o.set(atom!("downgradeTime"), Val::Num(20_000.0));
+                        *d = Doc::new(d.seq, o);
+                    }
+                    Some("source") => {
+                        src_pos = (
+                            d.get("x").and_then(Val::as_f64).unwrap_or(20.0),
+                            d.get("y").and_then(Val::as_f64).unwrap_or(20.0),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let sp_id = world.ids.next_id();
+            let mut sp = Obj::new();
+            sp.set(atom!("_id"), Val::str(sp_id.as_str()));
+            sp.set(atom!("type"), Val::str("spawn"));
+            sp.set(atom!("name"), Val::str(format!("Sp_{rname}")));
+            sp.set(atom!("user"), Val::str("u1"));
+            sp.set(atom!("room"), Val::str(rname.as_str()));
+            sp.set(atom!("x"), Val::Num((src_pos.0 + 1.0).min(48.0)));
+            sp.set(atom!("y"), Val::Num(src_pos.1));
+            sp.set(atom!("hits"), Val::Num(5000.0));
+            sp.set(atom!("hitsMax"), Val::Num(5000.0));
+            let mut st = Obj::new();
+            st.set(atom!("energy"), Val::Num(300.0));
+            sp.set(atom!("store"), Val::Obj(st));
+            let mut cap = Obj::new();
+            cap.set(atom!("energy"), Val::Num(300.0));
+            sp.set(atom!("storeCapacityResource"), Val::Obj(cap));
+            docs.push(Doc::new(world.ids.next_seq(), sp));
+            world.index.object_room.insert(sp_id.to_string(), rname.clone());
+
+            for ci in 0..4u32 {
+                let cid = world.ids.next_id();
+                let mut c = Obj::new();
+                c.set(atom!("_id"), Val::str(cid.as_str()));
+                c.set(atom!("type"), Val::str("creep"));
+                c.set(atom!("name"), Val::str(format!("c_{rname}_{ci}")));
+                c.set(atom!("user"), Val::str("u1"));
+                c.set(atom!("room"), Val::str(rname.as_str()));
+                c.set(atom!("x"), Val::Num((src_pos.0 + (ci as f64 - 1.5)).clamp(1.0, 48.0)));
+                c.set(atom!("y"), Val::Num((src_pos.1 + 1.0).min(48.0)));
+                c.set(atom!("hits"), Val::Num(300.0));
+                c.set(atom!("hitsMax"), Val::Num(300.0));
+                c.set(atom!("fatigue"), Val::Num(0.0));
+                c.set(atom!("spawning"), Val::Bool(false));
+                c.set(atom!("ageTime"), Val::Num(10_000.0));
+                let mut body = Vec::new();
+                for p in ["work", "carry", "move"] {
+                    let mut po = Obj::new();
+                    po.set(atom!("type"), Val::str(p));
+                    po.set(atom!("hits"), Val::Num(100.0));
+                    body.push(Val::Obj(po));
+                }
+                c.set(atom!("body"), Val::Arr(body));
+                let mut cs = Obj::new();
+                cs.set(atom!("energy"), Val::Num(0.0));
+                c.set(atom!("store"), Val::Obj(cs));
+                c.set(atom!("storeCapacity"), Val::Num(50.0));
+                docs.push(Doc::new(world.ids.next_seq(), c));
+                world.index.object_room.insert(cid.to_string(), rname.clone());
+            }
+            world.index.presence.entry("u1".into()).or_default().insert(rname.clone());
+            world.rooms.insert(rname.clone(), Arc::new(RoomSnapshot::new(rname.clone(), docs)));
         }
     }
 
