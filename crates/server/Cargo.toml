@@ -19,3 +19,4 @@ engine = { workspace = true }
 runtime = { workspace = true }
 backend = { workspace = true }
 modlist = { workspace = true }
+mimalloc = "0.1"
