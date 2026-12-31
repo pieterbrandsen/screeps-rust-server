@@ -1,6 +1,7 @@
 //! What the game's own page asks for when a person plays by hand: building sites, orders, flags, the badge, messages,
 //! the market and the overview. The answers and the refusals are those of the official server's `backend/lib/game/api`.
 
+use crate::leaderboard;
 use crate::player_api::{is_code_hidden, login, next_token};
 use crate::shared::Shared;
 use crate::tools_api::{briefs, object, ok, query_text};
@@ -22,20 +23,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use util::json::{self, Json};
 
-type Refusal = (u16, &'static str);
-type Answer = Result<Json, Refusal>;
+pub type Refusal = (u16, &'static str);
+pub type Answer = Result<Json, Refusal>;
 
 /// The official server refuses with status 200 and an `error`; the page reads the text.
-const fn no(message: &'static str) -> Refusal {
+pub const fn no(message: &'static str) -> Refusal {
     (200, message)
 }
-const INVALID: Refusal = no("invalid params");
+pub const INVALID: Refusal = no("invalid params");
 const MESSAGE_LIMIT: usize = 100 * 1024;
 /// So many a player keeps, both ways together; the oldest go first.
 const MESSAGES_KEPT: usize = 500;
 
 /// What was asked, and by whom.
-struct Ask<'a> {
+pub struct Ask<'a> {
     req: &'a HttpRequest,
     body: Option<&'a Json>,
     user: &'a str,
@@ -48,7 +49,7 @@ impl Ask<'_> {
     fn text(&self, key: &str) -> &str {
         self.get(key).and_then(Json::as_str).unwrap_or("")
     }
-    fn query(&self, key: &str) -> String {
+    pub fn query(&self, key: &str) -> String {
         query_text(&self.req.query, key).unwrap_or_default()
     }
     fn tile(&self) -> Result<(i32, i32), Refusal> {
@@ -61,15 +62,18 @@ impl Ask<'_> {
 pub fn route(req: &HttpRequest, body: Option<&Json>, state: &Arc<Shared>) -> Option<Result<HttpResponse, Refusal>> {
     let path = req.path.strip_prefix("/api/")?;
     if req.method == "GET" {
-        let g = state.lock().unwrap();
+        let mut g = state.lock().unwrap();
+        if path.starts_with("leaderboard/") {
+            // Also a paused game shows the month it is.
+            leaderboard::follow_calendar(&mut g.world);
+        }
         let open = Ask { req, body, user: "" };
         match path {
             "game/world-size" => return Some(Ok(ok(world_size(&g.world)))),
             "game/tick" => return Some(Ok(ok(object(vec![("tick", Json::Num(g.tick_rate_ms as f64))])))),
-            "leaderboard/seasons" => return Some(Ok(ok(seasons()))),
-            "leaderboard/list" => return Some(Ok(ok(object(vec![("list", list()), ("count", Json::Num(0.0)), ("users", object(vec![]))])))),
-            "leaderboard/find" if !open.query("season").is_empty() => return Some(Err(no("result not found"))),
-            "leaderboard/find" => return Some(Ok(ok(object(vec![("list", list())])))),
+            "leaderboard/seasons" => return Some(Ok(ok(leaderboard::seasons(&g.world)))),
+            "leaderboard/list" => return Some(leaderboard::page(&open, &g.world).map(ok)),
+            "leaderboard/find" => return Some(leaderboard::find(&open, &g.world).map(ok)),
             "register/check-username" => return Some(is_free(&g.world, &open.query("username"), "invalid username")),
             "register/check-email" => return Some(is_free(&g.world, &open.query("email"), "invalid email")),
             "user/stats" => return Some(Ok(ok(object(vec![("stats", object(vec![]))])))),
@@ -352,11 +356,6 @@ fn world_size(world: &World) -> Json {
     };
     let size = Json::Num(far(|p| p.0).max(far(|p| p.1)) as f64);
     object(vec![("width", size.clone()), ("height", size)])
-}
-
-fn seasons() -> Json {
-    let empty = |id: &str| object(vec![("_id", Json::Str(id.into())), ("name", Json::Str("—".into()))]);
-    object(vec![("seasons", Json::Arr(vec![empty("empty1"), empty("empty2")]))])
 }
 
 fn is_free(world: &World, name: &str, missing: &'static str) -> Result<HttpResponse, Refusal> {

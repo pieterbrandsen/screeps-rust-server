@@ -451,6 +451,15 @@ pub struct UserAuth {
     pub steam_id: Option<String>,
 }
 
+/// What a player earned in one month, for the ranking lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Score {
+    /// Points for upgrading controllers.
+    pub control: f64,
+    /// Power processed in power spawns.
+    pub power: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct UserState {
     pub id: String,
@@ -461,6 +470,10 @@ pub struct UserState {
     pub cpu_available: i64,
     pub gcl: f64,
     pub power: f64,
+    /// What `gcl` and `power` grew by in the month of `World::season`.
+    pub score: Score,
+    /// The months before it in which the player earned something, by name as in `2026-12`.
+    pub past_scores: BTreeMap<String, Score>,
     pub money: f64,
     /// Goods that belong to the player instead of a terminal, such as pixels.
     pub resources: std::collections::BTreeMap<String, f64>,
@@ -503,6 +516,8 @@ impl UserState {
             cpu_available: 10_000,
             gcl: 0.0,
             power: 0.0,
+            score: Score::default(),
+            past_scores: BTreeMap::new(),
             money: 0.0,
             resources: Default::default(),
             power_creeps: Vec::new(),
@@ -527,6 +542,16 @@ impl UserState {
 }
 
 impl UserState {
+    pub fn earn_control(&mut self, amount: f64) {
+        self.gcl += amount;
+        self.score.control += amount;
+    }
+
+    pub fn earn_power(&mut self, amount: f64) {
+        self.power += amount;
+        self.score.power += amount;
+    }
+
     /// Replaces `Memory` from outside the bot.
     pub fn set_memory(&mut self, memory: JsStr) {
         self.memory = memory;
@@ -746,6 +771,9 @@ pub struct World {
     pub index: WorldIndex,
     pub mods: Vec<String>,
     pub custom_data: HashMap<String, Val>,
+    /// The month that scores count for now, as in `2026-12`. It follows the real calendar, which only the server knows;
+    /// the clock of the world runs with the ticks. Empty until the server names it.
+    pub season: String,
     pub latest_view: Arc<WorldView>,
     pub rooms_dirty: bool,
     /// Objects changed between two ticks, for the room history: the room, the object's id and what it became.
@@ -780,6 +808,7 @@ impl World {
             index: WorldIndex::default(),
             mods: Vec::new(),
             custom_data: HashMap::new(),
+            season: String::new(),
             latest_view,
             rooms_dirty: true,
             outside_changes: Vec::new(),
@@ -789,6 +818,23 @@ impl World {
 
     pub fn game_time(&self) -> u64 {
         self.policy.vclock.game_time
+    }
+
+    /// Lets scores count for this month, and puts those of the month before it away. A month that is over never comes back.
+    pub fn begin_season(&mut self, month: &str) {
+        if month <= self.season.as_str() {
+            return;
+        }
+        let before = std::mem::replace(&mut self.season, month.to_string());
+        if before.is_empty() {
+            return;
+        }
+        for u in self.users.values_mut() {
+            let score = std::mem::take(&mut u.score);
+            if score != Score::default() {
+                u.past_scores.insert(before.clone(), score);
+            }
+        }
     }
 
     /// Keeps the objects of a room as they are now, for a history that starts with the change that follows.

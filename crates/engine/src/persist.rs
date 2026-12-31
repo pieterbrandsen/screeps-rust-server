@@ -7,7 +7,7 @@ use crate::doc::{Atom, Doc, Obj, Val};
 use crate::flags::PlayerFlags;
 use crate::policy::{Compat, Policy};
 use crate::world::{
-    MarketState, RoomPlans, RoomSnapshot, RoomStatus, RoomTerrain, RoomsMeta, TerrainStore, UserAuth, UserState, World,
+    MarketState, RoomPlans, RoomSnapshot, RoomStatus, RoomTerrain, RoomsMeta, Score, TerrainStore, UserAuth, UserState, World,
     TERRAIN_PACKED_LEN,
 };
 use std::collections::HashMap;
@@ -73,6 +73,7 @@ pub struct Checkpoint {
     market: MarketState,
     flags: PlayerFlags,
     custom_data: HashMap<String, Val>,
+    season: String,
 }
 
 fn sorted<V>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {
@@ -101,6 +102,18 @@ fn read_js_str(j: &json::Json) -> Option<JsStr> {
     Some(JsStr::from_utf16(bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()))
 }
 
+fn score_doc(score: &Score) -> Val {
+    let mut o = Obj::new();
+    o.set(atom!("control"), Val::Num(score.control));
+    o.set(atom!("power"), Val::Num(score.power));
+    Val::Obj(o)
+}
+
+fn read_score(j: &json::Json) -> Score {
+    let num = |key: &str| j.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    Score { control: num("control"), power: num("power") }
+}
+
 fn write_user(u: &UserState, out: &mut String) {
     let mut o = Obj::new();
     let mut put = |key: &str, val: Val| o.set(Atom::new(key), val);
@@ -113,6 +126,12 @@ fn write_user(u: &UserState, out: &mut String) {
     put("cpuAvailable", Val::Num(u.cpu_available as f64));
     put("gcl", Val::Num(u.gcl));
     put("power", Val::Num(u.power));
+    put("score", score_doc(&u.score));
+    let mut past = Obj::new();
+    for (month, score) in &u.past_scores {
+        past.set(Atom::new(month), score_doc(score));
+    }
+    put("pastScores", Val::Obj(past));
     put("money", Val::Num(u.money));
     let mut resources = Obj::new();
     for (resource, amount) in &u.resources {
@@ -166,6 +185,10 @@ fn read_user(uv: &json::Json, now_ms: u64) -> UserState {
     u.cpu_available = num("cpuAvailable").unwrap_or(10_000.0) as i64;
     u.gcl = num("gcl").unwrap_or(0.0);
     u.power = num("power").unwrap_or(0.0);
+    u.score = uv.get("score").map(read_score).unwrap_or_default();
+    for (month, score) in uv.get("pastScores").and_then(|v| v.as_obj()).into_iter().flatten() {
+        u.past_scores.insert(month.clone(), read_score(score));
+    }
     u.money = num("money").unwrap_or(0.0);
     for (resource, amount) in uv.get("resources").and_then(|v| v.as_obj()).into_iter().flatten() {
         u.resources.insert(resource.clone(), amount.as_f64().unwrap_or(0.0));
@@ -292,6 +315,7 @@ impl Checkpoint {
             market: world.market.clone(),
             flags: world.flags.clone(),
             custom_data: world.custom_data.clone(),
+            season: world.season.clone(),
         }
     }
 
@@ -329,7 +353,9 @@ impl Checkpoint {
             meta.push_str(if i > 0 { "," } else { "" });
             json::write_json_string(&mut meta, n);
         }
-        meta.push_str(r#"],"roomFacts":"#);
+        meta.push_str(r#"],"season":"#);
+        json::write_json_string(&mut meta, &self.season);
+        meta.push_str(r#","roomFacts":"#);
         write_room_facts(&self.meta, &mut meta);
         meta.push_str(r#","customData":{"#);
         for (i, (key, val)) in sorted(&self.custom_data).into_iter().enumerate() {
@@ -492,6 +518,7 @@ fn load_file(path: &Path) -> io::Result<World> {
                     }
                 }
                 read_room_facts(&mut world.meta, j.get("roomFacts"));
+                world.season = j.get("season").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 for (key, val) in j.get("customData").and_then(|v| v.as_obj()).into_iter().flatten() {
                     world.custom_data.insert(key.clone(), Val::from_json(val));
                 }
@@ -676,7 +703,10 @@ mod tests {
             next_npc_order: Some(3),
         };
         world.custom_data.insert("whitelist".into(), Val::Arr(vec![Val::str("alice")]));
+        world.season = "2027-01".into();
         let mut u = UserState::new("u1".into(), "alice".into(), 30, 5);
+        u.score = Score { control: 12.0, power: 3.0 };
+        u.past_scores.insert("2026-12".into(), Score { control: 7.0, power: 0.0 });
         (u.email, u.active, u.last_used_cpu, u.last_used_dirty_time) = (Some("a@b.c".into()), 77, 3, 4);
         u.badge = Some(world.rooms.values().next().unwrap().objects[0].obj.clone());
         u.memory = JsStr::from_utf16(vec![0x41, 0xD83D, 0x42]);
@@ -704,6 +734,7 @@ mod tests {
         assert_eq!(facts(&loaded.meta), facts(&world.meta));
         assert_eq!(loaded.policy.vclock, world.policy.vclock);
         assert_eq!(loaded.custom_data, world.custom_data);
+        assert_eq!(loaded.season, "2027-01");
         let _ = fs::remove_dir_all(&dir);
     }
 

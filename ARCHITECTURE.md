@@ -101,6 +101,9 @@ game's page and the usual tools work unchanged.
 - `crates/server/src/player_api.rs`: accounts, logins, code, Memory, console and the first spawn.
 - `crates/server/src/client_api.rs`: what the game's page needs to play by hand. An order given there waits in
   `World::manual_orders` and joins the player's own in the next tick, under the same rules.
+- `crates/server/src/leaderboard.rs`: the ranking lists, this month's and those of the months before it, for upgrading controllers
+  and for processing power. A month follows the real calendar (UTC), not the clock of the world. A world saved before there were
+  scores starts counting at nothing.
 - `crates/server/src/launcher_api.rs`: names, passwords, lasting tokens and tokens with limited rights (`screepsmod-auth`),
   server numbers, nukes and battles (`screepsmod-admin-utils`).
 - `crates/server/src/channels.rs` and `crates/backend/src/broadcaster.rs`: rooms, the dots of the world map, console, CPU, Memory
