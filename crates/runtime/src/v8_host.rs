@@ -13,6 +13,8 @@ pub struct V8RuntimeConfig {
     pub heap_growing_percent: usize,
     pub max_out_message_bytes: usize,
     pub max_console_bytes: usize,
+    /// Drawings beyond this are left out; unlike too many orders they cost the bot nothing.
+    pub max_drawing_bytes: usize,
 }
 
 impl Default for V8RuntimeConfig {
@@ -23,6 +25,7 @@ impl Default for V8RuntimeConfig {
             heap_growing_percent: 100,
             max_out_message_bytes: 8 * 1024 * 1024,
             max_console_bytes: 1024 * 1024,
+            max_drawing_bytes: 16 * 1024 * 1024,
         }
     }
 }
@@ -34,6 +37,8 @@ pub struct RawRun {
     pub result: String,
     /// `Memory`, only when it changed.
     pub memory: Option<util::jsstr::JsStr>,
+    /// What the bot drew, each with its place, of the places that were asked for.
+    pub drawings: Vec<(String, String)>,
     pub error: Option<String>,
     pub terminated: bool,
     pub out_of_memory: bool,
@@ -506,6 +511,7 @@ mod imp {
         // Held here because a bot can overwrite the globals of its own context.
         run_fn: v8::Global<v8::Function>,
         memory_fn: v8::Global<v8::Function>,
+        drawn_fn: v8::Global<v8::Function>,
         pf_terrain: Arc<PfTerrain>,
         shard_name: String,
         heap_guard: Box<HeapGuard>,
@@ -569,7 +575,7 @@ mod imp {
             let pf_terrain = facts.pf_terrain.clone();
             TL_TERRAIN.with(|t| *t.borrow_mut() = pf_terrain.clone());
 
-            let (context, run_fn, memory_fn) = {
+            let (context, run_fn, memory_fn, drawn_fn) = {
                 let hs = &mut v8::HandleScope::new(&mut isolate);
                 let global_tmpl = v8::ObjectTemplate::new(hs);
                 let k_cpu = v8::String::new(hs, "__krebs_cpu_ns").unwrap();
@@ -653,11 +659,12 @@ mod imp {
                     .ok_or_else(|| tc_err(tc, "load_user"))?;
                 let run_fn = function(tc, "__krebs_run_tick")?;
                 let memory_fn = function(tc, "__krebs_changed_memory")?;
-                for name in ["init_world", "set_code", "load_user", "run_tick", "changed_memory"] {
+                let drawn_fn = function(tc, "__krebs_drawn_in")?;
+                for name in ["init_world", "set_code", "load_user", "run_tick", "changed_memory", "drawn_in"] {
                     let key = v8::String::new(tc, &format!("__krebs_{name}")).unwrap();
                     g.delete(tc, key.into());
                 }
-                (v8::Global::new(tc, ctx), run_fn, memory_fn)
+                (v8::Global::new(tc, ctx), run_fn, memory_fn, drawn_fn)
             };
             unsafe { isolate.exit(); }
 
@@ -666,6 +673,7 @@ mod imp {
                 context,
                 run_fn,
                 memory_fn,
+                drawn_fn,
                 pf_terrain,
                 shard_name: shard_name.to_string(),
                 heap_guard,
@@ -720,7 +728,7 @@ mod imp {
             let t0 = util::sys::thread_cpu_time_ns();
             let data_json = build_runtime_data_json(world, user_id, &self.market.of(world));
             let ns_build_input = (util::sys::thread_cpu_time_ns() - t0) as f64;
-            let run = self.run_raw(&data_json);
+            let run = self.run_raw(&data_json, &[]);
             let t0 = util::sys::thread_cpu_time_ns();
             let (intents, mut stats) = read_run(run);
             stats.ns_extract = (util::sys::thread_cpu_time_ns() - t0) as f64;
@@ -732,8 +740,8 @@ mod imp {
             StopHandle { isolate: self.isolate.thread_safe_handle(), asked: self.stop_asked.clone() }
         }
 
-        /// Runs one tick on the output of `build_runtime_data_json`.
-        pub fn run_raw(&mut self, data_json: &str) -> RawRun {
+        /// Runs one tick on the output of `build_runtime_data_json`, and tells what the bot drew in `places`.
+        pub fn run_raw(&mut self, data_json: &str, places: &[String]) -> RawRun {
             TL_TERRAIN.with(|t| *t.borrow_mut() = self.pf_terrain.clone());
 
             let mut run = RawRun::default();
@@ -744,6 +752,7 @@ mod imp {
             TL_STOP.with(|s| *s.borrow_mut() = self.stop_asked.clone());
             TL_LOOP_START.with(|t| t.set(0));
             let run_start = util::sys::thread_cpu_time_ns();
+            let mut run_end = None;
 
             unsafe { self.isolate.enter(); }
             'run: {
@@ -790,10 +799,28 @@ mod imp {
                 }
                 run.result = result;
                 self.accepted = true;
+                // Whether somebody looks on may not cost the player anything.
+                run_end = Some(util::sys::thread_cpu_time_ns());
+                let mut left = super::V8RuntimeConfig::default().max_drawing_bytes;
+                let drawn_fn = v8::Local::new(tc, &self.drawn_fn);
+                for place in places {
+                    let Some(name) = v8::String::new(tc, place) else { continue };
+                    let Some(text) = drawn_fn.call(tc, g.into(), &[name.into()]) else { break };
+                    let Ok(text) = v8::Local::<v8::String>::try_from(text) else { continue };
+                    let size = text.utf8_length(tc);
+                    if size > left {
+                        break;
+                    }
+                    if size == 0 {
+                        continue;
+                    }
+                    left -= size;
+                    run.drawings.push((place.clone(), text.to_rust_string_lossy(tc)));
+                }
             }
             unsafe { self.isolate.exit(); }
             // Measured here, because a bot can change every figure that comes out of its own world.
-            let now = util::sys::thread_cpu_time_ns();
+            let now = run_end.unwrap_or_else(util::sys::thread_cpu_time_ns);
             let total = now.saturating_sub(run_start);
             let own_part = match TL_LOOP_START.with(Cell::get) {
                 0 => total,

@@ -23,7 +23,7 @@ use engine::world::UserState;
 use modlist::builtins::{HistoryConfig, HistoryStore};
 use runtime::native_starter::StarterNativeBot;
 use runtime::{BotRunner, NativeBotRunner};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -552,21 +552,28 @@ fn cmd_serve(args: &[String]) {
             let news = Mutex::new(Vec::new());
             // Copying the list of rooms on every tick is only worth it when a client follows along.
             engine.publish_view = guard.broadcaster.has_subscribers();
+            let watched = guard.broadcaster.watched_drawings();
             let sum = engine.step(&mut guard.world, Vec::new(), |w, job| {
-                let out = bots.run(w, job);
+                let mut out = bots.run(w, job, watched.get(&job.user_id).map_or(&[], Vec::as_slice));
+                let drawings = std::mem::take(&mut out.visuals);
                 let memory = out.memory.as_ref().unwrap_or(&job.input.memory).len_utf16();
                 let console = (out.console_log.clone(), out.console_results.clone(), out.console_error.clone());
-                news.lock().unwrap().push((out.user_id.clone(), console, out.billed_cpu(), memory));
+                news.lock().unwrap().push((out.user_id.clone(), console, out.billed_cpu(), memory, drawings));
                 out
             });
             bots.forget_missing(&guard.world);
             if let Some(saver) = &mut saver {
                 saver.save_when_due(&mut guard.world);
             }
-            for (user_id, (log, results, error), cpu, memory) in news.into_inner().unwrap() {
+            let mut drawings = HashMap::new();
+            for (user_id, (log, results, error), cpu, memory, drawn) in news.into_inner().unwrap() {
                 guard.broadcaster.send_console(&user_id, &log, &results, error.as_deref());
                 guard.broadcaster.send_cpu(&user_id, cpu, memory);
+                if !drawn.is_empty() {
+                    drawings.insert(user_id, drawn);
+                }
             }
+            guard.broadcaster.set_drawings(drawings);
             let view = guard.world.latest_view.clone();
             let report = TickReport {
                 game_time: sum.game_time,

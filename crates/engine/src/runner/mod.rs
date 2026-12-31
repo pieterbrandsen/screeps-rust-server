@@ -111,7 +111,8 @@ pub struct RunOutput {
     /// The outcome of each console command of the player that is not hidden.
     pub console_results: Vec<String>,
     pub console_error: Option<String>,
-    pub visuals: HashMap<String, Vec<String>>,
+    /// What the bot drew in the places it was asked about: a room, all rooms (`""`) or the world map (`"map"`).
+    pub visuals: HashMap<String, String>,
     pub cpu_used_raw_ms: f64,
     pub cpu_used_clean_ms: f64,
     pub timed_out: bool,
