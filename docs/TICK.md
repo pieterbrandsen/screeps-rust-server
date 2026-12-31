@@ -6,7 +6,7 @@ fails when a phase of the tick is missing here or when a name below no longer ex
 ```
         serve loop (crates/server/src/main.rs), holds the state lock from P0 to P6
  P0 commands
- P1 bots            one worker per bot, all at once ---> bot process: parse, build Game, loop, answer
+ P1 bots            one bot per worker, slowest first ---> bot process: parse, build Game, loop, answer
  P2 save and route  one thread
  P3 rooms           one worker per room, all at once
  P4 install         one thread
@@ -33,7 +33,10 @@ that begins there shows the room as it was before.
 1. `crates/engine/src/runner/make.rs::users_to_run` lists the players who are active, have CPU and have code.
 2. `crates/engine/src/runner/data.rs::build_input` gives each its saved memory and segments.
 3. `crates/server/src/bots.rs::run` picks what plays: JavaScript, or a Rust bot that is built into the server.
-4. `crates/engine/src/tick.rs::step` waits for the slowest bot. With enough threads that one bot decides how long P1 takes.
+4. `crates/engine/src/tick.rs::run_bots` gives each worker a bot, and the next one when that has ended. The bot that usually
+   takes longest starts first, and one that did not run in the last tick before all others, so that the tick does not
+   wait for a slow bot that began last. The orders are still taken in the order of the players.
+5. `crates/engine/src/tick.rs::step` waits for the slowest bot. With enough threads that one bot decides how long P1 takes.
 
 **A JavaScript bot** has a process of its own, so a bot that crashes or fills its memory costs only its own tick.
 
@@ -149,6 +152,11 @@ This benchmark runs V8 in the same process, and has no market. In `serve` the tw
 runs, on the same busy computer). The server itself, without the processes of the bots, takes 35 ms of it (33 to 37). When
 the rules copied what they only read, P4 looked every object through and the history copied what it compared, the same
 ticks took 237 ms (218 to 251) at the same moment, and the server itself 51 ms (46 to 54).
+
+**Sixteen JavaScript bots on four workers in `serve`, a saved game at tick 10,350: 20 ms a tick** (19 to 21 in four runs of 300
+ticks on performance cores, on a busy computer), with 79 ms of CPU. The id of the heaviest bot sorts last there. When the
+bots started in the order of their ids, the same ticks took 27 ms (26 to 28) with the same CPU. With an id for that bot that
+sorts first, both orders were equally fast.
 
 **One Rust bot, everything that `serve` keeps** (`multiroom_bench served`, two creeps a room):
 

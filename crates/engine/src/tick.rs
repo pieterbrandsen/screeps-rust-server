@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::time::Instant;
 use util::pool::Pool;
 
 #[derive(Clone, Debug, Default)]
@@ -51,6 +52,8 @@ pub struct TickEngine {
     history_from: Option<u64>,
     /// The tick that follows the last one, unless somebody moves the clock.
     next_time: Option<u64>,
+    /// How long each bot of the last tick usually takes, in milliseconds.
+    bot_ms: HashMap<String, f64>,
 }
 
 impl TickEngine {
@@ -67,7 +70,42 @@ impl TickEngine {
             history_buffers: BTreeMap::new(),
             history_from: None,
             next_time: None,
+            bot_ms: HashMap::new(),
         }
+    }
+
+    /// Runs the bots and gives their outputs in the order of `jobs`. The slowest bot starts first, because the tick
+    /// waits for the last one to end and there can be more bots than workers. A bot that did not run in the last
+    /// tick counts as the slowest, as it may have to compile its code.
+    fn run_bots(&mut self, jobs: Vec<RunJob>, run_job: impl Fn(&RunJob) -> RunOutput + Sync) -> Vec<RunOutput> {
+        let usual = |i: &usize| self.bot_ms.get(&jobs[*i].user_id).copied().unwrap_or(f64::INFINITY);
+        let mut turns: Vec<usize> = (0..jobs.len()).collect();
+        turns.sort_by(|a, b| usual(b).total_cmp(&usual(a)));
+        let mut ran = self.pool.map_dyn(turns.len(), |turn| {
+            let job = &jobs[turns[turn]];
+            let start = Instant::now();
+            // The pool waits forever for a worker that panicked.
+            let run = AssertUnwindSafe(|| run_job(job));
+            let out = catch_unwind(run).unwrap_or_else(|_| RunOutput {
+                user_id: job.user_id.clone(),
+                total_error: true,
+                ..Default::default()
+            });
+            (turns[turn], out, start.elapsed().as_secs_f64() * 1e3)
+        });
+        ran.sort_by_key(|(i, ..)| *i);
+        let before = std::mem::take(&mut self.bot_ms);
+        ran.into_iter()
+            .map(|(i, out, ms)| {
+                let user = &jobs[i].user_id;
+                if !out.is_resting {
+                    // One slow tick, as when a bot cleans up its memory, says little about the next.
+                    let ms = before.get(user).map_or(ms, |usual| usual + (ms - usual) / 4.0);
+                    self.bot_ms.insert(user.clone(), ms);
+                }
+                out
+            })
+            .collect()
     }
 
     /// Hands all buffered room history to `engine_hooks.history_buffered`.
@@ -189,28 +227,7 @@ impl TickEngine {
         let jobs = make::users_to_run(world);
         let jobs_run = jobs.len();
         let w_ref: &World = world;
-        let outputs: Vec<RunOutput> = if jobs.len() <= 1 {
-            jobs.iter()
-                .map(|job| {
-                    let run = AssertUnwindSafe(|| run_job(w_ref, job));
-                    catch_unwind(run).unwrap_or_else(|_| RunOutput {
-                        user_id: job.user_id.clone(),
-                        total_error: true,
-                        ..Default::default()
-                    })
-                })
-                .collect()
-        } else {
-            self.pool.map_dyn(jobs.len(), |i| {
-                // The pool waits forever for a worker that panicked.
-                let run = AssertUnwindSafe(|| run_job(w_ref, &jobs[i]));
-                catch_unwind(run).unwrap_or_else(|_| RunOutput {
-                    user_id: jobs[i].user_id.clone(),
-                    total_error: true,
-                    ..Default::default()
-                })
-            })
-        };
+        let outputs = self.run_bots(jobs, |job| run_job(w_ref, job));
         let p1_ns = util::sys::thread_cpu_time_ns().saturating_sub(t_p1);
 
         // If subscribers or history are active, materialize any resident hot rooms back to snapshots.
@@ -710,6 +727,44 @@ mod tests {
     use crate::mapgen::{generate_world, MapGenOptions};
     use crate::policy::Policy;
     use crate::world::UserState;
+
+    #[test]
+    fn the_slowest_bot_starts_first_and_outputs_keep_their_order() {
+        let job = |user: &str| RunJob {
+            user_id: user.into(),
+            game_time: 1,
+            cpu_limit: 20,
+            cpu_bucket: 0,
+            runner_mode: String::new(),
+            code: Arc::new(crate::runner::CodeBundle { branch: String::new(), timestamp: 0, modules: Default::default() }),
+            input: crate::runner::RunInput {
+                memory: util::jsstr::JsStr::from_utf8("{}"),
+                segments: HashMap::new(),
+                inter_shard_memory: util::jsstr::JsStr::from_utf8(""),
+            },
+        };
+        // One worker, so the bots start one after the other.
+        let mut engine = TickEngine::new(1, None);
+        let mut tick = |users: &[&str]| {
+            let started = std::sync::Mutex::new(Vec::new());
+            let outputs = engine.run_bots(users.iter().map(|u| job(u)).collect(), |job| {
+                started.lock().unwrap().push(job.user_id.clone());
+                std::thread::sleep(std::time::Duration::from_millis(match job.user_id.as_str() {
+                    "slow" => 90,
+                    _ => 0,
+                }));
+                assert_ne!(job.user_id, "broken");
+                RunOutput { user_id: job.user_id.clone(), is_resting: job.user_id == "resting", ..Default::default() }
+            });
+            let of: Vec<String> = outputs.into_iter().map(|o| o.user_id).collect();
+            assert_eq!(of, users, "the game takes the orders in the order of the players");
+            started.into_inner().unwrap()
+        };
+        let users = ["broken", "fast", "resting", "slow"];
+        assert_eq!(tick(&users), users, "nobody is known yet");
+        assert_eq!(tick(&users)[..2], ["resting", "slow"], "who rested may have to start");
+        assert_eq!(tick(&["broken", "fast", "new", "slow"])[..2], ["new", "slow"]);
+    }
 
     #[test]
     fn tick_pipeline_reaches_rcl2_with_four_creeps() {
