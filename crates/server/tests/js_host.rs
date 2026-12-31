@@ -146,6 +146,118 @@ fn a_bot_trades_and_makes_power_creeps() {
 }
 
 #[test]
+fn a_bot_sees_the_market_as_it_is_now() {
+    let code = "module.exports.loop = () => {
+        const o = Game.market.getAllOrders({ resourceType: 'H' }).map(o => o.id + ':' + o.price).sort().join();
+        const one = Game.market.getOrderById('o1');
+        const h = Game.market.getHistory('H'), n = Game.market.getAllOrders().length;
+        console.log(o || '-', one && one.price, n, h.length ? h[0].volume : 0);
+        Object.values(h).forEach(day => { day.volume = -1; });
+        Game.market.getAllOrders().forEach(order => { order.price = -1; order.extra = 1; });
+        if (one) one.price = -1;
+    };";
+    let mut g = Game::new(&[("alice", code), ("bob", code)]);
+    let order = |id: &str, price: u32| {
+        Doc::new(1, obj(&format!(r#"{{"_id":"{id}","active":true,"type":"sell","resourceType":"H","price":{price},"remainingAmount":5}}"#)))
+    };
+    let day = |volume: u32| vec![obj(&format!(r#"{{"resourceType":"H","date":"2026-01-01","volume":{volume}}}"#))];
+    let see = |g: &mut Game| {
+        let outs = g.tick();
+        assert_eq!(lines(&outs["alice"]), lines(&outs["bob"]), "{:?}", outs["alice"].console_error);
+        lines(&outs["alice"]).join("|")
+    };
+    assert_eq!(see(&mut g), "- null 0 0");
+    g.world.market.orders.push(order("o1", 2000));
+    g.world.market.stats.insert("H".into(), day(7));
+    for _ in 0..3 {
+        assert_eq!(see(&mut g), "o1:2 2 1 7", "what a bot does to its copy is gone in the next tick");
+    }
+    g.world.market.orders[0] = order("o1", 3000);
+    assert_eq!(see(&mut g), "o1:3 3 1 7", "another price");
+    g.world.market.orders.push(order("o2", 1000));
+    assert_eq!(see(&mut g), "o1:3,o2:1 3 2 7", "another order");
+    g.world.market.stats.insert("H".into(), day(8));
+    assert_eq!(see(&mut g), "o1:3,o2:1 3 2 8", "another history");
+
+    // A bot that starts afresh, by new code or after a restart, has not seen the market yet.
+    g.set_code("alice", &format!("{code}//"));
+    assert_eq!(see(&mut g), "o1:3,o2:1 3 2 8");
+    g.host.restart("alice");
+    assert_eq!(see(&mut g), "o1:3,o2:1 3 2 8");
+
+    g.world.market.orders.clear();
+    g.world.market.stats.clear();
+    assert_eq!(see(&mut g), "- null 0 0", "an empty market");
+}
+
+#[test]
+fn the_market_is_sent_again_only_when_it_changed_or_a_tick_failed() {
+    // Only a bot that replaces a function of the language can tell whether it is the same market.
+    let code = "let n = 0, last, raw;
+    const text = JSON.stringify;
+    JSON.stringify = (x, ...more) => { if (x && x.o1) raw = x; return text(x, ...more); };
+    module.exports.loop = () => {
+        const ids = Game.market.getAllOrders().map(o => o.id).join();
+        const same = raw === last;
+        last = raw;
+        if (++n === 4) while (true);
+        console.log(ids, same);
+    };";
+    let mut g = Game::new(&[("alice", code)]);
+    let order = |id: &str| Doc::new(1, obj(&format!(r#"{{"_id":"{id}","active":true,"resourceType":"H","price":5}}"#)));
+    g.world.market.orders.push(order("o1"));
+    assert_eq!(lines(&g.tick()["alice"]), ["o1 false"]);
+    assert_eq!(lines(&g.tick()["alice"]), ["o1 true"]);
+    g.world.market.orders.push(order("o2"));
+    assert_eq!(lines(&g.tick()["alice"]), ["o1,o2 false"]);
+    assert!(g.tick()["alice"].timed_out);
+    assert_eq!(lines(&g.tick()["alice"]), ["o1,o2 false"]);
+    assert_eq!(lines(&g.tick()["alice"]), ["o1,o2 true"]);
+}
+
+#[test]
+fn a_tile_shows_what_stands_there_now() {
+    let code = "module.exports.loop = () => {
+        const at = [];
+        for (const name of ['E1N1', 'E2N1']) {
+            const room = Game.rooms[name];
+            if (!room) continue;
+            for (let x = 0; x < 50; x++) for (let y = 0; y < 50; y++)
+                for (const o of room.lookAt(x, y)) if (o.type !== 'terrain') {
+                    const it = o[o.type];
+                    at.push([name, x, y, o.type, it.id || it.name, Game.getObjectById(it.id) === it || it.name in Game.flags].join(' '));
+                }
+        }
+        const area = Game.rooms.E1N1.lookForAtArea('creep', 0, 0, 49, 49, true).map(o => o.x + ' ' + o.y);
+        console.log(at.join(), '/', area.join() || '-');
+    };";
+    let mut g = Game::new(&[("alice", code)]);
+    let put = |g: &mut Game, room: &str, docs: &[&str]| {
+        let mut all: Vec<_> = g.world.rooms[room].objects.iter().filter(|d| d.id().unwrap().contains('-')).cloned().collect();
+        all.extend(docs.iter().enumerate().map(|(n, d)| Doc::new(100 + n as u64, obj(d))));
+        for d in &all {
+            g.world.index.object_room.insert(d.id().unwrap().to_string(), room.to_string());
+        }
+        g.world.rooms.insert(room.to_string(), Arc::new(RoomSnapshot::new(room.to_string(), all)));
+    };
+    let creep = |id: &str, x: u32| {
+        format!(r#"{{"_id":"{id}","type":"creep","user":"alice","name":"{id}","room":"E1N1","x":{x},"y":7,"body":[{{"type":"move","hits":100}}],"hits":100,"hitsMax":100,"store":{{}},"storeCapacity":0,"fatigue":0,"ageTime":90000}}"#)
+    };
+    let still = "E1N1 5 5 structure ctrl-alice true";
+    let spawn = "E1N1 25 25 structure spawn-alice true";
+    let see = |g: &mut Game| lines(&g.tick()["alice"]).join("|");
+    assert_eq!(see(&mut g), format!("{still},{spawn} / -"));
+    put(&mut g, "E1N1", &[&creep("c1", 9), &creep("c2", 9)]);
+    let both = format!("{still},E1N1 9 7 creep c1 true,E1N1 9 7 creep c2 true,{spawn} / 9 7,9 7");
+    assert_eq!(see(&mut g), both);
+    assert_eq!(see(&mut g), both, "nobody stands there twice");
+    put(&mut g, "E1N1", &[&creep("c2", 10)]);
+    assert_eq!(see(&mut g), format!("{still},E1N1 10 7 creep c2 true,{spawn} / 10 7"), "one moved, one died");
+    put(&mut g, "E1N1", &[]);
+    assert_eq!(see(&mut g), format!("{still},{spawn} / -"));
+}
+
+#[test]
 fn an_endless_loop_costs_only_its_own_player() {
     let code = "module.exports.loop = () => { console.log(Game.time); if (Memory.spin) while (true) {} Memory.spin = 1; };";
     let mut g = Game::new(&[("alice", COUNTER), ("eve", code)]);

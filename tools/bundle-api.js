@@ -97,6 +97,14 @@ for (const f of fs.readdirSync(gameDir).filter(x => x.endsWith('.js')).sort()) {
     const id = '@screeps/engine/src/game/' + f.slice(0, -3);
     addMod(id, path.join(gameDir, f));
 }
+// Changes official code, and refuses when that code is no longer what the change was made for.
+function patch(id, changes) {
+    for (const [from, to] of changes) {
+        const parts = mods[id].split(from);
+        if (parts.length !== 2) throw new Error(`${id} has ${parts.length - 1} times: ${from}`);
+        mods[id] = parts.join(to);
+    }
+}
 // J9: hoist constants copy out of per-tick makeGameObject (installed once onto globalThis at boot).
 if (mods['@screeps/engine/src/game/game']) {
     mods['@screeps/engine/src/game/game'] = mods['@screeps/engine/src/game/game']
@@ -105,9 +113,43 @@ if (mods['@screeps/engine/src/game/game']) {
             'if (!globals.__krebs_consts_installed) { _.extend(globals, jsonParse(jsonStringify(C))); globals.__krebs_consts_installed = true; }'
         );
 }
-// J3: keep spatial arrays initialized to preserve vanilla `lookAt`/`lookForAt` safety.
-// (Lazy allocation requires guarding every read site in rooms.js.)
-// Hoist RoomPosition / Room / Creep / etc. class prototypes check for FastJs mode.
+// The official code makes 17 arrays of 2,500 tiles for every room in sight, every tick. Here the
+// next tick uses them again, after emptying the tiles that were filled. No bot gets to see one.
+patch('@screeps/engine/src/game/game', [
+    ['    function addObjectToRegister(', `    const tileArrays = [], filled = [];
+    let taken = 0, fills = 0;
+
+    function tileArray() {
+        return tileArrays[taken++] || (tileArrays[taken - 1] = new Array(2500));
+    }
+
+    function fillTile(spatial, index, object) {
+        filled[fills++] = spatial;
+        filled[fills++] = index;
+        spatial[index] = [ object ];
+    }
+
+    function emptyTileArrays() {
+        for (let i = 0; i < fills; i += 2) filled[i][filled[i + 1]] = undefined;
+        tileArrays.length = taken; // what the last tick did not need is let go
+        filled.length = taken = fills = 0;
+    }
+
+    function addObjectToRegister(`],
+    ['reg.spatial[i] = new Array(2500);', 'reg.spatial[i] = tileArray();'],
+    ['spatial[index] = [ objectInstance ];', 'fillTile(spatial, index, objectInstance);'],
+    ['spatial[index] = [ flag ];', 'fillTile(spatial, index, flag);'],
+    ['        var customObjectsInfo = {};', '        emptyTileArrays();\n        var customObjectsInfo = {};'],
+]);
+// The list of rooms only ever answers whether a room is in it, so one list does for all ticks.
+patch('@screeps/engine/src/game/map', [
+    ['exports.makeMap = function(', 'let roomsText, roomsList;\nexports.makeMap = function('],
+    ['const accessibleRooms = JSON.parse(runtimeData.accessibleRooms);', `if (roomsText !== runtimeData.accessibleRooms) {
+        roomsList = JSON.parse(runtimeData.accessibleRooms);
+        roomsText = runtimeData.accessibleRooms;
+    }
+    const accessibleRooms = roomsList;`],
+]);
 if (mods['@screeps/engine/src/game/console']) {
     mods['@screeps/engine/src/game/console'] = mods['@screeps/engine/src/game/console'].replace(
         'addVisual: {\n            value: sandboxedFunctionWrapper(function(roomName, data) {',
@@ -270,14 +312,15 @@ out += `  for (const key of Object.keys(changes)) {\n`;
 out += `    if (typeof changes[key] === 'object') __change(table[key], changes[key]); else table[key] = changes[key];\n`;
 out += `  }\n`;
 out += `}\n`;
-out += `function __req(fromId, req) {\n`;
-out += `  const id = __resolve(fromId, req);\n`;
+out += `function __req(fromId, req) { return __load(__resolve(fromId, req), fromId, req); }\n`;
+out += `function __load(id, fromId, req) {\n`;
 out += `  if (id in __cache) return __cache[id].exports;\n`;
 out += `  const fn = __modules[id];\n`;
 out += `  if (!fn) throw new Error('API module not found: ' + id + ' (from ' + fromId + ' via ' + req + ')');\n`;
 out += `  const m = { exports: {} };\n`;
 out += `  __cache[id] = m;\n`;
-out += `  fn(m, m.exports, function(r) { return __req(id, r); });\n`;
+out += `  const ids = Object.create(null); // some modules ask for others in every tick\n`;
+out += `  fn(m, m.exports, function(r) { return __load(ids[r] || (ids[r] = __resolve(id, r)), id, r); });\n`;
 out += `  if (id === '@screeps/common/lib/constants') __change(m.exports, __krebs_rules || {});\n`;
 out += `  return m.exports;\n`;
 out += `}\n`;
@@ -480,6 +523,7 @@ globalThis.__krebs_set_code = function(modulesObj, ts) {
     _userCodeTs = ts;
 };
 
+let _market;
 globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
     if (lastTickCounted) {
         if (_unsavedMemoryStr !== undefined) _savedMemoryStr = _unsavedMemoryStr;
@@ -491,6 +535,13 @@ globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
     for (const id in data.outsideSegments) _savedSegments[id] = data.outsideSegments[id];
     _userMemoryStr = _savedMemoryStr;
     _unsavedMemoryStr = _unsavedSegments = undefined;
+    // The market comes only when it changed. The official code gives a bot nothing but copies of it.
+    if (data.market.orders) {
+        _market = data.market;
+    } else {
+        data.market.orders = _market.orders;
+        data.market.history = _market.history;
+    }
     const tParse = __krebs_cpu_ns();
 
     data.userCode = _userCode;

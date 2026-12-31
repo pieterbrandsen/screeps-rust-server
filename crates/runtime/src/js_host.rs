@@ -6,7 +6,7 @@
 //! fills its memory or crashes costs only its own tick.
 
 use crate::bot_process::{read_message, read_run_message, start_message, write_message, Parts, ANSWER_LIMIT};
-use crate::v8_host::{build_runtime_data_json, read_run, BotStart, WorldFacts};
+use crate::v8_host::{build_runtime_data_json, read_run, BotStart, MarketText, WorldFacts};
 use engine::policy::{Compat, Policy};
 use engine::runner::{CodeBundle, CodeModule, RunInput, RunJob, RunOutput};
 use engine::world::World;
@@ -54,6 +54,8 @@ struct Bot {
     messages: SyncSender<Vec<u8>>,
     answers: Receiver<Vec<u8>>,
     first_run: bool,
+    /// The market that the bot keeps from its last tick.
+    market: Option<Arc<str>>,
 }
 
 impl Bot {
@@ -115,12 +117,13 @@ type Slot = Arc<Mutex<Place>>;
 pub struct JsHost {
     config: JsHostConfig,
     facts: Mutex<Option<Arc<WorldFacts>>>,
+    market: Mutex<MarketText>,
     bots: Mutex<HashMap<String, Slot>>,
 }
 
 impl JsHost {
     pub fn new(config: JsHostConfig) -> Self {
-        Self { config, facts: Mutex::new(None), bots: Mutex::new(HashMap::new()) }
+        Self { config, facts: Mutex::new(None), market: Mutex::default(), bots: Mutex::new(HashMap::new()) }
     }
 
     /// Starts and ends an empty bot, so that a server that can run no bot at all says so before it plays.
@@ -178,8 +181,11 @@ impl JsHost {
             limit = FIRST_RUN;
             hurried = false;
         }
+        let market = self.market.lock().unwrap().of(world);
+        let has_market = bot.market.take().is_some_and(|m| Arc::ptr_eq(&m, &market));
+        let data = build_runtime_data_json(world, &job.user_id, if has_market { "" } else { &market });
         let mut message = Parts::default();
-        message.number(limit.as_millis() as u64).bytes(build_runtime_data_json(world, &job.user_id).as_bytes());
+        message.number(limit.as_millis() as u64).bytes(data.as_bytes());
         let run = bot.ask(message.0, limit + STOP_GRACE).and_then(|a| read_run_message(&a).ok_or(RecvTimeoutError::Disconnected));
         match run {
             Ok(run) if run.out_of_memory => {
@@ -193,6 +199,8 @@ impl JsHost {
                 out.timed_out = true;
             }
             Ok(run) => {
+                // After a run that failed nobody knows how far the bot came with what it was sent.
+                bot.market = run.error.is_none().then_some(market);
                 let (intents, stats) = read_run(run);
                 if stats.halted {
                     // The game drops everything of such a tick, and the next one starts the bot afresh.
@@ -291,7 +299,7 @@ impl JsHost {
         let (messages, message_rx) = sync_channel::<Vec<u8>>(1);
         let (answer_tx, answers) = sync_channel(1);
         // From here on every way out ends the process.
-        let bot = Bot { facts, process, messages, answers, first_run: true };
+        let bot = Bot { facts, process, messages, answers, first_run: true, market: None };
         std::thread::Builder::new()
             .name("bot-answers".into())
             .spawn(move || {

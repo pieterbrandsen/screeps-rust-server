@@ -5,7 +5,7 @@
 use crate::atom;
 use crate::common::calc_rooms_distance;
 use crate::constants::{MARKET_TRANSACTIONS_KEPT, PWR_OPERATE_TERMINAL, TERMINAL_COOLDOWN};
-use crate::doc::{Atom, Doc, Obj, Val};
+use crate::doc::{Atom, Doc, DocRef, Obj, Val};
 use crate::intents::UserIntents;
 use crate::processor::global::{given, num, text, RoomEdits};
 use crate::processor::market::{
@@ -93,6 +93,8 @@ impl Terminals {
 struct Order {
     seq: u64,
     obj: Obj,
+    /// The order as it was before this tick, unless it is new.
+    before: Option<DocRef>,
     /// Its price changed this tick, so nobody can deal on it yet.
     is_repriced: bool,
     is_cancelled: bool,
@@ -266,7 +268,7 @@ fn run_market(
 ) {
     let mut orders: Vec<Order> = std::mem::take(&mut world.market.orders)
         .iter()
-        .map(|d| Order { seq: d.seq, obj: d.obj.clone(), is_repriced: false, is_cancelled: false })
+        .map(|d| Order { seq: d.seq, obj: d.obj.clone(), before: Some(d.clone()), is_repriced: false, is_cancelled: false })
         .collect();
     let by_id: HashMap<String, usize> =
         orders.iter().enumerate().map(|(i, o)| (text(&o.obj, "_id").to_string(), i)).collect();
@@ -338,7 +340,12 @@ fn run_market(
         settle_direct(world, &mut orders[deal.order], &deal, tick);
     }
     orders.retain_mut(|order| refresh(world, rooms, terminals, order, tick));
-    world.market.orders = orders.into_iter().chain(created).map(|o| Doc::new(o.seq, o.obj)).collect();
+    // An order in which nothing changed stays the same one, so its text is not made and sent again.
+    let install = |o: Order| match o.before {
+        Some(before) if before.obj == o.obj => before,
+        _ => Doc::new(o.seq, o.obj),
+    };
+    world.market.orders = orders.into_iter().chain(created).map(install).collect();
 }
 
 fn create_order(
@@ -378,7 +385,7 @@ fn create_order(
     if !charge_fee(world, user, calc_market_fee(price, total), &obj, tick) {
         return None;
     }
-    Some(Order { seq: world.ids.next_seq(), obj, is_repriced: false, is_cancelled: false })
+    Some(Order { seq: world.ids.next_seq(), obj, before: None, is_repriced: false, is_cancelled: false })
 }
 
 fn settle(
@@ -560,6 +567,13 @@ mod tests {
         process_global(&mut world, &ask("createOrder", pixels("")), 1);
         assert_eq!(world.market.orders.len(), 1);
         assert_eq!(world.users["u1"].money, 95_000.0);
+        process_global(&mut world, &[], 2);
+        let before = world.market.orders.clone();
+        process_global(&mut world, &[], 2);
+        assert!(std::sync::Arc::ptr_eq(&before[0], &world.market.orders[0]), "nothing changed in it");
+        world.users.get_mut("u1").unwrap().money = 3000.0;
+        process_global(&mut world, &[], 2);
+        assert_ne!(before[0].obj, world.market.orders[0].obj, "the player can pay for less now");
         let id = world.market.orders[0].id().unwrap().to_string();
         process_global(&mut world, &ask("cancelOrder", vec![(atom!("orderId"), Val::str(id.as_str()))]), 2);
         assert!(world.market.orders.is_empty());
