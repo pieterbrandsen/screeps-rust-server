@@ -1073,7 +1073,15 @@ mod imp {
             json::write_json_string(&mut out, resource);
             out.push_str(&format!(":{amount}"));
         }
-        out.push_str(r#"}},"rooms":{"#);
+        // `Creep.claimController` counts these against the player's level.
+        out.push_str(r#"},"rooms":["#);
+        let mut owned: Vec<&str> = world.rooms.values().filter(|r| r.controller_user.as_deref() == Some(user_id)).map(|r| r.name.as_str()).collect();
+        owned.sort_unstable();
+        for (i, name) in owned.into_iter().enumerate() {
+            out.push_str(if i > 0 { "," } else { "" });
+            json::write_json_string(&mut out, name);
+        }
+        out.push_str(r#"]},"rooms":{"#);
         let mut shown: Vec<&str> = visible.iter().copied().collect();
         shown.sort_by_key(|name| world.meta.index_of(name));
         for (i, rn) in shown.iter().enumerate() {
@@ -1208,6 +1216,26 @@ mod imp {
             // The site in E3N1 is there, the source beside it is not, because that room is out of sight.
             assert_eq!(keys("roomObjects"), ["s2", "x4", "sa", "s1", "o3", "c6", "c7", "b8", "c9"]);
             assert_eq!(keys("rooms").len(), 3);
+        }
+
+        #[test]
+        fn a_bot_is_told_which_rooms_it_owns_as_claiming_one_counts_them() {
+            let mut world = World::new(engine::policy::Policy::default());
+            world.users.insert("u1".into(), engine::world::UserState::new("u1".into(), "alice".into(), 20, 0));
+            for (seq, (room, owner)) in [("E1N1", "u1"), ("E2N1", "u2"), ("E3N1", "u1"), ("E4N1", "")].into_iter().enumerate() {
+                let (x, y) = engine::common::room_name_to_xy(room).unwrap();
+                world.meta.insert(room.into(), x, y, engine::world::RoomStatus::Normal);
+                let user = if owner.is_empty() { String::new() } else { format!(r#","user":"{owner}""#) };
+                let Val::Obj(doc) = Val::from_json(&json::parse(&format!(r#"{{"_id":"k{seq}","type":"controller"{user}}}"#)).unwrap()) else { unreachable!() };
+                let docs = vec![engine::doc::Doc::new(seq as u64 + 1, doc)];
+                world.install_room(std::sync::Arc::new(engine::world::RoomSnapshot::new(room.into(), docs)));
+            }
+            let owned = |id: &str| {
+                let data = json::parse(&build_runtime_data_json(&world, id)).unwrap();
+                data.get("user").and_then(|u| u.get("rooms")).map(|r| r.to_json_string())
+            };
+            assert_eq!(owned("u1").as_deref(), Some(r#"["E1N1","E3N1"]"#));
+            assert_eq!(owned("u3").as_deref(), Some("[]"));
         }
 
         #[test]
