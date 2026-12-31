@@ -326,6 +326,32 @@ fn filling_the_memory_restarts_only_that_bot() {
     assert_eq!(lines(&g.tick()["eve"]), ["n 1"], "new code starts at once");
 }
 
+/// A bot with much WebAssembly needs memory beside its heap, and more of it while V8 compiles.
+#[test]
+fn a_bot_has_room_beside_its_heap() {
+    let code = "module.exports.loop = () => { const all = []; try { for (let i = 0; i < 6; i++) all.push(new WebAssembly.Memory({ initial: 2048 })); } catch (e) { console.log(e.name); } console.log(all.length); };";
+    let mut g = Game::patient(&[("alice", code)]);
+    let out = g.tick().remove("alice").unwrap();
+    assert_eq!((lines(&out), out.console_error.clone()), (vec!["6"], None));
+}
+
+#[test]
+fn a_bot_sees_its_real_memory_use() {
+    let code = "const keep = []; module.exports.loop = () => {
+        const before = Game.cpu.getHeapStatistics();
+        keep.push(new Array(2e6).fill(1.5), new Uint8Array(1 << 24));
+        const after = Game.cpu.getHeapStatistics();
+        console.log(Object.keys(after).join());
+        console.log(Object.values(after).every(Number.isInteger), after.heap_size_limit / 1024 / 1024);
+        console.log(after.used_heap_size - before.used_heap_size > 1.5e7, after.externally_allocated_size - before.externally_allocated_size >= 1 << 24);
+        console.log(before.used_heap_size > 1e6, after.total_heap_size >= after.used_heap_size, after.total_available_size > 0, after.total_available_size <= after.heap_size_limit);
+    };";
+    let mut g = Game::patient(&[("alice", code)]);
+    let out = g.tick().remove("alice").unwrap();
+    let names = "total_heap_size,total_heap_size_executable,total_physical_size,total_available_size,used_heap_size,heap_size_limit,malloced_memory,peak_malloced_memory,does_zap_garbage,externally_allocated_size";
+    assert_eq!((lines(&out), out.console_error.clone()), (vec![names, "true 128", "true true", "true true true true"], None));
+}
+
 #[test]
 fn buffers_outside_the_heap_are_limited_too() {
     let code = "module.exports.loop = () => { const all = []; try { for (let i = 0; i < 64; i++) all.push(new Uint8Array(1 << 24)); } catch (e) { console.log(e.name, all.length < 10); } };";

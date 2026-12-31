@@ -65,6 +65,7 @@ A player's `runner_mode` decides. `crates/server/src/bots.rs::run` picks the run
   `crates/runtime/src/bot_process.rs::main` runs V8 with the game's own API, made from the official code by
   `tools/bundle-api.js`.
 - A tick is one message in and one out: everything the player sees as JSON, then the orders, `Memory` and console lines.
+- A bot's process may use three times its heap and a gigabyte on top of what it holds when it starts; V8 compiles WebAssembly in that.
 - A bot that loops, crashes or fills its memory costs only its own tick. After a crash it waits 10 ticks, then 20, up to
   1,280.
 - Mode `strict` is the default. `fast_js` is for trusted code that leaves the objects of JavaScript itself alone.

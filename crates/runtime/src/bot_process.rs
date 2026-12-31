@@ -190,9 +190,10 @@ pub fn main() {
     let Some(start) = read_message(&mut stdin, MESSAGE_LIMIT).ok().as_deref().and_then(read_start) else {
         return;
     };
-    // Twice the heap, because a bot may go over once to come to a halt, its buffers, and what
-    // V8 and the server's own code need.
-    util::sys::limit_own_memory(3 * start.heap_limit_bytes as u64 + (1 << 30));
+    // Twice the heap, because a bot may go over once to come to a halt, its buffers, and what V8 needs, most of
+    // all to compile large WebAssembly. What this process holds already comes on top: the allocator sets aside
+    // a gigabyte at once, which counts in full and is hardly used.
+    util::sys::limit_own_memory(util::sys::own_memory() + 3 * start.heap_limit_bytes as u64 + (1 << 30));
     // When the computer or the container runs out of memory all the same, a bot goes and not the server.
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     init_v8(1);

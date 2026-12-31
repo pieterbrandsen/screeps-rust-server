@@ -154,6 +154,13 @@ pub fn install_signal_handlers() {
     }
 }
 
+/// The memory of this process that `limit_own_memory` counts, in bytes. 0 where that is not known.
+pub fn own_memory() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kilobytes = status.lines().find_map(|line| line.strip_prefix("VmData:")?.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok());
+    kilobytes.unwrap_or(0) * 1024
+}
+
 /// Makes requests for more memory than this fail in this process. Only on Linux.
 pub fn limit_own_memory(bytes: u64) {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
