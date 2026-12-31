@@ -573,7 +573,8 @@ fn cmd_serve(args: &[String]) {
                 view,
                 active_rooms: sum.active_rooms,
             };
-            guard.broadcaster.broadcast(&report);
+            let g = &mut *guard;
+            g.broadcaster.broadcast(&report, &g.world.flags);
             channels::send(&mut guard, &report.view);
             if let Some(last) = last_tick.replace(t0) {
                 launcher_api::note_tick(&mut guard, (t0 - last).as_millis() as u64);
@@ -733,7 +734,7 @@ fn cmd_bench_sockets_1000() {
             game_time: t,
             view,
             active_rooms: vec![r0.clone()],
-        });
+        }, &world.flags);
     }
     let elapsed = t0.elapsed();
     let ms_per_tick = elapsed.as_secs_f64() * 1000.0 / ticks as f64;

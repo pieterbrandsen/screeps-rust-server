@@ -166,6 +166,11 @@ impl PlayerFlags {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// A player's flags in one room as the client reads them: the `data` of the official `rooms.flags` record.
+    pub fn data(&self, user: &str, room: &str) -> String {
+        joined(self.of(user, room))
+    }
+
     /// Reads one official `rooms.flags` record: `name~color~secondary~x~y|...`.
     pub fn import(&mut self, user: &str, room: &str, data: &str) {
         for entry in data.split('|') {
@@ -222,12 +227,13 @@ impl PlayerFlags {
     }
 }
 
+fn joined(flags: &[Flag]) -> String {
+    let all = flags.iter().map(|f| format!("{}~{}~{}~{}~{}", f.name, f.color, f.secondary_color, f.x, f.y));
+    all.collect::<Vec<_>>().join("|")
+}
+
 fn write_record(user: &str, room: &str, flags: &[Flag], out: &mut String) {
-    let data = flags
-        .iter()
-        .map(|f| format!("{}~{}~{}~{}~{}", f.name, f.color, f.secondary_color, f.x, f.y))
-        .collect::<Vec<_>>()
-        .join("|");
+    let data = joined(flags);
     out.push_str(r#"{"user":"#);
     json::write_json_string(out, user);
     out.push_str(r#","room":"#);

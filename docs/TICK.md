@@ -117,7 +117,7 @@ A full piece of history goes to the history thread, which writes, compresses and
 ## P7: send and wait
 
 Still in the lock, `serve` sends console lines, CPU use and room changes to whoever watches
-(`crates/backend/src/broadcaster.rs::broadcast`). Then it lets go of the lock and sleeps until the tick rate is reached.
+(`crates/backend/src/broadcaster.rs::broadcast`). A player's own flags go along with the room, also when only they changed. Then it lets go of the lock and sleeps until the tick rate is reached.
 
 ## Where the time goes
 
