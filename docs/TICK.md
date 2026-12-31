@@ -67,9 +67,17 @@ text is made once for all (`crates/runtime/src/v8_host.rs::MarketText`) and sent
 it has. A bot that starts afresh, or whose last tick failed, is sent all of it. The official code hands out copies only, so
 what a bot does to an order is gone in the next tick. Its own orders and its transactions go along every tick.
 
-`Game` is made anew each tick by the official code, which `tools/bundle-api.js` changes in three places where a bot cannot
-notice it: the lists of what stands on each tile are emptied and used again, the list of all rooms is parsed once, and a
-module finds the others it asks for only once.
+`Game` is made anew each tick by the official code, which `tools/bundle-api.js` changes where a bot cannot notice it:
+
+- Each object is written only into the lists that most bots need. What stands in a room or on a tile, all objects by room and
+  the player's own objects are listed at the first question about them. Whoever never looks around pays nothing for it. The
+  first look counts as the bot's own time, where making `Game` is not billed.
+- The lists of what stands on each tile are emptied and used again.
+- `RoomPosition` works out the number of a room once.
+- The list of all rooms is parsed once, and a module finds the others it asks for only once.
+
+A getter such as `creep.my` keeps its answer on the object as `_my`, where a bot can see it. So `Game` asks the same getters in
+the same order as the official code does.
 
 **A Rust bot** implements `crates/runtime/src/lib.rs::NativeBot`. It reads the world in place through
 `crates/runtime/src/lib.rs::BotView` and hands back orders: no text, no process, no `Game`. Such a bot is compiled into the
@@ -160,6 +168,11 @@ ticks took 237 ms (218 to 251) at the same moment, and the server itself 51 ms (
 ticks on performance cores, on a busy computer), with 79 ms of CPU. The id of the heaviest bot sorts last there. When the
 bots started in the order of their ids, the same ticks took 27 ms (26 to 28) with the same CPU. With an id for that bot that
 sorts first, both orders were equally fast.
+
+**Eight JavaScript bots on four workers in `serve`, a saved game at tick 317,000:** to build `Game` takes 6.1 ms a tick for all
+bots together (5.7 to 6.7 in four runs of 400 ticks on performance cores, on a busy computer). With every object written into
+all lists of the official code at once, it took 8.4 ms (8.1 to 8.7) in turns with those runs. All CPU of such a tick is about
+120 ms, 73 of it the bots' own code, and there the difference is lost in the noise.
 
 **One Rust bot, everything that `serve` keeps** (`multiroom_bench served`, two creeps a room):
 
