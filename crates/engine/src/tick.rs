@@ -466,7 +466,7 @@ impl TickEngine {
         let t_p4 = util::sys::thread_cpu_time_ns();
         for (owner, amt) in hot_gcl_deltas {
             if let Some(u) = world.users.get_mut(&owner) {
-                u.gcl += amt;
+                u.earn_control(amt);
             }
         }
         let mut crashed_rooms = Vec::new();
@@ -478,12 +478,12 @@ impl TickEngine {
             }
             for (owner, amt) in effects.gcl {
                 if let Some(u) = world.users.get_mut(&owner) {
-                    u.gcl += amt;
+                    u.earn_control(amt);
                 }
             }
             for (owner, amt) in effects.power {
                 if let Some(u) = world.users.get_mut(&owner) {
-                    u.power += amt;
+                    u.earn_power(amt);
                 }
             }
             if res.unchanged {

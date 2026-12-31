@@ -273,6 +273,8 @@ fn differences(scenario: &Json, fast: bool, hot_ticks: &mut usize) -> Vec<String
     let mut engine = TickEngine::new(1, None);
     engine.publish_view = !fast;
     engine.processor_hooks.fixed_dice = Some(0.5);
+    let totals = |world: &World| -> Vec<(String, f64, f64)> { world.users.values().map(|u| (u.id.clone(), u.gcl, u.power)).collect() };
+    let at_start = totals(&world);
     let repeat = scenario.get("repeat").and_then(|v| v.as_f64()).unwrap_or(1.0) as usize;
     let mut out = Vec::new();
     for (i, expected) in list(scenario, "expected").iter().enumerate() {
@@ -306,6 +308,12 @@ fn differences(scenario: &Json, fast: bool, hot_ticks: &mut usize) -> Vec<String
                     let (ours, official) = (ours.to_json_string(), official.to_json_string());
                     found.push(format!("events of {}: ours {ours}\n      official {official}", room.name));
                 }
+            }
+        }
+        for (id, gcl, power) in &at_start {
+            let u = &world.users[id];
+            if (u.score.control, u.score.power) != (u.gcl - gcl, u.power - power) {
+                found.push(format!("the score of {id} is {:?}, but the totals grew from {gcl} and {power} to {} and {}", u.score, u.gcl, u.power));
             }
         }
         let users = world.users.values().map(|u| {

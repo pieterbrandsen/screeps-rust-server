@@ -37,6 +37,7 @@ mod channels;
 mod client_api;
 mod history_api;
 mod lane_rules;
+mod leaderboard;
 mod launcher_api;
 mod player_api;
 mod shared;
@@ -552,6 +553,7 @@ fn cmd_serve(args: &[String]) {
             guard.run_ticks = guard.run_ticks.saturating_sub(1);
             let g = &mut *guard;
             lane_rules::before_tick(&g.rules, &mut g.world);
+            leaderboard::follow_calendar(&mut g.world);
             let news = Mutex::new(Vec::new());
             // Copying the list of rooms on every tick is only worth it when a client follows along.
             engine.publish_view = guard.broadcaster.has_subscribers();

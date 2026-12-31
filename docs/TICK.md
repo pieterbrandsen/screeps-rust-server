@@ -22,7 +22,8 @@ result does not depend on which worker was first: the same seed and the same bot
 
 Before the tick, `serve` lets waiting requests go first (`crates/server/src/shared.rs::lock_for_tick`), for at most 5 ms.
 A paused game does not get to the tick, unless the console asked for a number of ticks with `system.runTicks`. The rules of
-the lane then set each player's CPU (`crates/server/src/lane_rules.rs::before_tick`).
+the lane then set each player's CPU (`crates/server/src/lane_rules.rs::before_tick`), and a new month on the real calendar puts the scores of the last one away
+(`crates/server/src/leaderboard.rs::follow_calendar`).
 
 `crates/engine/src/tick.rs::step` starts the room history afresh when somebody moved the clock, and adds what changed between
 two ticks from outside, such as a flag or an object that the console wrote, to the history of this tick. A piece of history
@@ -105,6 +106,8 @@ rooms replace the old ones (`crates/engine/src/world.rs::install_room`), which a
 `DocFacts`, and the changes go into the room history
 (`crates/engine/src/tick.rs::record_history`). As on the official server, a new
 object goes into the history of the next tick, except a pile, and what dies on its own turn leaves it then too.
+What players earned by upgrading controllers and processing power is added to their totals and to their score of the month
+(`crates/engine/src/world.rs::earn_control`, `crates/engine/src/world.rs::earn_power`).
 
 ## P5: global
 
