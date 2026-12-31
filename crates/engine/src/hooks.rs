@@ -1,9 +1,13 @@
 //! Frozen extension hooks for processor and engine lifecycle events.
 
-use crate::doc::{Atom, DocRef, Obj, Val};
+use crate::doc::{parse_array_index, DocRef, Obj, Val};
+use crate::live::seen_truthy;
 use crate::world::World;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use util::hash::FxHashMap;
+use util::json::write_json_string;
 
 /// Hook callbacks fired inside P3 room processing.
 #[derive(Default)]
@@ -37,7 +41,7 @@ impl HistoryChunk {
     /// ticks what differs from the tick before.
     pub fn to_json(&self) -> String {
         let mut order: Vec<&str> = self.start.iter().filter_map(|d| d.id()).collect();
-        let mut now: HashMap<&str, &DocRef> = self.start.iter().filter_map(|d| Some((d.id()?, d))).collect();
+        let mut now: FxHashMap<&str, &DocRef> = self.start.iter().filter_map(|d| Some((d.id()?, d))).collect();
         let (early, late) = self.ticks.split_at(self.ticks.partition_point(|(tick, _)| *tick <= self.first));
         for (id, doc) in early.iter().flat_map(|(_, changes)| changes) {
             match doc {
@@ -55,10 +59,13 @@ impl HistoryChunk {
             r#"{{"timestamp":{},"room":"{}","base":{},"ticks":{{"{}":{{"#,
             self.timestamp_ms, self.room, self.base, self.first
         );
-        let entry = |out: &mut String, id: &str, value: &str| {
+        let name = |out: &mut String, id: &str| {
             out.push_str(if out.ends_with('{') { "\"" } else { ",\"" });
             out.push_str(id);
             out.push_str("\":");
+        };
+        let entry = |out: &mut String, id: &str, value: &str| {
+            name(out, id);
             out.push_str(value);
         };
         for id in order {
@@ -69,7 +76,7 @@ impl HistoryChunk {
         out.push('}');
         for (tick, changes) in late {
             out.push_str(&format!(r#","{tick}":{{"#));
-            let last: HashMap<&str, usize> = changes.iter().enumerate().map(|(i, (id, _))| (id.as_str(), i)).collect();
+            let last: FxHashMap<&str, usize> = changes.iter().enumerate().map(|(i, (id, _))| (id.as_str(), i)).collect();
             for (i, (id, doc)) in changes.iter().enumerate() {
                 if last[id.as_str()] != i {
                     continue;
@@ -85,7 +92,8 @@ impl HistoryChunk {
                     Some(before) => {
                         let diff = diff(&before.obj, &doc.obj);
                         if !diff.is_empty() {
-                            entry(&mut out, id, &diff.to_json_string());
+                            name(&mut out, id);
+                            diff.write_json(&mut out);
                         }
                     }
                 }
@@ -97,9 +105,55 @@ impl HistoryChunk {
     }
 }
 
+/// One change: the new value, or for an object or a list what changed inside it.
+enum Change<'a> {
+    Gone,
+    To(&'a Val),
+    Inside(Diff<'a>),
+}
+
+/// What changed in an object, by name, in the order in which JavaScript goes through names.
+#[derive(Default)]
+struct Diff<'a>(Vec<(Cow<'a, str>, Change<'a>)>);
+
+impl<'a> Diff<'a> {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Adds a name that is not there yet.
+    fn add(&mut self, key: Cow<'a, str>, change: Change<'a>) {
+        let index = parse_array_index(&key);
+        let is_after = |(other, _): &(Cow<str>, Change)| parse_array_index(other).is_none_or(|other| Some(other) > index);
+        let at = index.and_then(|_| self.0.iter().position(is_after)).unwrap_or(self.0.len());
+        self.0.insert(at, (key, change));
+    }
+
+    fn write_json(&self, out: &mut String) {
+        out.push('{');
+        let mut is_first = true;
+        for (key, change) in &self.0 {
+            if matches!(change, Change::To(Val::Undef)) {
+                continue;
+            }
+            if !std::mem::take(&mut is_first) {
+                out.push(',');
+            }
+            write_json_string(out, key);
+            out.push(':');
+            match change {
+                Change::Gone => out.push_str("null"),
+                Change::To(v) => v.write_json(out),
+                Change::Inside(diff) => diff.write_json(out),
+            }
+        }
+        out.push('}');
+    }
+}
+
 /// What a reader has to change in `old` to get `new` (`@screeps/common` `getDiff`). The official game
 /// leaves out a removed key of an inner object, which its readers then keep; here it becomes null.
-fn diff(old: &Obj, new: &Obj) -> Obj {
+fn diff<'a>(old: &'a Obj, new: &'a Obj) -> Diff<'a> {
     fn js_type(v: &Val) -> u8 {
         match v {
             Val::Undef => 0,
@@ -109,59 +163,73 @@ fn diff(old: &Obj, new: &Obj) -> Obj {
             Val::Str(_) => 4,
         }
     }
-    fn is_truthy(v: &Val) -> bool {
+    /// The value at a place in a list or under a name in an object.
+    fn inner<'v>(v: &'v Val, key: &str) -> Option<&'v Val> {
         match v {
-            Val::Undef | Val::Null => false,
-            Val::Bool(b) => *b,
-            Val::Num(n) => *n != 0.0 && !n.is_nan(),
-            Val::Str(s) => !s.is_empty(),
-            Val::Arr(_) | Val::Obj(_) => true,
+            Val::Obj(o) => o.get(key),
+            Val::Arr(all) => parse_array_index(key).and_then(|i| all.get(i as usize)),
+            _ => None,
         }
     }
-    fn inner(v: &Val) -> Vec<(Atom, &Val)> {
+    fn names(v: &Val) -> Vec<(Cow<'_, str>, &Val)> {
         match v {
-            Val::Obj(o) => o.entries.iter().map(|(k, v)| (k.clone(), v)).collect(),
-            Val::Arr(a) => a.iter().enumerate().map(|(i, v)| (Atom::new(&i.to_string()), v)).collect(),
+            Val::Obj(o) => o.entries.iter().map(|(k, v)| (Cow::Borrowed(k.as_str()), v)).collect(),
+            Val::Arr(all) => all.iter().enumerate().map(|(i, v)| (Cow::Owned(i.to_string()), v)).collect(),
             _ => Vec::new(),
         }
     }
-    let known = |o: &'_ Obj, key: &Atom| o.get(key.as_str()).filter(|v| !v.is_undef()).cloned();
-    let mut out = Obj::new();
+    fn inside<'a>(a: &'a Val, b: &'a Val) -> Diff<'a> {
+        let mut changed = Diff::default();
+        // By far the most lists are bodies, of which at most the hits of a few parts changed.
+        if let (Val::Arr(was), Val::Arr(is)) = (a, b) {
+            for i in 0..was.len().max(is.len()) {
+                match (was.get(i), is.get(i)) {
+                    (Some(a), Some(b)) if a == b => {}
+                    (_, Some(b)) => changed.0.push((Cow::Owned(i.to_string()), Change::To(b))),
+                    (_, None) => changed.0.push((Cow::Owned(i.to_string()), Change::Gone)),
+                }
+            }
+            return changed;
+        }
+        for (k, v) in names(a) {
+            match inner(b, &k) {
+                Some(same) if same == v => {}
+                Some(now) => changed.add(k, Change::To(now)),
+                None => changed.add(k, Change::Gone),
+            }
+        }
+        for (k, v) in names(b) {
+            if inner(a, &k).is_none() {
+                changed.add(k, Change::To(v));
+            }
+        }
+        changed
+    }
+    let known = |o: &'a Obj, key: &str| o.get(key).filter(|v| !v.is_undef());
+    let mut out = Diff::default();
     for (key, a) in &old.entries {
         if a.is_undef() {
             continue;
         }
-        let Some(b) = known(new, key) else {
-            out.set(key.clone(), Val::Null);
+        let name = Cow::Borrowed(key.as_str());
+        let Some(b) = known(new, key.as_str()) else {
+            out.add(name, Change::Gone);
             continue;
         };
-        if js_type(a) != js_type(&b) || is_truthy(a) && !is_truthy(&b) {
-            out.set(key.clone(), b);
+        if js_type(a) != js_type(b) || seen_truthy(a.seen()) && !seen_truthy(b.seen()) {
+            out.add(name, Change::To(b));
         } else if matches!(a, Val::Obj(_) | Val::Arr(_)) {
-            let (was, is) = (inner(a), inner(&b));
-            let mut changed = Obj::new();
-            for (k, v) in &was {
-                match is.iter().find(|(other, _)| other.as_str() == k.as_str()) {
-                    Some((_, same)) if same == v => {}
-                    Some((_, now)) => changed.set(k.clone(), (*now).clone()),
-                    None => changed.set(k.clone(), Val::Null),
-                }
-            }
-            for (k, v) in &is {
-                if !was.iter().any(|(other, _)| other.as_str() == k.as_str()) {
-                    changed.set(k.clone(), (*v).clone());
-                }
-            }
+            let changed = inside(a, b);
             if !changed.is_empty() {
-                out.set(key.clone(), Val::Obj(changed));
+                out.add(name, Change::Inside(changed));
             }
-        } else if *a != b {
-            out.set(key.clone(), b);
+        } else if *a != *b {
+            out.add(name, Change::To(b));
         }
     }
     for (key, b) in &new.entries {
-        if !b.is_undef() && known(old, key).is_none() {
-            out.set(key.clone(), b.clone());
+        if !b.is_undef() && known(old, key.as_str()).is_none() {
+            out.add(Cow::Borrowed(key.as_str()), Change::To(b));
         }
     }
     out
@@ -208,6 +276,22 @@ mod tests {
         Doc::new(1, o)
     }
 
+    fn text(before: &DocRef, after: &DocRef) -> String {
+        let mut out = String::new();
+        diff(&before.obj, &after.obj).write_json(&mut out);
+        out
+    }
+
+    #[test]
+    fn a_difference_keeps_the_order_of_javascript() {
+        let before = doc(r#"{"b":1,"7":1,"o":{"z":1,"9":1},"list":[1,2,3],"to":[1],"was":0,"same":[{"a":1}]}"#);
+        let after = doc(r#"{"3":2,"b":2,"o":{"10":1,"9":2,"y":1},"list":[1,5],"to":{"0":1,"x":2},"was":null,"same":[{"a":1}]}"#);
+        assert_eq!(
+            text(&before, &after),
+            r#"{"3":2,"7":null,"b":2,"o":{"9":2,"10":1,"z":null,"y":1},"list":{"1":5,"2":null},"to":{"x":2},"was":null}"#
+        );
+    }
+
     /// The answers of the official `getDiff` for the same objects, but for `gone`.
     #[test]
     fn a_later_tick_holds_only_what_differs() {
@@ -218,7 +302,7 @@ mod tests {
             r#"{"_id":"a","x":0,"y":2,"log":{"move":{"x":1},"say":null},"body":[{"hits":100},{"hits":40}],"store":{"energy":9,"O":2},"none":{"b":1},"same":{"a":1},"new":true}"#,
         );
         assert_eq!(
-            diff(&before.obj, &after.obj).to_json_string(),
+            text(&before, &after),
             r#"{"x":0,"left":null,"log":{"move":{"x":1},"say":null},"body":{"1":{"hits":40}},"store":{"energy":9,"gone":null,"O":2},"none":{"b":1},"new":true}"#
         );
     }

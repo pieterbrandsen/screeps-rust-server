@@ -8,11 +8,11 @@ use crate::atom;
 use crate::constants::construction_cost;
 use crate::doc::{Atom, Doc, DocRef, Obj, Val};
 use crate::hooks::ProcessorHooks;
-use crate::live::{truthy, Node, RoomObjects, V};
+use crate::live::{is_shown, Node, RoomObjects, Seen, V};
 use crate::processor::room_orders::{process_room_orders, PlayerOrders};
 use crate::processor::creeps::Orders;
 use crate::processor::npc::{self, Sides, Wishes};
-use crate::processor::scope::{is, is_any, num, put, stored, text, Around, Effects, Scope, Thing, INVADER, KEEPER};
+use crate::processor::scope::{has_set, is, is_any, kind_of, num, put, stored, Around, Effects, Scope, Thing, INVADER, KEEPER};
 use crate::processor::{creeps, power_creeps, spawns, stronghold, structures, upkeep, RoomCrash, RoomOutcome};
 use crate::world::{RoomSnapshot, RoomTerrain};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -113,24 +113,23 @@ fn process(
     let mut nuke_lands = false;
     let (mut keepers, mut invaders, mut core) = (Vec::new(), Vec::new(), None);
     for (_, o) in s.objects.iter() {
-        if truthy(&o.get("actionLog")) {
+        if has_set(o, "actionLog") {
             o.set(atom!("actionLog"), V::Null);
         }
-        if is(o, "creep") {
-            put(o, atom!("_ticksToLive"), num(o, "ageTime") - game_time as f64);
-            match o.get("user").as_str() {
-                Some(KEEPER) => keepers.push(o.clone()),
-                Some(INVADER) if !truthy(&o.get("strongholdId")) => invaders.push(o.clone()),
-                _ => {}
+        match kind_of(o).as_str() {
+            "creep" => {
+                put(o, atom!("_ticksToLive"), num(o, "ageTime") - game_time as f64);
+                if o.look("user", |v| v == Seen::Str(KEEPER)) {
+                    keepers.push(o.clone());
+                } else if o.look("user", |v| v == Seen::Str(INVADER)) && !has_set(o, "strongholdId") {
+                    invaders.push(o.clone());
+                }
             }
+            "invaderCore" if has_set(o, "user") => core = Some(o.clone()),
+            "observer" if has_set(o, "observeRoom") => o.set(atom!("observeRoom"), V::Null),
+            "nuke" => nuke_lands |= num(o, "landTime") == game_time as f64 + 1.0,
+            _ => {}
         }
-        if is(o, "invaderCore") && truthy(&o.get("user")) {
-            core = Some(o.clone());
-        }
-        if is(o, "observer") && truthy(&o.get("observeRoom")) {
-            o.set(atom!("observeRoom"), V::Null);
-        }
-        nuke_lands |= is(o, "nuke") && num(o, "landTime") == game_time as f64 + 1.0;
     }
 
     let mut wishes = Wishes::default();
@@ -168,7 +167,7 @@ fn process(
     s.energy_available = s
         .objects
         .iter()
-        .filter(|(_, o)| is_any(o, &["spawn", "extension"]) && !truthy(&o.get("off")))
+        .filter(|(_, o)| is_any(o, &["spawn", "extension"]) && !has_set(o, "off"))
         .map(|(_, o)| stored(o, "energy"))
         .sum();
     let had_a_turn = s.objects.keys_snapshot();
@@ -196,7 +195,7 @@ fn carry_out(s: &mut Scope, o: &Thing, given: &Orders) {
         structures::structure_orders(s, o, given);
     }
     if let Some(order) = given.get("notifyWhenAttacked") {
-        if is_any(o, &["creep", "powerCreep"]) || construction_cost(&text(o, "type")).is_some() {
+        if is_any(o, &["creep", "powerCreep"]) || construction_cost(kind_of(o).as_str()).is_some() {
             let wants = order.get("enabled").and_then(Val::as_bool).unwrap_or(false);
             o.set(atom!("notifyWhenAttacked"), V::Bool(wants));
         }
@@ -212,11 +211,6 @@ fn is_wiped(was: &Obj, now: &Obj) -> bool {
     was.len() == now.len() && was.iter().zip(now.iter()).all(is_same)
 }
 
-fn has_actions(o: &Obj) -> bool {
-    let actions = o.get("actionLog").and_then(Val::as_obj);
-    actions.is_some_and(|all| all.entries.iter().any(|(_, action)| !action.is_null()))
-}
-
 /// Compares every object with what it was. Untouched objects keep their document.
 fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
     let mut res = untouched(prev, None);
@@ -227,14 +221,14 @@ fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
             res.outcome.removed_ids.push(id.to_string());
             continue;
         };
-        let now = match node.untouched_doc() {
-            Some(_) => None,
-            None => Some(visible(&node)).filter(|now| *now != doc.obj),
-        };
+        let is_still = node.is_untouched() || node.is_still(&doc.obj);
+        let now = if is_still { None } else { Some(visible(&node)).filter(|now| *now != doc.obj) };
         match now {
             Some(now) => {
                 res.is_quiet &= is_wiped(&doc.obj, &now);
                 let new_doc = Doc::new(doc.seq, now);
+                // Read here, where rooms are worked out side by side, and not when they are put back.
+                new_doc.facts();
                 res.outcome.updated_docs.push(new_doc.clone());
                 res.surviving_docs.push(new_doc);
             }
@@ -249,7 +243,7 @@ fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
     res.is_pvp = s.is_pvp;
     res.event_log = (!s.events.is_empty()).then(|| format!("[{}]", s.events).into());
     // What happened is told for one tick, so the room may not rest before that is wiped.
-    let is_told = res.event_log.is_some() || res.surviving_docs.iter().any(|doc| has_actions(&doc.obj));
+    let is_told = res.event_log.is_some() || res.surviving_docs.iter().any(|doc| doc.facts().has_actions);
     res.is_quiet &= !is_told && res.outcome.removed_ids.is_empty() && res.pending_inserts.is_empty();
     res.unchanged = !is_told
         && prev.event_log.is_none()
@@ -260,8 +254,7 @@ fn result(prev: &RoomSnapshot, s: &Scope) -> P3RoomResult {
 /// The object without what only this tick needed: names that start with `_`, and unset values.
 fn visible(node: &Node) -> Obj {
     fn clean(obj: &mut Obj, is_top: bool) {
-        let is_kept = |k: &Atom| !k.as_str().starts_with('_') || is_top && k.as_str() == "_id";
-        obj.entries.retain(|(k, v)| is_kept(k) && !v.is_undef());
+        obj.entries.retain(|(k, v)| is_shown(k, is_top) && !v.is_undef());
         for (_, v) in &mut obj.entries {
             clean_value(v);
         }

@@ -4,14 +4,14 @@
 use crate::atom;
 use crate::constants::*;
 use crate::doc::Atom;
-use crate::live::{truthy, V};
+use crate::live::{truthy, Seen, V};
 use crate::processor::rules;
 use crate::processor::scope::*;
 use crate::processor::source::{room_capacity, SourceState};
 use crate::processor::structures::road_ground;
 
 pub fn tick_object(s: &mut Scope, o: &Thing) {
-    match text(o, "type").as_str() {
+    match kind_of(o).as_str() {
         "creep" => super::creeps::tick_creep(s, o),
         "powerCreep" => super::power_creeps::tick_power_creep(s, o),
         "spawn" => super::spawns::tick_spawn(s, o),
@@ -145,6 +145,9 @@ fn tick_mineral(s: &mut Scope, mineral: &Thing) {
 fn tick_extension(s: &mut Scope, extension: &Thing) {
     if s.controller.is_some() {
         let capacity = extension_energy_capacity(s.level());
+        if extension.look_inside("storeCapacityResource", "energy", |v| v == Seen::Num(capacity)) {
+            return;
+        }
         let per_resource = child(extension, "storeCapacityResource");
         if num(&per_resource, "energy") != capacity {
             put(&per_resource, atom!("energy"), capacity);
@@ -185,7 +188,7 @@ fn tick_rampart(s: &mut Scope, rampart: &Thing) {
         }
         return;
     }
-    if s.controller.is_some() && owner_of(rampart).as_deref() != Some(INVADER) {
+    if s.controller.is_some() && rampart.look("user", |v| v != Seen::Str(INVADER)) {
         let max = if s.owns_room(rampart) { rampart_hits_max(s.level()) } else { 0.0 };
         if num(rampart, "hitsMax") != max || !rampart.has("hitsMax") {
             put(rampart, atom!("hitsMax"), max);
@@ -197,7 +200,7 @@ fn tick_rampart(s: &mut Scope, rampart: &Thing) {
 }
 
 fn tick_wall(s: &mut Scope, wall: &Thing) {
-    if s.controller.is_some() && !truthy(&wall.get("newbieWall")) {
+    if s.controller.is_some() && !has_set(wall, "newbieWall") {
         let max = if controller_structures("constructedWall", s.level()) > 0 { WALL_HITS_MAX } else { 0.0 };
         if num(wall, "hitsMax") != max || !wall.has("hitsMax") {
             put(wall, atom!("hitsMax"), max);

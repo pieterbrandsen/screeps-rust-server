@@ -59,6 +59,79 @@ pub struct Node {
     props: RefCell<Props>,
 }
 
+/// A value that is read where it lies, without a copy.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Seen<'a> {
+    Undef,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(&'a str),
+    /// An object or a list.
+    Nested,
+}
+
+/// `to_number` of what is seen, or nothing when it is an object or a list.
+pub fn seen_number(v: Seen) -> Option<f64> {
+    match v {
+        Seen::Undef => Some(f64::NAN),
+        Seen::Null => Some(0.0),
+        Seen::Bool(b) => Some(b as u8 as f64),
+        Seen::Num(n) => Some(n),
+        Seen::Str(s) => Some(to_number(&V::str(s))),
+        Seen::Nested => None,
+    }
+}
+
+/// `truthy` of what is seen.
+pub fn seen_truthy(v: Seen) -> bool {
+    match v {
+        Seen::Undef | Seen::Null => false,
+        Seen::Bool(b) => b,
+        Seen::Num(n) => n != 0.0 && !n.is_nan(),
+        Seen::Str(s) => !s.is_empty(),
+        Seen::Nested => true,
+    }
+}
+
+impl Val {
+    pub fn seen(&self) -> Seen<'_> {
+        match self {
+            Val::Undef => Seen::Undef,
+            Val::Null => Seen::Null,
+            Val::Bool(b) => Seen::Bool(*b),
+            Val::Num(n) => Seen::Num(*n),
+            Val::Str(s) => Seen::Str(s),
+            Val::Arr(_) | Val::Obj(_) => Seen::Nested,
+        }
+    }
+}
+
+/// An object in a list, still in its document or already live.
+#[derive(Clone, Copy)]
+pub enum Item<'a> {
+    Doc(&'a Obj),
+    Live(&'a Node),
+}
+
+impl Item<'_> {
+    pub fn look<R>(&self, key: &str, take: impl FnOnce(Seen) -> R) -> R {
+        match self {
+            Item::Doc(o) => take(o.get(key).map_or(Seen::Undef, Val::seen)),
+            Item::Live(o) => o.look(key, take),
+        }
+    }
+
+    pub fn is(&self, key: &str, text: &str) -> bool {
+        self.look(key, |v| v == Seen::Str(text))
+    }
+
+    /// The number under `key`, and 0 for what is none.
+    pub fn num(&self, key: &str) -> f64 {
+        self.look(key, seen_number).filter(|n| !n.is_nan()).unwrap_or(0.0)
+    }
+}
+
 impl Node {
     pub fn empty() -> Rc<Self> {
         Rc::new(Self {
@@ -91,12 +164,119 @@ impl Node {
         node
     }
 
-    /// Reads the backing `DocRef` if this node is backed directly by one and untouched.
-    pub fn untouched_doc(&self) -> Option<DocRef> {
-        match &*self.props.borrow() {
-            Props::Doc { base, overlay } if overlay.is_empty() => Some(base.clone()),
-            _ => None,
+    /// Whether nothing in this object of a document was changed, or read as an object of its own.
+    pub fn is_untouched(&self) -> bool {
+        matches!(&*self.props.borrow(), Props::Doc { overlay, .. } if overlay.is_empty())
+    }
+
+    /// What is under `key`, for `take` to read in place. Unlike `get` it copies nothing, and an object
+    /// that is still in the document stays there.
+    pub fn look<R>(&self, key: &str, take: impl FnOnce(Seen) -> R) -> R {
+        let p = self.props.borrow();
+        let (base, overlay) = match &*p {
+            Props::Owned(entries) => {
+                return take(entries.iter().find(|(k, _)| k.as_str() == key).map_or(Seen::Undef, |(_, v)| v.seen()));
+            }
+            Props::Doc { base, overlay } => (Some(&base.obj), overlay),
+            Props::Sub { base, path, overlay } => (follow_obj_path(&base.obj, path), overlay),
+        };
+        if let Some((_, changed)) = overlay.iter().find(|(k, _)| k.as_str() == key) {
+            return take(changed.as_ref().map_or(Seen::Undef, V::seen));
         }
+        take(base.and_then(|o| o.get(key)).map_or(Seen::Undef, Val::seen))
+    }
+
+    /// `look` at `inner` of the object under `key`. Nothing is there when `key` holds no object.
+    pub fn look_inside<R>(&self, key: &str, inner: &str, take: impl FnOnce(Seen) -> R) -> R {
+        let p = self.props.borrow();
+        let (base, overlay) = match &*p {
+            Props::Owned(entries) => {
+                return match entries.iter().find(|(k, _)| k.as_str() == key) {
+                    Some((_, V::Obj(o))) => o.look(inner, take),
+                    _ => take(Seen::Undef),
+                };
+            }
+            Props::Doc { base, overlay } => (Some(&base.obj), overlay),
+            Props::Sub { base, path, overlay } => (follow_obj_path(&base.obj, path), overlay),
+        };
+        if let Some((_, changed)) = overlay.iter().find(|(k, _)| k.as_str() == key) {
+            return match changed {
+                Some(V::Obj(o)) => o.look(inner, take),
+                _ => take(Seen::Undef),
+            };
+        }
+        match base.and_then(|o| o.get(key)) {
+            Some(Val::Obj(o)) => take(o.get(inner).map_or(Seen::Undef, Val::seen)),
+            _ => take(Seen::Undef),
+        }
+    }
+
+    /// The objects in the list under `key`, for `take` to read in place.
+    pub fn look_at_list<R>(&self, key: &str, take: impl FnOnce(&mut dyn DoubleEndedIterator<Item = Item>) -> R) -> R {
+        let of_doc = |v: Option<&Val>, take: &mut dyn FnMut(&mut dyn DoubleEndedIterator<Item = Item>)| match v {
+            Some(Val::Arr(all)) => take(&mut all.iter().filter_map(Val::as_obj).map(Item::Doc)),
+            _ => take(&mut std::iter::empty()),
+        };
+        let of_live = |v: Option<&V>, take: &mut dyn FnMut(&mut dyn DoubleEndedIterator<Item = Item>)| match v {
+            Some(V::Arr(all)) => take(&mut all.borrow().iter().filter_map(V::as_obj).map(|o| Item::Live(o))),
+            _ => take(&mut std::iter::empty()),
+        };
+        let mut take = Some(take);
+        let mut found = None;
+        let mut once = |items: &mut dyn DoubleEndedIterator<Item = Item>| found = take.take().map(|take| take(items));
+        let p = self.props.borrow();
+        let (base, overlay) = match &*p {
+            Props::Owned(entries) => {
+                of_live(entries.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| v), &mut once);
+                return found.unwrap();
+            }
+            Props::Doc { base, overlay } => (Some(&base.obj), overlay),
+            Props::Sub { base, path, overlay } => (follow_obj_path(&base.obj, path), overlay),
+        };
+        match overlay.iter().find(|(k, _)| k.as_str() == key) {
+            Some((_, changed)) => of_live(changed.as_ref(), &mut once),
+            None => of_doc(base.and_then(|o| o.get(key)), &mut once),
+        }
+        found.unwrap()
+    }
+
+    /// Whether the object is still `was`, without a name that only the tick uses. It may say no for one
+    /// that is the same after all, never yes for one that differs.
+    pub fn is_still(&self, was: &Obj) -> bool {
+        self.is_like(was, true)
+    }
+
+    fn is_like(&self, was: &Obj, is_top: bool) -> bool {
+        let p = self.props.borrow();
+        let (base, overlay) = match &*p {
+            Props::Owned(entries) => {
+                let mut rest = was.entries.iter();
+                let shown = entries.iter().filter(|(k, v)| is_shown(k, is_top) && !matches!(v, V::Undef));
+                let is_same = |(k, v): &(Atom, V)| rest.next().is_some_and(|(wk, wv)| k.ptr_eq(wk) && v.is_like(wv));
+                return shown.map(is_same).all(|is| is) && rest.next().is_none();
+            }
+            Props::Doc { base, overlay } => (&base.obj, overlay),
+            Props::Sub { base, path, overlay } => match follow_obj_path(&base.obj, path) {
+                Some(o) => (o, overlay),
+                None => return false,
+            },
+        };
+        if !std::ptr::eq(base, was) {
+            return false;
+        }
+        let stays = base.entries.iter().all(|(k, v)| {
+            is_shown(k, is_top)
+                && match overlay.iter().find(|(ok, _)| ok.ptr_eq(k)) {
+                    None => !v.is_undef() && !has_hidden(v),
+                    Some((_, changed)) => changed.as_ref().is_some_and(|now| now.is_like(v)),
+                }
+        });
+        stays
+            && overlay.iter().all(|(k, v)| {
+                !is_shown(k, is_top)
+                    || matches!(v, None | Some(V::Undef))
+                    || base.entries.iter().any(|(bk, _)| bk.ptr_eq(k))
+            })
     }
 
     /// Returns own property keys in JS order (array indices ascending, then insertion order).
@@ -276,6 +456,20 @@ impl Node {
     }
 }
 
+/// Whether a name outlives the tick. Those that start with `_` do not, but for the id of an object.
+pub fn is_shown(key: &Atom, is_top: bool) -> bool {
+    !key.as_str().starts_with('_') || is_top && key.as_str() == "_id"
+}
+
+/// Whether something inside does not outlive the tick.
+fn has_hidden(v: &Val) -> bool {
+    match v {
+        Val::Obj(o) => o.entries.iter().any(|(k, v)| !is_shown(k, false) || v.is_undef() || has_hidden(v)),
+        Val::Arr(all) => all.iter().any(has_hidden),
+        _ => false,
+    }
+}
+
 /// Reads `key` of the document's object at `path`. A nested value goes into `overlay`, so that the
 /// next read gives the same one.
 fn read_through(
@@ -341,6 +535,33 @@ impl V {
 
     pub fn empty_obj() -> Self {
         V::Obj(Node::empty())
+    }
+
+    pub fn seen(&self) -> Seen<'_> {
+        match self {
+            V::Undef => Seen::Undef,
+            V::Null => Seen::Null,
+            V::Bool(b) => Seen::Bool(*b),
+            V::Num(n) => Seen::Num(*n),
+            V::Str(s) => Seen::Str(s),
+            V::Obj(_) | V::Arr(_) => Seen::Nested,
+        }
+    }
+
+    /// `Node::is_still` for any value.
+    fn is_like(&self, was: &Val) -> bool {
+        match (self, was) {
+            (V::Null, Val::Null) => true,
+            (V::Bool(a), Val::Bool(b)) => a == b,
+            (V::Num(a), Val::Num(b)) => a.to_bits() == b.to_bits() || *a == 0.0 && *b == 0.0,
+            (V::Str(a), Val::Str(b)) => a == b,
+            (V::Obj(o), Val::Obj(was)) => o.is_like(was, false),
+            (V::Arr(all), Val::Arr(was)) => {
+                let all = all.borrow();
+                all.len() == was.len() && all.iter().zip(was).all(|(now, was)| now.is_like(was))
+            }
+            _ => false,
+        }
     }
 
     pub fn from_val(v: &Val) -> Self {
@@ -481,14 +702,31 @@ impl V {
 pub struct RoomObjects {
     entries: Vec<(Atom, Rc<Node>)>,
     /// O(1) lookup from object ID -> index in `entries`.
-    by_id: util::hash::FxHashMap<String, usize>,
+    by_id: util::hash::FxHashMap<Atom, usize>,
     /// Per-tile index `[y * 50 + x]` -> indices into `entries`.
-    tiles: Box<[Vec<u32>; 2500]>,
+    /// Always there until the room is dropped.
+    tiles: Option<Box<[Vec<u32>; 2500]>>,
     /// Indices of currently non-empty tile buckets (O(objects) clear/rebuild).
     dirty_tiles: Vec<u16>,
     /// When true (any object has non-integer / non-numeric / out-of-range x, y),
     /// `near(x, y)` falls back to full scan to preserve exact JS `==` semantics.
     index_poisoned: bool,
+}
+
+thread_local! {
+    /// Making the lists of 2500 tiles takes longer than many a room, so the next one gets them.
+    static EMPTY_TILES: std::cell::Cell<Option<Box<[Vec<u32>; 2500]>>> = const { std::cell::Cell::new(None) };
+}
+
+impl Drop for RoomObjects {
+    fn drop(&mut self) {
+        // After a panic nobody knows whether every list that is in use was noted.
+        if std::thread::panicking() {
+            return;
+        }
+        self.clear();
+        let _ = EMPTY_TILES.try_with(|kept| kept.set(self.tiles.take()));
+    }
 }
 
 impl Default for RoomObjects {
@@ -498,35 +736,48 @@ impl Default for RoomObjects {
 }
 
 impl RoomObjects {
+    /// Without objects, on the tiles of the room that this thread worked out before.
     pub fn new() -> Self {
-        let tiles: Vec<Vec<u32>> = (0..2500).map(|_| Vec::new()).collect();
-        let tiles: Box<[Vec<u32>; 2500]> = tiles.into_boxed_slice().try_into().ok().unwrap();
+        let tiles = EMPTY_TILES.take().unwrap_or_else(|| {
+            let tiles: Vec<Vec<u32>> = (0..2500).map(|_| Vec::new()).collect();
+            tiles.into_boxed_slice().try_into().ok().unwrap()
+        });
         Self {
             entries: Vec::new(),
             by_id: util::hash::FxHashMap::default(),
-            tiles,
+            tiles: Some(tiles),
             dirty_tiles: Vec::new(),
             index_poisoned: false,
         }
+    }
+
+    fn tiles(&self) -> &[Vec<u32>; 2500] {
+        self.tiles.as_deref().expect("a room that was dropped")
+    }
+
+    fn tiles_mut(&mut self) -> &mut [Vec<u32>; 2500] {
+        self.tiles.as_deref_mut().expect("a room that was dropped")
     }
 
     /// Clears all objects while retaining tile-grid and map heap capacity.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.by_id.clear();
-        for &tile in &self.dirty_tiles {
-            self.tiles[tile as usize].clear();
+        for tile in std::mem::take(&mut self.dirty_tiles) {
+            self.tiles_mut()[tile as usize].clear();
         }
-        self.dirty_tiles.clear();
         self.index_poisoned = false;
     }
 
     /// Replaces contents with `docs` in O(N) while reusing existing allocations.
     pub fn load_docs(&mut self, docs: impl IntoIterator<Item = DocRef>) {
         self.clear();
+        let docs = docs.into_iter();
+        self.entries.reserve(docs.size_hint().0);
+        self.by_id.reserve(docs.size_hint().0);
         for doc in docs {
-            if let Some(id) = doc.id() {
-                self.insert(Atom::new(id), Node::from_doc(doc));
+            if let Some(id) = doc.facts().id.clone() {
+                self.insert(id, Node::from_doc(doc));
             }
         }
     }
@@ -560,10 +811,11 @@ impl RoomObjects {
         match valid_tile_coords(node) {
             Some((x, y)) => {
                 let ti = (y as usize) * 50 + (x as usize);
-                if self.tiles[ti].is_empty() {
+                let here = &mut self.tiles_mut()[ti];
+                here.push(idx as u32);
+                if here.len() == 1 {
                     self.dirty_tiles.push(ti as u16);
                 }
-                self.tiles[ti].push(idx as u32);
                 true
             }
             None => {
@@ -583,7 +835,7 @@ impl RoomObjects {
         if !self.index_poisoned {
             self.push_tile_index(idx, &node);
         }
-        self.by_id.insert(id.as_str().to_string(), idx);
+        self.by_id.insert(id.clone(), idx);
         self.entries.push((id, node));
     }
 
@@ -607,7 +859,7 @@ impl RoomObjects {
         }
         let node = self.entries[idx].1.clone();
         let is_known = valid_tile_coords(&node)
-            .is_some_and(|(x, y)| self.tiles[y as usize * 50 + x as usize].contains(&(idx as u32)));
+            .is_some_and(|(x, y)| self.tiles()[y as usize * 50 + x as usize].contains(&(idx as u32)));
         if !is_known {
             self.push_tile_index(idx, &node);
         }
@@ -626,10 +878,9 @@ impl RoomObjects {
 
     pub fn rebuild_index(&mut self) {
         self.index_poisoned = false;
-        for &tile in &self.dirty_tiles {
-            self.tiles[tile as usize].clear();
+        for tile in std::mem::take(&mut self.dirty_tiles) {
+            self.tiles_mut()[tile as usize].clear();
         }
-        self.dirty_tiles.clear();
         for idx in 0..self.entries.len() {
             let node = self.entries[idx].1.clone();
             if !self.push_tile_index(idx, &node) {
@@ -651,7 +902,7 @@ impl RoomObjects {
                 .map(|(_, n)| n.clone())
                 .collect();
         }
-        let bucket = &self.tiles[(y as usize) * 50 + (x as usize)];
+        let bucket = &self.tiles()[(y as usize) * 50 + (x as usize)];
         let mut out = Vec::with_capacity(bucket.len());
         for &idx in bucket {
             if let Some((_, n)) = self.entries.get(idx as usize) {
@@ -670,8 +921,9 @@ impl RoomObjects {
 }
 
 fn valid_tile_coords(node: &Node) -> Option<(u8, u8)> {
-    match (node.get("x"), node.get("y")) {
-        (V::Num(x), V::Num(y))
+    let at = |key| node.look(key, |v| if let Seen::Num(n) = v { Some(n) } else { None });
+    match (at("x"), at("y")) {
+        (Some(x), Some(y))
             if x.is_finite()
                 && y.is_finite()
                 && x.fract() == 0.0
@@ -1013,7 +1265,7 @@ mod tests {
         let doc = Doc::new(1, root);
 
         let node = Node::from_doc(doc.clone());
-        assert!(node.untouched_doc().is_some());
+        assert!(node.is_untouched());
         let s1 = node.get("store");
         let s2 = node.get("store");
         assert!(s1.ptr_eq(&s2));

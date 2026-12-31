@@ -97,10 +97,10 @@ impl BitWriter {
     fn write_bits(&mut self, val: u32, count: u32) {
         self.buf |= (val as u64) << self.bits;
         self.bits += count;
-        while self.bits >= 8 {
-            self.out.push((self.buf & 0xff) as u8);
-            self.buf >>= 8;
-            self.bits -= 8;
+        if self.bits >= 32 {
+            self.out.extend_from_slice(&(self.buf as u32).to_le_bytes());
+            self.buf >>= 32;
+            self.bits -= 32;
         }
     }
 
@@ -112,10 +112,10 @@ impl BitWriter {
     }
 
     fn flush_align(&mut self) {
-        if self.bits > 0 {
+        while self.bits > 0 {
             self.out.push((self.buf & 0xff) as u8);
-            self.buf = 0;
-            self.bits = 0;
+            self.buf >>= 8;
+            self.bits = self.bits.saturating_sub(8);
         }
     }
 }
@@ -133,32 +133,42 @@ fn write_fixed_lit(bw: &mut BitWriter, sym: u32) {
     }
 }
 
+/// The code of every match length.
+const LEN_CODES: [u8; 259] = {
+    let mut codes = [0; 259];
+    let mut length = 3;
+    while length < codes.len() {
+        let mut i = 0;
+        while length >= LEN_BASES[i] as usize + (1 << LEN_EXTRA[i]) {
+            i += 1;
+        }
+        codes[length] = i as u8;
+        length += 1;
+    }
+    codes
+};
+
+/// The code of a distance: two for every power of two.
+#[inline]
+fn dist_code(dist: usize) -> usize {
+    let d = dist - 1;
+    if d < 4 {
+        return d;
+    }
+    let log = d.ilog2() as usize;
+    2 * log + (d >> (log - 1) & 1)
+}
+
 #[inline]
 fn write_len_dist(bw: &mut BitWriter, length: usize, dist: usize) {
-    let mut li = 28;
-    for i in 0..29 {
-        let base = LEN_BASES[i] as usize;
-        let max = base + (1usize << LEN_EXTRA[i]) - 1;
-        if length >= base && length <= max {
-            li = i;
-            break;
-        }
-    }
+    let li = LEN_CODES[length] as usize;
     write_fixed_lit(bw, 257 + li as u32);
     let lextra = LEN_EXTRA[li] as u32;
     if lextra > 0 {
         bw.write_bits((length - LEN_BASES[li] as usize) as u32, lextra);
     }
 
-    let mut di = 29;
-    for i in 0..30 {
-        let base = DIST_BASES[i] as usize;
-        let max = base + (1usize << DIST_EXTRA[i]) - 1;
-        if dist >= base && dist <= max {
-            di = i;
-            break;
-        }
-    }
+    let di = dist_code(dist);
     bw.write_huff_msb(di as u32, 5);
     let dextra = DIST_EXTRA[di] as u32;
     if dextra > 0 {
@@ -204,6 +214,15 @@ pub fn deflate_compress(input: &[u8]) -> Vec<u8> {
                 if dist > 0 && dist <= WINDOW {
                     let max_len = (n - i).min(258);
                     let mut len = 0usize;
+                    let word = |at: usize| u64::from_le_bytes(input[at..at + 8].try_into().unwrap());
+                    while len + 8 <= max_len {
+                        let differs = word(p + len) ^ word(i + len);
+                        if differs != 0 {
+                            len += differs.trailing_zeros() as usize / 8;
+                            break;
+                        }
+                        len += 8;
+                    }
                     while len < max_len && input[p + len] == input[i + len] {
                         len += 1;
                     }

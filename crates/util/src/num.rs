@@ -7,7 +7,41 @@
 //! - Fixed notation when `-6 <= e < 21` (`1e-6` -> `"0.000001"`, `1e20` -> `"100000000000000000000"`)
 //! - Exponential notation otherwise (`1e-7` -> `"1e-7"`, `1e21` -> `"1e+21"`, `1.5e25` -> `"1.5e+25"`)
 
+/// Writes a whole number that a `f64` holds exactly. Returns false for any other number.
+fn write_whole(out: &mut String, n: f64) -> bool {
+    if n.fract() != 0.0 || n.abs() >= 9_007_199_254_740_992.0 {
+        return false;
+    }
+    let mut left = n.abs() as u64;
+    let mut digits = [0u8; 16];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    if n < 0.0 {
+        out.push('-');
+    }
+    digits[at..].iter().for_each(|d| out.push(*d as char));
+    true
+}
+
+/// Adds a number to `out` as `JSON.stringify` writes it.
+pub fn write_json_number(out: &mut String, n: f64) {
+    if !write_whole(out, n) {
+        out.push_str(&format_json_number(n));
+    }
+}
+
 pub fn format_js_number(n: f64) -> String {
+    let mut whole = String::new();
+    if write_whole(&mut whole, n) {
+        return whole;
+    }
     if n.is_nan() {
         return "NaN".to_string();
     }
@@ -134,6 +168,15 @@ mod tests {
         assert_eq!(format_js_number(0.1 + 0.2), "0.30000000000000004");
         assert_eq!(format_json_number(f64::NAN), "null");
         assert_eq!(format_json_number(f64::INFINITY), "null");
+        for (n, text) in [
+            (-0.0, "0"), (7.0, "7"), (-120.0, "-120"), (9007199254740991.0, "9007199254740991"),
+            (9007199254740992.0, "9007199254740992"), (-9007199254740994.0, "-9007199254740994"), (0.5, "0.5"),
+            (f64::NAN, "null"), (f64::NEG_INFINITY, "null"),
+        ] {
+            let mut out = String::from("=");
+            write_json_number(&mut out, n);
+            assert_eq!(out, format!("={text}"));
+        }
         assert_eq!(to_int32(4294967297.9), 1);
         assert_eq!(to_int32(-1.5), -1);
         assert_eq!(to_int32(f64::NAN), 0);

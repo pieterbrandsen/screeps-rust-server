@@ -83,6 +83,9 @@ Each active room is worked out by itself from its own state of the last tick.
   to each object in the order in which the bot gave them (`crates/engine/src/intents.rs::ObjectOrders`), then movement (`crates/engine/src/processor/movement.rs`), then the upkeep of every object
   (`crates/engine/src/processor/upkeep.rs::tick_object`). A room that fails keeps its last state.
   A room in which nothing happened sleeps until something in it is due.
+  A rule that only asks something reads the object where it lies (`crates/engine/src/live.rs::look`). An object is copied
+  only when something in it changed, and what the rest of the tick looks up in a new one
+  (`crates/engine/src/world.rs::DocFacts`: timers, owner, kind) is read here, by the workers.
 - **Fast path**, `crates/engine/src/processor/hot_room.rs::process_tick`: plain columns of numbers in place of objects. It needs
   typed orders from a Rust bot, a room with nothing but creeps, sources, a mineral, a controller and one spawn
   (`crates/engine/src/processor/hot_room.rs::is_eligible`), the normal game constants, and no view and no history. `serve` always keeps history, so **only
@@ -91,7 +94,8 @@ Each active room is worked out by itself from its own state of the last tick.
 ## P4: install
 
 New objects get their id and their place in the order here, on one thread, because ids must not depend on timing. Changed
-rooms replace the old ones (`crates/engine/src/world.rs::install_room`), and the changes go into the room history
+rooms replace the old ones (`crates/engine/src/world.rs::install_room`), which asks the objects for nothing but their
+`DocFacts`, and the changes go into the room history
 (`crates/engine/src/tick.rs::record_history`). As on the official server, a new
 object goes into the history of the next tick, except a pile, and what dies on its own turn leaves it then too.
 
@@ -136,23 +140,25 @@ game. The computer was busy with other work, so only the parts say something.
 
 This benchmark runs V8 in the same process, and has no market. In `serve` the two pipes come on top.
 
-**Seven JavaScript bots in `serve`, a saved game with 476 creeps at tick 64,300: 255 ms of CPU a tick** (253 to 258 in three
-runs, on the same busy computer). With the market sent whole every tick and `Game` made of nothing but new parts, the same
-300 ticks took 333 to 338 ms at the same moment.
+**Seven JavaScript bots in `serve`, a saved game with 476 creeps at tick 64,300: 219 ms of CPU a tick** (206 to 232 in four
+runs, on the same busy computer). The server itself, without the processes of the bots, takes 35 ms of it (33 to 37). When
+the rules copied what they only read, P4 looked every object through and the history copied what it compared, the same
+ticks took 237 ms (218 to 251) at the same moment, and the server itself 51 ms (46 to 54).
 
 **One Rust bot, everything that `serve` keeps** (`multiroom_bench served`, two creeps a room):
 
 | Rooms | Whole tick | P1, the bot | P2 | P3 | P4 | P5 | P6 |
 |---|---|---|---|---|---|---|---|
-| 1 | 41 | 8 | 1 | 24 | 3 | 0.4 | 2 |
-| 4 | 274 | 196 | 2 | 13 | 11 | 0.6 | 3 |
-| 10 | 512 | 379 | 5 | 16 | 23 | 0.6 | 4 |
-| 50 | 2,266 | 1,721 | 20 | 40 | 107 | 1 | 10 |
+| 1 | 56 | 9 | 1 | 21 | 2 | 0.6 | 3 |
+| 4 | 577 | 194 | 5 | 21 | 11 | 2 | 9 |
+| 10 | 919 | 385 | 10 | 30 | 23 | 2 | 13 |
+| 50 | 3,654 | 1,903 | 88 | 142 | 146 | 7 | 46 |
 
 The phases show the CPU time of the main thread. In P3 the other workers do most of the work, so the whole tick is longer
 than the sum. The bot spends most of its time on finding paths.
 
-The same 50 rooms on the fast path of P3 take 1,745 us, so everything but the bot goes from 545 us to about 95 us.
+The middle of three runs, on a busy computer. At a quieter moment the 50 rooms took 3,175 us, and 1,890 us on the fast path
+of P3.
 
 ## What can still be gained
 
@@ -170,10 +176,9 @@ Largest first, for each kind of bot.
 
 **Rust bots**
 
-1. **The fast path in `serve` (up to 80% of what is not the bot).** It is off because the history and the clients need
+1. **The fast path in `serve` (40% of the tick with 50 rooms).** It is off because the history and the clients need
    complete objects. It could run and write out only the rooms that someone follows, and the history once per piece.
-2. **P4 (20% of what is not the bot, at 50 rooms).** One thread rebuilds the lookup data of each changed room. The workers of
-   P3 could prepare most of it.
+2. **P4.** One thread still goes through the objects of each changed room, though only through their `DocFacts`.
 3. **Rust bots that keep something between ticks**, such as paths. `serve` makes the bot anew every tick.
 
 **Both**
