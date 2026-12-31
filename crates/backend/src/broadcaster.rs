@@ -191,7 +191,9 @@ impl Broadcaster {
             }
             // The whole room first; the changes after it build on that.
             let all = get_diff(&[], &snap.objects).to_json_string();
-            sub.send(room_message(room, &all, view.game_time));
+            let mut ids = users_in(&snap.objects);
+            ids.extend(BUILTIN.map(|(id, _)| id));
+            sub.send(room_message(room, &all, &names(&ids, view), view.game_time));
             let followed = self.subs.iter().any(|s| s.id != id && s.rooms.contains(room));
             if !followed {
                 self.baselines.insert(room.to_string(), snap.objects.clone());
@@ -290,7 +292,10 @@ impl Broadcaster {
             let prev = self.baselines.get(&room_name).map(Vec::as_slice).unwrap_or(&[]);
             let diff = get_diff(prev, &snap.objects);
             if !diff.is_empty() {
-                let msg = room_message(&room_name, &diff.to_json_string(), report.game_time);
+                // Whoever follows the room knows the players of its last message.
+                let known = users_in(prev);
+                let new: BTreeSet<&str> = users_in(&snap.objects).difference(&known).copied().collect();
+                let msg = room_message(&room_name, &diff.to_json_string(), &names(&new, &report.view), report.game_time);
                 payloads.insert(room_name.clone(), msg);
             }
             self.baselines.insert(room_name, snap.objects.clone());
@@ -342,8 +347,50 @@ fn dots_message(room: &str, objects: &[DocRef]) -> String {
     format!(r#"["roomMap2:{room}",{{{}}}]"#, groups.join(","))
 }
 
-fn room_message(room: &str, objects: &str, game_time: u64) -> String {
-    format!(r#"["room:{room}",{{"objects":{objects},"gameTime":{game_time}}}]"#)
+/// Players the game has itself, who are in no list of users.
+const BUILTIN: [(&str, &str); 2] = [("2", "Invader"), ("3", "Source Keeper")];
+
+/// Whoever owns, reserves or signed something in a room.
+fn users_in(objects: &[DocRef]) -> BTreeSet<&str> {
+    fn of<'d>(d: &'d DocRef, key: &str) -> Option<&'d str> {
+        d.get(key).and_then(Val::as_obj)?.get("user").and_then(Val::as_str)
+    }
+    let mut ids = BTreeSet::new();
+    for d in objects {
+        ids.extend(d.get("user").and_then(Val::as_str));
+        ids.extend(of(d, "reservation"));
+        ids.extend(of(d, "sign"));
+    }
+    ids
+}
+
+/// The names and badges of players, as the `users` of a room message; empty when there is nobody to tell of.
+fn names(ids: &BTreeSet<&str>, view: &WorldView) -> String {
+    let mut out = String::new();
+    for id in ids {
+        let user = view.users.get(*id);
+        let builtin = || BUILTIN.iter().find(|(own, _)| own == id).map(|(_, name)| *name);
+        let Some(name) = user.map(|u| u.username.as_str()).or_else(builtin) else { continue };
+        out.push_str(if out.is_empty() { r#","users":{"# } else { "," });
+        json::write_json_string(&mut out, id);
+        out.push_str(r#":{"_id":"#);
+        json::write_json_string(&mut out, id);
+        out.push_str(r#","username":"#);
+        json::write_json_string(&mut out, name);
+        if let Some(badge) = user.and_then(|u| u.badge.as_ref()) {
+            out.push_str(r#","badge":"#);
+            out.push_str(&badge.to_json_string());
+        }
+        out.push('}');
+    }
+    if !out.is_empty() {
+        out.push('}');
+    }
+    out
+}
+
+fn room_message(room: &str, objects: &str, users: &str, game_time: u64) -> String {
+    format!(r#"["room:{room}",{{"objects":{objects}{users},"gameTime":{game_time}}}]"#)
 }
 
 fn escape_html(s: &str) -> String {
@@ -408,5 +455,51 @@ mod tests {
         let msg2 = rx.recv().unwrap();
         assert!(msg2.contains("1490"));
         assert!(!msg2.contains("\"type\""));
+    }
+
+    #[test]
+    fn a_room_comes_with_the_names_of_its_players_and_later_with_those_who_are_new() {
+        let player = |id: &str, name: &str| {
+            let badge = Some(json_obj(r#"{"type":5}"#)).filter(|_| id == "u1");
+            let user = engine::world::UserPublicView {
+                id: id.into(), username: name.into(), badge, gcl: 0.0, power: 0.0, money: 0.0, cpu: 1, cpu_available: 0, active: 1, runner_mode: Default::default(),
+            };
+            (id.to_string(), Arc::new(user))
+        };
+        let view = |game_time: u64, objects: &[&str]| {
+            let docs = objects.iter().enumerate().map(|(i, text)| Doc::new(i as u64 + 1, json_obj(text))).collect();
+            Arc::new(WorldView {
+                game_time,
+                rooms: Arc::new(HashMap::from([("W1N1".into(), Arc::new(RoomSnapshot::new("W1N1".into(), docs)))])),
+                users: [player("u1", "Ann"), player("u2", "Bob"), player("u3", "Cid"), player("u4", "Dee")].into(),
+                market_orders: Arc::new(Vec::new()),
+            })
+        };
+        let (tx, rx) = channel();
+        let mut bc = Broadcaster::new();
+        bc.add_subscriber(Subscriber { user_id: Some("u1".into()), ..Subscriber::new(1, tx) });
+        let users = |msg: String| json::parse(&msg).unwrap().as_arr().unwrap()[1].get("users").map(|u| u.to_json_string());
+
+        let own = r#"{"_id":"c","type":"controller","user":"u1","sign":{"user":"u2","text":"hi"}}"#;
+        bc.subscribe(1, "room:W1N1", &view(1, &[own]));
+        let told = users(rx.recv().unwrap()).unwrap();
+        for part in [r#""username":"Ann","badge":{"type":5}"#, r#""username":"Bob""#, "Invader", "Source Keeper"] {
+            assert!(told.contains(part), "{part} in {told}");
+        }
+        assert!(!told.contains("Cid"));
+
+        let creep = r#"{"_id":"d","type":"creep","user":"u3"}"#;
+        let mut tick = |t: u64, objects: &[&str]| {
+            bc.broadcast(&TickReport { game_time: t, view: view(t, objects), active_rooms: vec![] });
+            users(rx.recv().unwrap())
+        };
+        assert_eq!(tick(2, &[own, creep]).unwrap(), r#"{"u3":{"_id":"u3","username":"Cid"}}"#);
+        assert_eq!(tick(3, &[own, r#"{"_id":"d","type":"creep","user":"u3","x":4}"#]), None, "nobody is new");
+        let reserved = r#"{"_id":"e","type":"controller","reservation":{"user":"u4"}}"#;
+        assert!(tick(4, &[own, reserved]).unwrap().contains("Dee"));
+    }
+
+    fn json_obj(text: &str) -> Obj {
+        Val::from_json(&json::parse(text).unwrap()).as_obj().unwrap().clone()
     }
 }
