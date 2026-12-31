@@ -269,6 +269,86 @@ fn a_tile_shows_what_stands_there_now() {
     assert_eq!(see(&mut g), format!("{still},{spawn} / -"));
 }
 
+/// The answers are those of the official code (`Game` as it was before it was built in fewer steps).
+#[test]
+fn a_bot_sees_the_official_lists_in_the_official_order() {
+    let code = "module.exports.loop = () => {
+        const room = Game.rooms.E1N1, id = o => o.id || o.name, all = l => l.map(id).join();
+        const show = (...parts) => console.log(parts.join(' | '));
+        // Before the bot asks anything: what a getter answered stays on its object, where a bot can see it.
+        show(...['mine', 'egg', 'his', 'wall', 'fort', 'mast', 'spawn-alice'].map(i => i + ':' + Object.keys(Game.getObjectById(i)).filter(k => k[0] === '_')));
+        show(...['CREEPS', 'MY_CREEPS', 'HOSTILE_CREEPS', 'STRUCTURES', 'MY_STRUCTURES', 'HOSTILE_STRUCTURES', 'MY_SPAWNS', 'HOSTILE_SPAWNS', 'SOURCES', 'SOURCES_ACTIVE', 'CONSTRUCTION_SITES', 'MY_CONSTRUCTION_SITES', 'HOSTILE_CONSTRUCTION_SITES', 'DROPPED_RESOURCES', 'POWER_CREEPS'].map(f => f + ' ' + all(room.find(global['FIND_' + f]))));
+        show(...['creeps', 'structures', 'spawns', 'constructionSites', 'powerCreeps'].map(k => k + ' ' + Object.keys(Game[k])));
+        show(all(room.lookForAt('creep', 9, 7)), all(room.lookForAt('structure', 9, 7)), all(room.lookForAt('powerCreep', 9, 7)), all(room.lookForAt('energy', 9, 7)), room.lookForAt('nothing', 9, 7));
+        show(room.lookForAtArea('powerCreep', 9, 9, 49, 49, true).length, all(room.lookForAtArea('powerCreep', 0, 0, 49, 49, true).map(o => o.powerCreep)), all(room.lookForAtArea('creep', 7, 9, 7, 9, true).map(o => o.creep)));
+        show(room.energyAvailable, room.energyCapacityAvailable, Game.getObjectById('spawn-alice').isActive(), room.createConstructionSite(9, 7, 'extension'), room.createConstructionSite(12, 12, 'road'));
+        const at = (...a) => { try { const p = new RoomPosition(...a); return p + JSON.stringify(Object.getOwnPropertyDescriptor(p, '__packedPos')); } catch (e) { return e.message; } };
+        show(at(1, 2, 'E1N1'), at('3', 2, 'E1N1'), at(-1, 2, 'E1N1'), at(1, 50, 'E1N1'), at(NaN, 2, 'E1N1'), at(1, 2, 'here'));
+    };";
+    let mut g = Game::new(&[("alice", code), ("bob", "module.exports.loop = () => {};")]);
+    let on = |text: &str| format!(r#"{{"room":"E1N1","x":9,"y":7,"hits":100,"hitsMax":100,{text}}}"#);
+    let creep = |id: &str, user: &str, rest: &str| {
+        on(&format!(r#""_id":"{id}","type":"creep","user":"{user}","name":"{id}","body":[{{"type":"move","hits":100}}],"store":{{}},"storeCapacity":0,"fatigue":0,"ageTime":90000{rest}"#))
+    };
+    let power = |id: &str, user: &str| {
+        on(&format!(r#""_id":"{id}","type":"powerCreep","user":"{user}","name":"{id}","className":"operator","level":0,"powers":{{}},"store":{{}},"storeCapacity":100,"ageTime":90000"#))
+    };
+    let docs = [
+        creep("mine", "alice", ""),
+        power("his-power", "bob"),
+        creep("egg", "alice", r#","spawning":true"#),
+        creep("his", "bob", ""),
+        on(r#""_id":"wall","type":"constructedWall""#),
+        on(r#""_id":"fort","type":"rampart","user":"alice","nextDecayTime":90000"#),
+        on(r#""_id":"mast","type":"tower","user":"bob","store":{"energy":10},"storeCapacityResource":{"energy":1000}"#),
+        r#"{"_id":"full","type":"source","room":"E1N1","x":3,"y":3,"energy":9,"energyCapacity":3000,"ticksToRegeneration":300}"#.into(),
+        r#"{"_id":"none","type":"source","room":"E1N1","x":4,"y":3,"energy":0,"energyCapacity":3000,"nextRegenerationTime":90000}"#.into(),
+        r#"{"_id":"plan","type":"constructionSite","structureType":"road","user":"alice","room":"E1N1","x":4,"y":4,"progress":0,"progressTotal":300}"#.into(),
+        r#"{"_id":"plot","type":"constructionSite","structureType":"road","user":"bob","room":"E1N1","x":4,"y":5,"progress":0,"progressTotal":300}"#.into(),
+        r#"{"_id":"pile","type":"energy","resourceType":"energy","energy":50,"room":"E1N1","x":9,"y":7}"#.into(),
+    ];
+    let mut all: Vec<_> = g.world.rooms["E1N1"].objects.iter().cloned().collect();
+    all.extend(docs.iter().enumerate().map(|(n, d)| Doc::new(100 + n as u64, obj(d))));
+    for d in &all {
+        g.world.index.object_room.insert(d.id().unwrap().to_string(), "E1N1".into());
+    }
+    g.world.rooms.insert("E1N1".into(), Arc::new(RoomSnapshot::new("E1N1".into(), all)));
+    let out = g.tick().remove("alice").unwrap();
+    assert_eq!(out.console_error, None);
+    let expected = [
+        "mine:_name,_spawning,_my | egg:_name,_spawning | his:_spawning,_my | wall: | fort:_my | mast:_my,_owner | spawn-alice:_my,_name",
+        "CREEPS his,mine | MY_CREEPS mine | HOSTILE_CREEPS his | STRUCTURES wall,mast,ctrl-alice,spawn-alice,fort | MY_STRUCTURES ctrl-alice,spawn-alice,fort | HOSTILE_STRUCTURES mast | MY_SPAWNS spawn-alice | HOSTILE_SPAWNS  | SOURCES full,none | SOURCES_ACTIVE full | CONSTRUCTION_SITES plot,plan | MY_CONSTRUCTION_SITES plan | HOSTILE_CONSTRUCTION_SITES plot | DROPPED_RESOURCES pile | POWER_CREEPS his-power",
+        "creeps mine,egg | structures ctrl-alice,spawn-alice,fort | spawns Home | constructionSites plan | powerCreeps ",
+        "his,mine,egg | wall,mast,fort | his-power | pile | -10",
+        "0 | his-power | his,mine,egg",
+        "300 | 300 | true | -14 | 0",
+        r#"[room E1N1 pos 1,2]{"value":-2122448638,"writable":true,"enumerable":false,"configurable":false} | [room E1N1 pos 3,2]{"value":-2122448126,"writable":true,"enumerable":false,"configurable":false} | Invalid arguments in RoomPosition constructor | Invalid arguments in RoomPosition constructor | Invalid arguments in RoomPosition constructor | Invalid arguments in RoomPosition constructor"#,
+    ];
+    assert_eq!(lines(&out), expected);
+}
+
+#[test]
+fn a_look_that_filled_the_stack_can_be_done_again() {
+    let code = "let n = 0;
+    module.exports.loop = () => {
+        const room = Game.rooms.E1N1, look = () => room.lookForAt('structure', 25, 25).length + ' ' + room.lookForAtArea('structure', 0, 0, 49, 49, true).length;
+        if (n++ < 40) return void look();
+        // Looks for the first time in this tick with as good as no stack left, each time a little more.
+        const pad = Array(n % 60).fill(0);
+        const down = (...rest) => { try { down(...rest); } catch (e) { look(); } };
+        try { down(...pad); } catch (e) {}
+        console.log(look());
+    };";
+    let mut g = Game::patient(&[("alice", code)]);
+    for n in 1..=100 {
+        let out = g.tick().remove("alice").unwrap();
+        assert_eq!(out.console_error, None);
+        if n > 40 {
+            assert_eq!(lines(&out), ["1 2"], "tick {n}");
+        }
+    }
+}
+
 #[test]
 fn an_endless_loop_costs_only_its_own_player() {
     let code = "module.exports.loop = () => { console.log(Game.time); if (Memory.spin) while (true) {} Memory.spin = 1; };";

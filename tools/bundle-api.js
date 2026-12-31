@@ -4,6 +4,7 @@
 // Usage: SCREEPS_ROOT=/path/to/@screeps node tools/bundle-api.js [out.js]
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -113,10 +114,34 @@ if (mods['@screeps/engine/src/game/game']) {
             'if (!globals.__krebs_consts_installed) { _.extend(globals, jsonParse(jsonStringify(C))); globals.__krebs_consts_installed = true; }'
         );
 }
-// The official code makes 17 arrays of 2,500 tiles for every room in sight, every tick. Here the
-// next tick uses them again, after emptying the tiles that were filled. No bot gets to see one.
-patch('@screeps/engine/src/game/game', [
-    ['    function addObjectToRegister(', `    const tileArrays = [], filled = [];
+// The same, from one text to the end of another. `hash` is of what the official code has there.
+function replacePart(id, start, end, hash, text) {
+    const from = mods[id].indexOf(start);
+    const to = mods[id].indexOf(end, from) + end.length;
+    const found = mods[id].slice(from, to);
+    const is = crypto.createHash('sha256').update(found.replace(/\r/g, '')).digest('hex').slice(0, 16);
+    if (from < 0 || to < end.length || is !== hash) throw new Error(`${id} has another part (${is}) at: ${start}`);
+    mods[id] = mods[id].slice(0, from) + text + mods[id].slice(to);
+}
+
+// The official code writes every object into ten lists, some of which nothing reads, and looks it up again for each. Here
+// it is written into those that most bots need. What stands in a room or on a tile is listed at the first look, for one
+// type of object in all rooms. Such a look gives what it always gave: nothing changes or moves these objects in a tick.
+const LOOKS = {
+    creep: 'creeps', energy: 'energy', resource: 'energy', source: 'sources', mineral: 'minerals', deposit: 'deposits',
+    structure: 'structures', flag: 'flags', constructionSite: 'constructionSites', tombstone: 'tombstones', ruin: 'ruins',
+    nuke: 'nukes', powerCreep: 'powerCreeps',
+};
+const looksClass = (name, list) => `class ${name} {
+        #room;
+        constructor(room) { this.#room = room; }
+${Object.entries(LOOKS).map(([type, kind]) => `        get ${type}() { return ${list}(this.#room, '${kind}'); }`).join('\n')}
+    }`;
+// Which objects a search finds is asked in the loop below, so nothing asks these any more.
+replacePart('@screeps/engine/src/game/game', '    var findCacheFn = {', '\n    };', 'f1243e3ed0c74c58', '    const findCacheFn = {};');
+replacePart('@screeps/engine/src/game/game', '    function addObjectToFindCache(', '\n    function makeGameObject (', '26de1783ad5f0418', `    // One array of 2,500 tiles for each room and type is enough for all ticks, when the filled tiles are emptied.
+    const tileArrays = [], filled = [], noTiles = [], nothing = objectCreate(null);
+    const keysOf = Object.keys; // a bot can replace it
     let taken = 0, fills = 0;
 
     function tileArray() {
@@ -135,11 +160,259 @@ patch('@screeps/engine/src/game/game', [
         filled.length = taken = fills = 0;
     }
 
-    function addObjectToRegister(`],
-    ['reg.spatial[i] = new Array(2500);', 'reg.spatial[i] = tileArray();'],
-    ['spatial[index] = [ objectInstance ];', 'fillTile(spatial, index, objectInstance);'],
+    // In the order of the objects, which decides in which order a look gives them.
+    function eachOfKind(register, kind, visit) {
+        const objects = register[kind], raws = register.raws;
+        // The player's own power creeps come first in their list, also those that are in no room.
+        const ids = keysOf(kind === 'powerCreeps' ? raws : objects);
+        for (let i = 0; i < ids.length; i++) {
+            const id = ids[i], object = objects[id];
+            if (object && !raws[id].temp) visit(object, raws[id], id);
+        }
+    }
+
+    function idsIn(room, kind) {
+        if (kind === 'flags') return room.flags;
+        const {register} = room;
+        let rooms = register.idsOf[kind];
+        if (!rooms) {
+            rooms = objectCreate(null);
+            eachOfKind(register, kind, (object, raw, id) => { (rooms[raw.room] || (rooms[raw.room] = objectCreate(null)))[id] = object; });
+            register.idsOf[kind] = rooms; // last: a bot can catch that its stack was full halfway, and look again
+        }
+        return rooms[room.name] || nothing;
+    }
+
+    function tilesIn(room, kind) {
+        if (kind === 'flags') return room.spatial.flags;
+        const {register} = room;
+        let rooms = register.tilesOf[kind];
+        if (!rooms) {
+            rooms = objectCreate(null);
+            eachOfKind(register, kind, (object, raw) => {
+                const tiles = rooms[raw.room] || (rooms[raw.room] = tileArray());
+                const index = raw.x * 50 + raw.y;
+                if (tiles[index] === undefined) fillTile(tiles, index, object); else tiles[index].push(object);
+            });
+            register.tilesOf[kind] = rooms;
+        }
+        return rooms[room.name] || noTiles;
+    }
+
+    ${looksClass('IdsByLook', 'idsIn')}
+
+    ${looksClass('TilesByLook', 'tilesIn')}
+
+    function makeRoomRegister(register, name) {
+        const room = { register, name, flags: {}, spatial: { flags: tileArray() } };
+        room.ids = new IdsByLook(room);
+        room.tiles = new TilesByLook(room);
+        return room;
+    }
+
+    // Everything in sight by room, made when the first of these is asked for.
+    function sortByRoom(register) {
+        const objects = {}, keys = {}, raws = register.raws;
+        const ids = keysOf(raws);
+        for (let i = 0; i < ids.length; i++) {
+            const id = ids[i], raw = raws[id], {room} = raw;
+            if (raw.temp) continue;
+            if (!objects[room]) {
+                objects[room] = {};
+                keys[room] = [];
+            }
+            objects[room][id] = raw;
+            keys[room].push(id);
+        }
+        register.sortedKeys = keys;
+        register.sortedObjects = objects;
+    }
+
+    // The lists that Room.find gives, by their place in the lists of one room.
+    const FINDS = [C.FIND_CREEPS, C.FIND_MY_CREEPS, C.FIND_HOSTILE_CREEPS, C.FIND_STRUCTURES, C.FIND_MY_STRUCTURES,
+        C.FIND_HOSTILE_STRUCTURES, C.FIND_SOURCES, C.FIND_SOURCES_ACTIVE, C.FIND_CONSTRUCTION_SITES,
+        C.FIND_MY_CONSTRUCTION_SITES, C.FIND_HOSTILE_CONSTRUCTION_SITES, C.FIND_DROPPED_RESOURCES, C.FIND_TOMBSTONES,
+        C.FIND_RUINS, C.FIND_MINERALS, C.FIND_DEPOSITS, C.FIND_NUKES, C.FIND_MY_SPAWNS, C.FIND_HOSTILE_SPAWNS,
+        C.FIND_POWER_CREEPS, C.FIND_MY_POWER_CREEPS, C.FIND_HOSTILE_POWER_CREEPS];
+    const [CREEPS, MY_CREEPS, HOSTILE_CREEPS, STRUCTURES, MY_STRUCTURES, HOSTILE_STRUCTURES, SOURCES, SOURCES_ACTIVE, SITES,
+        MY_SITES, HOSTILE_SITES, DROPPED, TOMBSTONES, RUINS, MINERALS, DEPOSITS, NUKES, MY_SPAWNS, HOSTILE_SPAWNS,
+        POWER_CREEPS, MY_POWER_CREEPS, HOSTILE_POWER_CREEPS] = FINDS.keys();
+
+    function addFound(register, found, find, room, object) {
+        const list = found[find];
+        if (list) {
+            list.push(object);
+            return;
+        }
+        const type = FINDS[find];
+        (register.findCache[type] || (register.findCache[type] = {}))[room] = found[find] = [ object ];
+    }
+
+    function makeGameObject (`);
+patch('@screeps/engine/src/game/game', [
     ['spatial[index] = [ flag ];', 'fillTile(spatial, index, flag);'],
     ['        var customObjectsInfo = {};', '        emptyTileArrays();\n        var customObjectsInfo = {};'],
+    ['            roomEventLogCache: {},', `            roomEventLogCache: {},
+            raws: runtimeData.roomObjects,
+            idsOf: objectCreate(null),
+            tilesOf: objectCreate(null),
+            get objectsByRoom() {
+                if (!this.sortedObjects) sortByRoom(this);
+                return this.sortedObjects;
+            },
+            get objectsByRoomKeys() {
+                if (!this.sortedKeys) sortByRoom(this);
+                return this.sortedKeys;
+            },`],
+]);
+replacePart('@screeps/engine/src/game/game', '        register.objectsByRoom = {};', 'populateRegister(register.byRoom[i], true);\n        }', '6caa248c0f80d11c',
+    `        for (var i in runtimeData.rooms) {
+            register.byRoom[i] = makeRoomRegister(register, i);
+        }`);
+// Nothing here makes objects of a type of its own (`customObjectPrototypes`), so those lines are gone. A getter keeps its
+// answer on the object, where a bot can see it, so each is asked in the official order and only when it was asked there.
+replacePart('@screeps/engine/src/game/game', "        var c = {};", "\n        }\n\n        runtimeData.flags.forEach(", '1a45942a3e3296c3',
+    `        for(var i in runtimeData.userPowerCreeps) {
+            register.powerCreeps[i] = new globals.PowerCreep(i);
+            game.powerCreeps[register.powerCreeps[i].name] = register.powerCreeps[i];
+        }
+
+        const {_objects, creeps, structures} = register;
+        const {Creep, OwnedStructure, ConstructionSite} = globals;
+        const userId = runtimeData.user._id;
+        const foundIn = objectCreate(null);
+
+        for (const i in runtimeData.roomObjects) {
+            const raw = runtimeData.roomObjects[i];
+            if (raw.temp) {
+                continue;
+            }
+            const {type, room} = raw;
+            const found = foundIn[room] || (foundIn[room] = new Array(FINDS.length).fill(undefined));
+            const own = raw.user === userId;
+            const Structure = structureTypes[type];
+
+            if (Structure) {
+                const object = _objects[i] = structures[i] = new Structure(i);
+                if (own && object instanceof OwnedStructure) {
+                    game.structures[i] = object;
+                }
+                addFound(register, found, STRUCTURES, room, object);
+                const my = object.my;
+                if (my === true) {
+                    addFound(register, found, MY_STRUCTURES, room, object);
+                } else if (my === false && object.owner) {
+                    addFound(register, found, HOSTILE_STRUCTURES, room, object);
+                }
+                if (type === 'spawn') {
+                    register.spawns[i] = object;
+                    if (own) {
+                        game.spawns[object.name] = object;
+                    }
+                    if (my === true) {
+                        addFound(register, found, MY_SPAWNS, room, object);
+                    } else if (my === false) {
+                        addFound(register, found, HOSTILE_SPAWNS, room, object);
+                    }
+                }
+                if (own && !raw.off && (type === 'extension' || type === 'spawn')) {
+                    register.rooms[room].energyAvailable += raw.store.energy;
+                    register.rooms[room].energyCapacityAvailable += raw.storeCapacityResource.energy;
+                }
+                continue;
+            }
+
+            switch (type) {
+                case 'creep': {
+                    const object = _objects[i] = creeps[i] = new Creep(i);
+                    if (own) {
+                        const name = object.name;
+                        if (game.creeps[name]) {
+                            object.suicide();
+                        } else {
+                            game.creeps[name] = object;
+                        }
+                    }
+                    if (!object.spawning) {
+                        addFound(register, found, CREEPS, room, object);
+                        addFound(register, found, object.my ? MY_CREEPS : HOSTILE_CREEPS, room, object);
+                    }
+                    break;
+                }
+                case 'powerCreep': {
+                    const object = _objects[i] = register.powerCreeps[i] || (register.powerCreeps[i] = new globals.PowerCreep(i));
+                    addFound(register, found, POWER_CREEPS, room, object);
+                    addFound(register, found, object.my ? MY_POWER_CREEPS : HOSTILE_POWER_CREEPS, room, object);
+                    break;
+                }
+                case 'constructionSite': {
+                    const object = _objects[i] = register.constructionSites[i] = new ConstructionSite(i);
+                    if (own) {
+                        game.constructionSites[i] = object;
+                        if (!register.byRoom[room]) {
+                            register.byRoom[room] = makeRoomRegister(register, room);
+                        }
+                    }
+                    if (runtimeData.rooms[room]) {
+                        addFound(register, found, SITES, room, object);
+                        const my = object.my;
+                        if (my) {
+                            addFound(register, found, MY_SITES, room, object);
+                        } else if (my === false) {
+                            addFound(register, found, HOSTILE_SITES, room, object);
+                        }
+                    }
+                    break;
+                }
+                case 'source': {
+                    const object = _objects[i] = register.sources[i] = new globals.Source(i);
+                    addFound(register, found, SOURCES, room, object);
+                    if (object.energy > 0) {
+                        addFound(register, found, SOURCES_ACTIVE, room, object);
+                    }
+                    break;
+                }
+                case 'energy':
+                    addFound(register, found, DROPPED, room, _objects[i] = register.energy[i] = new globals.Energy(i));
+                    break;
+                case 'tombstone':
+                    addFound(register, found, TOMBSTONES, room, _objects[i] = register.tombstones[i] = new globals.Tombstone(i));
+                    break;
+                case 'ruin':
+                    addFound(register, found, RUINS, room, _objects[i] = register.ruins[i] = new globals.Ruin(i));
+                    break;
+                case 'mineral':
+                    addFound(register, found, MINERALS, room, _objects[i] = register.minerals[i] = new globals.Mineral(i));
+                    break;
+                case 'deposit':
+                    addFound(register, found, DEPOSITS, room, _objects[i] = register.deposits[i] = new globals.Deposit(i));
+                    break;
+                case 'nuke':
+                    addFound(register, found, NUKES, room, _objects[i] = register.nukes[i] = new globals.Nuke(i));
+                    break;
+            }
+        }
+
+        runtimeData.flags.forEach(`);
+replacePart('@screeps/engine/src/game/rooms', '            lookTypeRegisters: {', 'powerCreep: register.byRoom[id].spatial.powerCreeps\n            }', '58293efce910b6f3',
+    `            lookTypeRegisters: register.byRoom[id].ids,
+            lookTypeSpatialRegisters: register.byRoom[id].tiles`);
+// A bot makes thousands of positions in a tick, in few rooms, so the number of a room is worked out once.
+patch('@screeps/engine/src/game/rooms', [
+    ['    let RoomPosition = register.wrapFn(function RoomPosition(xx, yy, roomName) {', `    const packedRooms = Object.create(null);
+    let RoomPosition = register.wrapFn(function RoomPosition(xx, yy, roomName) {
+        const packedRoom = typeof roomName === 'string' ? packedRooms[roomName] : undefined;
+        if (packedRoom !== undefined && xx >= 0 && xx <= 49 && yy >= 0 && yy <= 49) {
+            Object.defineProperty(this, '__packedPos', {
+                enumerable: false,
+                value: packedRoom | xx << 8 | yy,
+                writable: true,
+            });
+            return;
+        }`],
+    ['            throw new Error(\'Invalid arguments in RoomPosition constructor\');\n        }', `            throw new Error('Invalid arguments in RoomPosition constructor');
+        }
+        if (typeof roomName === 'string') packedRooms[roomName] = xy[0] << 24 | xy[1] << 16;`],
 ]);
 // The list of rooms only ever answers whether a room is in it, so one list does for all ticks.
 patch('@screeps/engine/src/game/map', [
@@ -346,6 +619,7 @@ const _WorldMapGrid = __req('host', '@screeps/driver/lib/runtime/mapgrid');
 const _ = __req('host', 'lodash');
 const _origJsonParse = JSON.parse;
 const _origJsonStringify = JSON.stringify;
+const _defineProperty = Object.defineProperty;
 
 let _staticTerrain = {};
 let _mapGrid = null;
@@ -564,15 +838,16 @@ globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
     data.customObjectPrototypes = _emptyArr;
     data.consoleCommands = data.consoleCommands || _emptyArr;
     data.userMemory = { data: _userMemoryStr };
-    // Derive userObjects from roomObjects once in JS instead of duplicating JSON on the wire.
-    const uId = data.user._id;
-    const uObjs = Object.create(null);
-    const rObjs = data.roomObjects;
-    for (const id in rObjs) {
-        const o = rObjs[id];
-        if (o && o.user === uId) uObjs[id] = o;
-    }
-    data.userObjects = uObjs;
+    // Those of the player themself, listed when something asks for them, which most ticks nothing does.
+    let own;
+    _defineProperty(data, 'userObjects', { get() {
+        if (!own) {
+            const found = Object.create(null), all = data.roomObjects;
+            for (const id in all) if (all[id] && all[id].user === data.user._id) found[id] = all[id];
+            own = found;
+        }
+        return own;
+    } });
 
     const intents = Object.create(_intentsProto);
     intents.list = Object.create(null);
