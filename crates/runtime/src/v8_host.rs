@@ -1303,7 +1303,7 @@ mod imp {
                 world.install_room(std::sync::Arc::new(engine::world::RoomSnapshot::new(room.into(), docs)));
             }
             let owned = |id: &str| {
-                let data = json::parse(&build_runtime_data_json(&world, id)).unwrap();
+                let data = json::parse(&build_runtime_data_json(&world, id, "")).unwrap();
                 data.get("user").and_then(|u| u.get("rooms")).map(|r| r.to_json_string())
             };
             assert_eq!(owned("u1").as_deref(), Some(r#"["E1N1","E3N1"]"#));
