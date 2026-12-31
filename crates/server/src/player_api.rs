@@ -446,7 +446,7 @@ pub fn socket_line(state: &mut AppState, sub_id: u64, line: &str) {
             // Without followers no tick publishes a view, so the last one may be old.
             state.world.publish_view();
             let view = state.world.latest_view.clone();
-            state.broadcaster.subscribe(sub_id, rest, &view);
+            state.broadcaster.subscribe(sub_id, rest, &view, &state.world.flags);
             channels::greet(state, sub_id, rest);
         }
         "unsubscribe" => state.broadcaster.unsubscribe(sub_id, rest),

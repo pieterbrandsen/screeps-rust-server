@@ -3,6 +3,7 @@
 use crate::sockjs::MAX_WS_QUEUE_BYTES;
 use engine::common::get_diff;
 use engine::doc::{DocRef, Obj, Val};
+use engine::flags::PlayerFlags;
 use engine::world::{RoomSnapshot, WorldView};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +22,8 @@ pub struct Subscriber {
     pub id: u64,
     pub user_id: Option<String>,
     pub rooms: HashSet<String>,
+    /// The player's own flags in those rooms, as they were last sent; a room without flags is left out.
+    pub flags: HashMap<String, String>,
     /// The rooms whose dots this client follows on the world map.
     pub map_rooms: HashSet<String>,
     /// The player's own channels this client follows, such as `console`, `cpu` and `memory/a.b`.
@@ -38,6 +41,7 @@ impl Subscriber {
             id,
             user_id: None,
             rooms: HashSet::new(),
+            flags: HashMap::new(),
             map_rooms: HashSet::new(),
             own_channels: HashSet::new(),
             rights: None,
@@ -165,13 +169,14 @@ impl Broadcaster {
         if sub.user_id != user_id {
             sub.own_channels.clear();
             sub.rooms.clear();
+            sub.flags.clear();
             sub.map_rooms.clear();
         }
         sub.user_id = user_id;
     }
 
     /// Follows `room:NAME`, or a channel of the player that this client logged in as.
-    pub fn subscribe(&mut self, id: u64, channel: &str, view: &WorldView) {
+    pub fn subscribe(&mut self, id: u64, channel: &str, view: &WorldView, flags: &PlayerFlags) {
         let limit = self.user_room_limit;
         let Some(sub) = self.subs.iter_mut().find(|s| s.id == id) else { return };
         let Some(user_id) = &sub.user_id else { return };
@@ -193,7 +198,11 @@ impl Broadcaster {
             let all = get_diff(&[], &snap.objects).to_json_string();
             let mut ids = users_in(&snap.objects);
             ids.extend(BUILTIN.map(|(id, _)| id));
-            sub.send(room_message(room, &all, &names(&ids, view), view.game_time));
+            let own = flags.data(user_id, room);
+            sub.send(room_message(room, &all, &names(&ids, view), &flags_part(&own), view.game_time));
+            if !own.is_empty() {
+                sub.flags.insert(room.to_string(), own);
+            }
             let followed = self.subs.iter().any(|s| s.id != id && s.rooms.contains(room));
             if !followed {
                 self.baselines.insert(room.to_string(), snap.objects.clone());
@@ -211,6 +220,7 @@ impl Broadcaster {
         let Some(sub) = self.sub_mut(id) else { return };
         if let Some(room) = channel.strip_prefix("room:") {
             sub.rooms.remove(room);
+            sub.flags.remove(room);
         } else if let Some(room) = channel.strip_prefix("roomMap2:") {
             sub.map_rooms.remove(room);
         } else if channel.starts_with("mapVisual:") {
@@ -267,7 +277,9 @@ impl Broadcaster {
     }
 
     /// Computes room diffs ONCE per subscribed room and pushes frames to subscribers.
-    pub fn broadcast(&mut self, report: &TickReport) -> usize {
+    ///
+    /// Flags are only told to the player who placed them, also when nothing else in the room changed.
+    pub fn broadcast(&mut self, report: &TickReport, flags: &PlayerFlags) -> usize {
         if self.subs.is_empty() {
             return 0;
         }
@@ -284,7 +296,7 @@ impl Broadcaster {
             }
         }
 
-        let mut payloads: HashMap<String, String> = HashMap::new();
+        let mut payloads: HashMap<String, (String, String)> = HashMap::new();
         for room_name in needed {
             let Some(snap) = report.view.rooms.get(&room_name) else {
                 continue;
@@ -295,20 +307,37 @@ impl Broadcaster {
                 // Whoever follows the room knows the players of its last message.
                 let known = users_in(prev);
                 let new: BTreeSet<&str> = users_in(&snap.objects).difference(&known).copied().collect();
-                let msg = room_message(&room_name, &diff.to_json_string(), &names(&new, &report.view), report.game_time);
-                payloads.insert(room_name.clone(), msg);
+                payloads.insert(room_name.clone(), (diff.to_json_string(), names(&new, &report.view)));
             }
             self.baselines.insert(room_name, snap.objects.clone());
         }
 
         let mut pushed = 0usize;
-        self.subs.retain(|s| {
+        // Clients without flags in a room all get the same message, so it is written once.
+        let mut plain: HashMap<String, String> = HashMap::new();
+        self.subs.retain_mut(|s| {
             for r in &s.rooms {
-                if let Some(msg) = payloads.get(r) {
-                    if !s.send(msg.clone()) {
-                        return false;
-                    }
-                    pushed += 1;
+                let own = s.user_id.as_deref().map(|user| flags.data(user, r)).unwrap_or_default();
+                let is_new = s.flags.get(r).map_or("", String::as_str) != own;
+                let payload = payloads.get(r);
+                if payload.is_none() && !is_new {
+                    continue;
+                }
+                let (objects, users) = payload.map_or(("{}", ""), |(objects, users)| (objects, users));
+                let msg = if own.is_empty() && !is_new {
+                    let write = || room_message(r, objects, users, "", report.game_time);
+                    plain.entry(r.clone()).or_insert_with(write).clone()
+                } else {
+                    room_message(r, objects, users, &flags_part(&own), report.game_time)
+                };
+                if !s.send(msg) {
+                    return false;
+                }
+                pushed += 1;
+                if own.is_empty() {
+                    s.flags.remove(r);
+                } else if is_new {
+                    s.flags.insert(r.clone(), own);
                 }
             }
             true
@@ -389,8 +418,15 @@ fn names(ids: &BTreeSet<&str>, view: &WorldView) -> String {
     out
 }
 
-fn room_message(room: &str, objects: &str, users: &str, game_time: u64) -> String {
-    format!(r#"["room:{room}",{{"objects":{objects}{users},"gameTime":{game_time}}}]"#)
+/// The `flags` of a room message. An empty text tells the client that its last flag is gone.
+fn flags_part(own: &str) -> String {
+    let mut out = String::from(r#","flags":"#);
+    json::write_json_string(&mut out, own);
+    out
+}
+
+fn room_message(room: &str, objects: &str, users: &str, flags: &str, game_time: u64) -> String {
+    format!(r#"["room:{room}",{{"objects":{objects}{users}{flags},"gameTime":{game_time}}}]"#)
 }
 
 fn escape_html(s: &str) -> String {
@@ -433,12 +469,12 @@ mod tests {
             users: HashMap::new(),
             market_orders: Arc::new(Vec::new()),
         });
-        assert_eq!(bc.broadcast(&TickReport { game_time: 1, view: v1.clone(), active_rooms: vec!["W0N0".into()] }), 1);
+        assert_eq!(bc.broadcast(&TickReport { game_time: 1, view: v1.clone(), active_rooms: vec!["W0N0".into()] }, &PlayerFlags::default()), 1);
         let msg1 = rx.recv().unwrap();
         assert!(msg1.contains("room:W0N0") && msg1.contains("1500"));
 
         // Pointer-equal snapshot produces zero diff.
-        assert_eq!(bc.broadcast(&TickReport { game_time: 2, view: v1, active_rooms: vec![] }), 0);
+        assert_eq!(bc.broadcast(&TickReport { game_time: 2, view: v1, active_rooms: vec![] }, &PlayerFlags::default()), 0);
 
         // Updated energy emits minimal delta.
         obj.set(atom!("energy"), Val::Num(1490.0));
@@ -451,7 +487,7 @@ mod tests {
             users: HashMap::new(),
             market_orders: Arc::new(Vec::new()),
         });
-        assert_eq!(bc.broadcast(&TickReport { game_time: 3, view: v2, active_rooms: vec!["W0N0".into()] }), 1);
+        assert_eq!(bc.broadcast(&TickReport { game_time: 3, view: v2, active_rooms: vec!["W0N0".into()] }, &PlayerFlags::default()), 1);
         let msg2 = rx.recv().unwrap();
         assert!(msg2.contains("1490"));
         assert!(!msg2.contains("\"type\""));
@@ -481,7 +517,7 @@ mod tests {
         let users = |msg: String| json::parse(&msg).unwrap().as_arr().unwrap()[1].get("users").map(|u| u.to_json_string());
 
         let own = r#"{"_id":"c","type":"controller","user":"u1","sign":{"user":"u2","text":"hi"}}"#;
-        bc.subscribe(1, "room:W1N1", &view(1, &[own]));
+        bc.subscribe(1, "room:W1N1", &view(1, &[own]), &PlayerFlags::default());
         let told = users(rx.recv().unwrap()).unwrap();
         for part in [r#""username":"Ann","badge":{"type":5}"#, r#""username":"Bob""#, "Invader", "Source Keeper"] {
             assert!(told.contains(part), "{part} in {told}");
@@ -490,13 +526,49 @@ mod tests {
 
         let creep = r#"{"_id":"d","type":"creep","user":"u3"}"#;
         let mut tick = |t: u64, objects: &[&str]| {
-            bc.broadcast(&TickReport { game_time: t, view: view(t, objects), active_rooms: vec![] });
+            bc.broadcast(&TickReport { game_time: t, view: view(t, objects), active_rooms: vec![] }, &PlayerFlags::default());
             users(rx.recv().unwrap())
         };
         assert_eq!(tick(2, &[own, creep]).unwrap(), r#"{"u3":{"_id":"u3","username":"Cid"}}"#);
         assert_eq!(tick(3, &[own, r#"{"_id":"d","type":"creep","user":"u3","x":4}"#]), None, "nobody is new");
         let reserved = r#"{"_id":"e","type":"controller","reservation":{"user":"u4"}}"#;
         assert!(tick(4, &[own, reserved]).unwrap().contains("Dee"));
+    }
+
+    #[test]
+    fn a_player_sees_only_their_own_flags_and_every_change_of_them() {
+        let objects = vec![Doc::new(1, json_obj(r#"{"_id":"s","type":"source"}"#))];
+        let view = Arc::new(WorldView {
+            game_time: 1,
+            rooms: Arc::new(HashMap::from([("W1N1".into(), Arc::new(RoomSnapshot::new("W1N1".into(), objects)))])),
+            users: HashMap::new(),
+            market_orders: Arc::new(Vec::new()),
+        });
+        let mut flags = PlayerFlags::default();
+        flags.import("u1", "W1N1", "home~2~1~11~12");
+        let mut bc = Broadcaster::new();
+        let (tx, own) = channel();
+        let (tx2, other) = channel();
+        bc.add_subscriber(Subscriber { user_id: Some("u1".into()), ..Subscriber::new(1, tx) });
+        bc.add_subscriber(Subscriber { user_id: Some("u2".into()), ..Subscriber::new(2, tx2) });
+        let told = |msg: String| json::parse(&msg).unwrap().as_arr().unwrap()[1].get("flags").and_then(|f| f.as_str().map(String::from));
+
+        bc.subscribe(1, "room:W1N1", &view, &flags);
+        bc.subscribe(2, "room:W1N1", &view, &flags);
+        assert_eq!(told(own.recv().unwrap()).as_deref(), Some("home~2~1~11~12"));
+        assert_eq!(told(other.recv().unwrap()).as_deref(), Some(""), "somebody else's flag");
+
+        // The room itself stands still, so only a changed flag is worth a message.
+        let mut tick = |flags: &PlayerFlags| bc.broadcast(&TickReport { game_time: 2, view: view.clone(), active_rooms: vec![] }, flags);
+        assert_eq!(tick(&flags), 0);
+        flags.import("u1", "W1N1", "more~3~1~21~12");
+        assert_eq!(tick(&flags), 1);
+        assert_eq!(told(own.recv().unwrap()).as_deref(), Some("home~2~1~11~12|more~3~1~21~12"));
+        flags.clear_room("u1", "W1N1");
+        assert_eq!(tick(&flags), 1);
+        assert_eq!(told(own.recv().unwrap()).as_deref(), Some(""), "the last flag is gone");
+        assert_eq!(tick(&flags), 0);
+        assert!(other.try_recv().is_err());
     }
 
     fn json_obj(text: &str) -> Obj {
