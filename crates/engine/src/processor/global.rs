@@ -47,10 +47,10 @@ fn cross_rooms(world: &mut World, rooms: &mut RoomEdits) {
     world.index.movers = waiting;
 }
 
+/// A room without objects has no entry in `rooms`, and is as open as any other.
 fn is_accessible(world: &World, room: &str) -> bool {
     let Some(i) = world.meta.index_of(room) else { return false };
-    world.rooms.contains_key(room)
-        && world.meta.statuses[i] == RoomStatus::Normal
+    world.meta.statuses[i] == RoomStatus::Normal
         && world.meta.open_times[i].is_none_or(|opens| opens < world.policy.vclock.now_ms())
 }
 

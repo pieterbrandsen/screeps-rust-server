@@ -106,7 +106,7 @@ object goes into the history of the next tick, except a pile, and what dies on i
 ## P5: global
 
 What reaches beyond one room, in `crates/engine/src/processor/global.rs::process_global`: creeps that cross into another room, power
-creeps, and the market.
+creeps, and the market. A creep crosses into every open room, also one without objects; before a closed one it waits on the edge.
 
 ## P6: next time
 

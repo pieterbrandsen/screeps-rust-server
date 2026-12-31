@@ -312,6 +312,27 @@ fn a_flag_can_move_to_a_room_without_objects() {
     assert_eq!(flags(&w, "owner"), r#"[{"user":"owner","room":"E2N1","data":"far~1~1~25~25"}]"#);
 }
 
+/// A highway room holds nothing most of the time, and then has no entry in `rooms`.
+#[test]
+fn a_creep_walks_into_a_room_without_objects_but_not_into_a_closed_one() {
+    let edge = CREEP.replace(r#""x":5"#, r#""x":48"#);
+    for (status, second_step, places) in [
+        (RoomStatus::Normal, 3, [("E2N1", 0.0), ("E2N1", 1.0)]),
+        (RoomStatus::OutOfBorders, 7, [("E1N1", 49.0), ("E1N1", 48.0)]),
+    ] {
+        let mut w = world(2, &[&edge]);
+        let (x, y) = engine::common::room_name_to_xy("E2N1").unwrap();
+        w.meta.insert("E2N1".into(), x, y, status);
+        let plain = Arc::new(RoomTerrain::from_row_major_digits(&[b'0'; 2500]));
+        Arc::get_mut(&mut w.terrain).unwrap().insert("E2N1".into(), plain);
+        for (direction, place) in [3, second_step].into_iter().zip(places) {
+            tick_with(&mut w, "guest", &[], &[("cr", "move", &format!(r#"{{"direction":{direction}}}"#))]);
+            let creeps: Vec<_> = w.objects_of("guest").into_iter().map(|(room, d)| (room, num(&d.obj, "x"))).collect();
+            assert_eq!(creeps, [place]);
+        }
+    }
+}
+
 #[test]
 fn a_construction_site_alone_does_not_show_its_player_the_room() {
     let mut w = world(2, &[]);
