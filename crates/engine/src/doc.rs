@@ -6,10 +6,11 @@
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use crate::world::DocFacts;
 use std::sync::{Arc, Mutex, OnceLock};
 use util::hash::{FxHashMap, FxHasher};
 use util::json::{self, Json};
-use util::num::format_json_number;
+use util::num::write_json_number;
 
 // ---------------------------------------------------------------------------
 // Atom: globally interned property key string
@@ -46,6 +47,12 @@ impl Atom {
     #[inline]
     pub fn ptr_eq(&self, other: &Atom) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::borrow::Borrow<str> for Atom {
+    fn borrow(&self) -> &str {
+        &self.0
     }
 }
 
@@ -300,7 +307,7 @@ impl Val {
             Val::Undef | Val::Null => out.push_str("null"),
             Val::Bool(true) => out.push_str("true"),
             Val::Bool(false) => out.push_str("false"),
-            Val::Num(n) => out.push_str(&format_json_number(*n)),
+            Val::Num(n) => write_json_number(out, *n),
             Val::Str(s) => json::write_json_string(out, s),
             Val::Arr(items) => {
                 out.push('[');
@@ -435,6 +442,7 @@ pub struct Doc {
     pub seq: u64,
     pub obj: Obj,
     json: OnceLock<Box<str>>,
+    facts: OnceLock<DocFacts>,
 }
 
 pub type DocRef = Arc<Doc>;
@@ -445,6 +453,7 @@ impl Doc {
             seq,
             obj,
             json: OnceLock::new(),
+            facts: OnceLock::new(),
         })
     }
 
@@ -456,6 +465,11 @@ impl Doc {
     #[inline]
     pub fn get(&self, key: &str) -> Option<&Val> {
         self.obj.get(key)
+    }
+
+    /// What the world looks up in this object again and again, read from it once.
+    pub fn facts(&self) -> &DocFacts {
+        self.facts.get_or_init(|| DocFacts::of(&self.obj))
     }
 
     /// Returns cached ASCII/UTF-8 JSON representation, computing lazily on first access.

@@ -5,7 +5,7 @@
 use crate::constants::{
     CONTROLLER_RESERVE_MAX, EFFECT_COLLAPSE_TIMER, EFFECT_INVULNERABILITY, INVADER_CORE_CONTROLLER_DOWNGRADE, TOWER_ENERGY_COST,
 };
-use crate::doc::{DocRef, Obj, Val};
+use crate::doc::{Atom, DocRef, Obj, Val};
 use crate::ids::IdGen;
 use crate::policy::Policy;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
@@ -282,43 +282,112 @@ pub struct RoomSnapshot {
     pub observed: Vec<(String, String)>,
 }
 
-/// The earliest tick on which a timer of this object runs out by itself. Every rule acts on the tick
-/// before the time that its timer shows.
-fn next_timer(doc: &DocRef) -> u64 {
-    let time = |v: Option<&Val>| match v.and_then(Val::as_f64) {
-        Some(t) if t > 0.0 => (t as u64).saturating_sub(1),
-        _ => u64::MAX,
-    };
-    let inner = |key: &str, timer: &str| time(doc.get(key).and_then(Val::as_obj).and_then(|o| o.get(timer)));
-    const TIMERS: [&str; 8] = [
-        "ageTime", "nextRegenerationTime", "downgradeTime", "decayTime", "nextDecayTime", "nextSpawnTime", "landTime",
-        "deployTime",
-    ];
-    let mut next = TIMERS.iter().map(|key| time(doc.get(key))).min().unwrap_or(u64::MAX);
-    next = next.min(inner("spawning", "spawnTime")).min(inner("reservation", "endTime"));
-    let effects: Vec<&Val> = match doc.get("effects") {
-        Some(Val::Arr(all)) => all.iter().collect(),
-        Some(Val::Obj(all)) => all.entries.iter().map(|(_, e)| e).collect(),
-        _ => Vec::new(),
-    };
-    let mut has_power = false;
-    for e in effects.into_iter().filter_map(Val::as_obj) {
-        match e.get("effect").and_then(Val::as_f64) {
-            Some(EFFECT_COLLAPSE_TIMER) => next = next.min(time(e.get("endTime"))),
-            // Nothing happens when it runs out.
-            Some(EFFECT_INVULNERABILITY) => {}
-            _ => has_power = true,
+/// The kinds of objects that say something about their whole room.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DocKind {
+    Core,
+    Controller,
+    Site,
+    Other,
+}
+
+/// What a room looks up in each of its objects whenever one of them changed (`Doc::facts`).
+#[derive(Debug)]
+pub struct DocFacts {
+    pub id: Option<Atom>,
+    /// The action log of the object is not empty.
+    pub has_actions: bool,
+    user: Option<Atom>,
+    kind: DocKind,
+    is_observing: bool,
+    /// The earliest tick on which a timer of this object runs out by itself. Every rule acts on the
+    /// tick before the time that its timer shows.
+    next_timer: u64,
+}
+
+impl DocFacts {
+    pub fn of(obj: &Obj) -> Self {
+        let time = |v: Option<&Val>| match v.and_then(Val::as_f64) {
+            Some(t) if t > 0.0 => (t as u64).saturating_sub(1),
+            _ => u64::MAX,
+        };
+        let mut facts = DocFacts {
+            id: None,
+            has_actions: false,
+            user: None,
+            kind: DocKind::Other,
+            is_observing: false,
+            next_timer: u64::MAX,
+        };
+        // Some things follow the clock or a period instead of one moment.
+        let mut is_always_due = false;
+        for (key, val) in &obj.entries {
+            let inner = |timer: &str| time(val.as_obj().and_then(|o| o.get(timer)));
+            let next = match key.as_str() {
+                "_id" => {
+                    facts.id = val.as_str().map(Atom::new);
+                    continue;
+                }
+                "user" => {
+                    facts.user = val.as_str().map(Atom::new);
+                    continue;
+                }
+                "type" => {
+                    facts.kind = match val.as_str() {
+                        Some("invaderCore") => DocKind::Core,
+                        Some("controller") => DocKind::Controller,
+                        Some("constructionSite") => DocKind::Site,
+                        _ => DocKind::Other,
+                    };
+                    continue;
+                }
+                "actionLog" => {
+                    facts.has_actions = val.as_obj().is_some_and(|all| all.entries.iter().any(|(_, action)| !action.is_null()));
+                    continue;
+                }
+                "observeRoom" => {
+                    facts.is_observing = val.as_str().is_some();
+                    is_always_due |= facts.is_observing;
+                    continue;
+                }
+                "unstableDate" => {
+                    is_always_due |= val.as_f64().is_some();
+                    continue;
+                }
+                "decayTime" => {
+                    is_always_due |= val.as_obj().is_some();
+                    time(Some(val))
+                }
+                "ageTime" | "nextRegenerationTime" | "downgradeTime" | "nextDecayTime" | "nextSpawnTime" | "landTime"
+                | "deployTime" => time(Some(val)),
+                "spawning" => inner("spawnTime"),
+                "reservation" => inner("endTime"),
+                "effects" => {
+                    let effects: Vec<&Val> = match val {
+                        Val::Arr(all) => all.iter().collect(),
+                        Val::Obj(all) => all.entries.iter().map(|(_, e)| e).collect(),
+                        _ => Vec::new(),
+                    };
+                    let mut next = u64::MAX;
+                    for e in effects.into_iter().filter_map(Val::as_obj) {
+                        match e.get("effect").and_then(Val::as_f64) {
+                            Some(EFFECT_COLLAPSE_TIMER) => next = next.min(time(e.get("endTime"))),
+                            // Nothing happens when it runs out.
+                            Some(EFFECT_INVULNERABILITY) => {}
+                            _ => is_always_due = true,
+                        }
+                    }
+                    next
+                }
+                _ => continue,
+            };
+            facts.next_timer = facts.next_timer.min(next);
         }
+        if is_always_due {
+            facts.next_timer = 0;
+        }
+        facts
     }
-    // These follow the clock or a period instead of one moment.
-    if has_power
-        || matches!(doc.get("observeRoom"), Some(Val::Str(_)))
-        || doc.get("unstableDate").and_then(Val::as_f64).is_some()
-        || matches!(doc.get("decayTime"), Some(Val::Obj(_)))
-    {
-        return 0;
-    }
-    next
 }
 
 impl RoomSnapshot {
@@ -329,16 +398,17 @@ impl RoomSnapshot {
         let mut observed = Vec::new();
         let mut core = None;
         for d in &objects {
-            if d.get("type").and_then(Val::as_str) == Some("invaderCore") {
+            let facts = d.facts();
+            if facts.kind == DocKind::Core {
                 core = Some(d);
             }
-            if controller_user.is_none() && d.get("type").and_then(Val::as_str) == Some("controller") {
-                controller_user = d.get("user").and_then(Val::as_str).map(String::from);
+            if controller_user.is_none() && facts.kind == DocKind::Controller {
+                controller_user = facts.user.as_ref().map(Atom::to_string);
                 controller_level = d.get("level").and_then(Val::as_f64).unwrap_or(0.0) as u8;
             }
-            timer = timer.min(next_timer(d));
-            if let (Some(user), Some(room)) =
-                (d.get("user").and_then(Val::as_str), d.get("observeRoom").and_then(Val::as_str))
+            timer = timer.min(facts.next_timer);
+            if let (true, Some(user), Some(room)) =
+                (facts.is_observing, &facts.user, d.get("observeRoom").and_then(Val::as_str))
             {
                 observed.push((user.to_string(), room.to_string()));
             }
@@ -582,41 +652,29 @@ pub struct AccessSnapshot {
     pub accessible_rooms: HashMap<String, Vec<String>>, // room -> userIds
 }
 
-/// The player who sees the room because of this object. A construction site gives no vision.
-pub fn vision_owner(obj: &Obj) -> Option<&str> {
-    if obj.get("type").and_then(Val::as_str) == Some("constructionSite") {
-        return None;
-    }
-    obj.get("user").and_then(Val::as_str)
-}
-
-fn site_owner(obj: &Obj) -> Option<&str> {
-    let is_site = obj.get("type").and_then(Val::as_str) == Some("constructionSite");
-    is_site.then(|| obj.get("user").and_then(Val::as_str)).flatten()
-}
-
-/// Brings up to date which players `owner` finds in this room. Returns whether there is one.
-fn index_owners(
-    index: &mut HashMap<String, HashSet<String>>, room: &RoomSnapshot, owner: fn(&Obj) -> Option<&str>,
-) -> bool {
-    for doc in &room.objects {
-        let Some(user) = owner(&doc.obj) else { continue };
-        if !index.get(user).is_some_and(|rooms| rooms.contains(&room.name)) {
-            index.entry(user.to_string()).or_default().insert(room.name.clone());
-        }
-    }
-    let mut has_owner = false;
-    for (user, rooms) in index.iter_mut() {
-        if rooms.contains(&room.name) {
-            if room.objects.iter().any(|d| owner(&d.obj) == Some(user.as_str())) {
-                has_owner = true;
-            } else {
-                rooms.remove(&room.name);
+/// Brings up to date which players have something in this room: construction sites, or with
+/// `is_site` false anything else, which shows them the room. Returns whether there is such a player.
+fn index_owners(index: &mut HashMap<String, HashSet<String>>, room: &RoomSnapshot, is_site: bool) -> bool {
+    let mut owners: Vec<&Atom> = Vec::new();
+    for facts in room.objects.iter().map(|d| d.facts()).filter(|facts| (facts.kind == DocKind::Site) == is_site) {
+        if let Some(user) = &facts.user {
+            if !owners.iter().any(|known| known.ptr_eq(user)) {
+                owners.push(user);
             }
         }
     }
-    index.retain(|_, rooms| !rooms.is_empty());
-    has_owner
+    for user in &owners {
+        if !index.get(user.as_str()).is_some_and(|rooms| rooms.contains(&room.name)) {
+            index.entry(user.to_string()).or_default().insert(room.name.clone());
+        }
+    }
+    index.retain(|user, rooms| {
+        if !owners.iter().any(|known| known.as_str() == user) {
+            rooms.remove(&room.name);
+        }
+        !rooms.is_empty()
+    });
+    !owners.is_empty()
 }
 
 /// Cross-room indexes maintained incrementally via P3 deltas.
@@ -787,8 +845,8 @@ impl World {
     /// Puts a room's new state in place, and brings up to date who sees it and when it is due.
     pub fn install_room(&mut self, snap: Arc<RoomSnapshot>) {
         let name = snap.name.clone();
-        let is_seen = index_owners(&mut self.index.presence, &snap, vision_owner);
-        index_owners(&mut self.index.sites, &snap, site_owner);
+        let is_seen = index_owners(&mut self.index.presence, &snap, false);
+        index_owners(&mut self.index.sites, &snap, true);
         // Nobody's presence wakes this room, so its own timers have to.
         if !is_seen {
             self.index.force_update.push(Reverse((snap.due(self.game_time() + 1), name.clone())));

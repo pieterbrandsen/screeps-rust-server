@@ -7,9 +7,9 @@
 
 use crate::atom;
 use crate::constants::*;
-use crate::doc::{Atom, Obj, Val};
+use crate::doc::{Atom, Id, Obj, Val};
 use crate::hooks::ProcessorHooks;
-use crate::live::{to_number, truthy, Node, RoomObjects, V};
+use crate::live::{seen_number, seen_truthy, to_number, truthy, Item, Node, RoomObjects, Seen, V};
 use crate::processor::movement::Movement;
 use crate::processor::rules;
 use crate::world::{RoomSnapshot, RoomTerrain, UserState};
@@ -79,7 +79,7 @@ pub struct Scope<'a> {
 // ---- reading and writing one object ----
 
 pub fn num(o: &Node, key: &str) -> f64 {
-    let v = to_number(&o.get(key));
+    let v = o.look(key, seen_number).unwrap_or_else(|| to_number(&o.get(key)));
     if v.is_nan() { 0.0 } else { v }
 }
 
@@ -88,11 +88,21 @@ pub fn put(o: &Node, key: Atom, value: f64) {
 }
 
 pub fn is(o: &Node, kind: &str) -> bool {
-    o.get("type").as_str() == Some(kind)
+    o.look("type", |v| v == Seen::Str(kind))
 }
 
 pub fn is_any(o: &Node, kinds: &[&str]) -> bool {
-    o.get("type").as_str().is_some_and(|t| kinds.contains(&t))
+    o.look("type", |v| matches!(v, Seen::Str(t) if kinds.contains(&t)))
+}
+
+/// The object's type, or nothing for one that no rule knows.
+pub fn kind_of(o: &Node) -> Id {
+    o.look("type", |v| if let Seen::Str(kind) = v { Id::try_from_str(kind) } else { None }).unwrap_or(Id::EMPTY)
+}
+
+/// Whether there is something other than an empty, zero or false value.
+pub fn has_set(o: &Node, key: &str) -> bool {
+    o.look(key, seen_truthy)
 }
 
 pub fn text(o: &Node, key: &str) -> String {
@@ -108,11 +118,21 @@ pub fn owner_of(o: &Node) -> Option<String> {
 }
 
 pub fn same_owner(a: &Node, b: &Node) -> bool {
-    owner_of(a) == owner_of(b)
+    a.look("user", |a| {
+        b.look("user", |b| match (a, b) {
+            (Seen::Str(a), Seen::Str(b)) => a == b,
+            (Seen::Str(_), _) | (_, Seen::Str(_)) => false,
+            _ => true,
+        })
+    })
+}
+
+pub fn has_owner(o: &Node) -> bool {
+    o.look("user", |v| matches!(v, Seen::Str(_)))
 }
 
 pub fn is_busy_spawning(o: &Node) -> bool {
-    truthy(&o.get("spawning"))
+    has_set(o, "spawning")
 }
 
 pub fn pos(o: &Node) -> (i32, i32) {
@@ -142,9 +162,10 @@ pub fn child(o: &Node, key: &'static str) -> Thing {
 }
 
 pub fn stored(o: &Node, resource: &str) -> f64 {
-    match o.get("store") {
-        V::Obj(store) => num(&store, resource),
-        _ => 0.0,
+    match o.look_inside("store", resource, seen_number) {
+        Some(n) if !n.is_nan() => n,
+        Some(_) => 0.0,
+        None => num(&child(o, "store"), resource),
     }
 }
 
@@ -192,30 +213,41 @@ pub fn parts(o: &Node) -> Vec<Thing> {
     }
 }
 
+/// The parts of a body, for `take` to read in place.
+fn look_at_parts<R>(o: &Node, take: impl FnOnce(&mut dyn DoubleEndedIterator<Item = Item>) -> R) -> R {
+    o.look_at_list("body", take)
+}
+
+pub fn count_parts(o: &Node) -> usize {
+    look_at_parts(o, |parts| parts.count())
+}
+
 pub fn has_part(o: &Node, kind: &str) -> bool {
-    parts(o).iter().any(|p| is(p, kind))
+    look_at_parts(o, |parts| parts.map(|p| p.is("type", kind)).any(|is| is))
 }
 
 pub fn live_parts(o: &Node, kind: &str) -> f64 {
-    parts(o).iter().filter(|p| is(p, kind) && num(p, "hits") > 0.0).count() as f64
+    look_at_parts(o, |parts| parts.filter(|p| p.is("type", kind) && p.num("hits") > 0.0).count() as f64)
 }
 
 /// Strength of all live `kind` parts, boosts included. A part hit earlier in this tick still counts.
 pub fn strength(o: &Node, kind: &str, action: &str, per_part: f64) -> f64 {
-    let live = |p: &Node| num(p, "hits") > 0.0 || num(p, "_oldHits") > 0.0;
-    parts(o).iter().filter(|p| is(p, kind) && live(p)).map(|p| per_part * part_boost(p, kind, action)).sum()
+    let live = |p: &Item| p.num("hits") > 0.0 || p.num("_oldHits") > 0.0;
+    look_at_parts(o, |parts| {
+        parts.filter(|p| p.is("type", kind) && live(p)).map(|p| per_part * part_boost(p, kind, action)).sum()
+    })
 }
 
-fn part_boost(part: &Node, kind: &str, action: &str) -> f64 {
-    let boost = part.get("boost");
-    boost.as_str().and_then(|b| rules::boost(kind, b, action)).unwrap_or(1.0)
+fn part_boost(part: Item, kind: &str, action: &str) -> f64 {
+    part.look("boost", |v| if let Seen::Str(b) = v { rules::boost(kind, b, action) } else { None }).unwrap_or(1.0)
 }
 
 /// Work done with `energy_steps` of energy: every step may be done by one boosted part, which adds
 /// its extra for free.
 pub fn boosted_work(o: &Node, action: &str, per_part: f64, steps: f64) -> f64 {
-    let mut extra: Vec<f64> =
-        parts(o).iter().filter(|p| is(p, "work")).map(|p| (part_boost(p, "work", action) - 1.0) * per_part).collect();
+    let mut extra: Vec<f64> = look_at_parts(o, |parts| {
+        parts.filter(|p| p.is("type", "work")).map(|p| (part_boost(p, "work", action) - 1.0) * per_part).collect()
+    });
     extra.sort_by(|a, b| b.total_cmp(a));
     (steps + extra.iter().take(steps.max(0.0) as usize).sum::<f64>()).floor()
 }
@@ -229,6 +261,9 @@ pub fn power_level(o: &Node, power: u32, now: u64, last_tick: bool) -> Option<f6
 }
 
 pub fn effects(o: &Node) -> Vec<Thing> {
+    if o.look("effects", |v| v != Seen::Nested) {
+        return Vec::new();
+    }
     match o.get("effects") {
         V::Arr(all) => all.borrow().iter().filter_map(|e| e.as_obj().cloned()).collect(),
         V::Obj(all) => all.keys().iter().filter_map(|k| all.get(k.as_str()).as_obj().cloned()).collect(),
@@ -272,7 +307,7 @@ pub fn recalc_body(creep: &Node) {
     }
     if !truthy(&creep.get("noCapacityRecalc")) {
         let carry = parts(creep).into_iter().filter(|p| is(p, "carry") && num(p, "hits") > 0.0);
-        let room = carry.map(|p| CARRY_CAPACITY.get() * part_boost(&p, "carry", "capacity")).sum();
+        let room = carry.map(|p| CARRY_CAPACITY.get() * part_boost(Item::Live(&p), "carry", "capacity")).sum();
         put(creep, atom!("storeCapacity"), room);
     }
 }
@@ -448,7 +483,7 @@ impl<'a> Scope<'a> {
     }
 
     pub fn owns_room(&self, o: &Node) -> bool {
-        self.controller.as_ref().is_some_and(|c| same_owner(c, o)) && owner_of(o).is_some()
+        self.controller.as_ref().is_some_and(|c| same_owner(c, o)) && has_owner(o)
     }
 
     pub fn in_safe_mode(&self) -> bool {
@@ -462,7 +497,7 @@ impl<'a> Scope<'a> {
 
     /// Whether the structure is one of those the controller's level keeps working: the closest ones.
     pub fn is_active(&self, structure: &Node) -> bool {
-        if owner_of(structure).is_none() {
+        if !has_owner(structure) {
             return true;
         }
         let Some(controller) = self.controller.clone().filter(|c| self.level() > 0 && same_owner(c, structure)) else {

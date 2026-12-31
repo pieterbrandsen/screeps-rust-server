@@ -11,7 +11,7 @@ use crate::atom;
 use crate::constants::{
     is_obstacle_type, CARRY_CAPACITY, TERRAIN_MASK_WALL,
 };
-use crate::live::{to_number, truthy, Node, RoomObjects, V};
+use crate::live::{seen_truthy, to_number, truthy, Item, Node, RoomObjects, Seen, V};
 use crate::world::RoomTerrain;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -264,55 +264,36 @@ impl Movement {
 }
 
 pub fn can_move(obj: &Rc<Node>) -> bool {
-    if obj.get("type").as_str() == Some("powerCreep") {
-        return true;
-    }
-    if truthy(&obj.get("_pulled")) {
+    if obj.look("type", |v| v == Seen::Str("powerCreep")) || obj.look("_pulled", seen_truthy) {
         return true;
     }
     let old_fatigue = to_number(&obj.get("_oldFatigue"));
     if old_fatigue.is_finite() && old_fatigue > 0.0 {
         return false;
     }
-    if let V::Arr(body) = obj.get("body") {
-        return body.borrow().iter().any(|p| {
-            p.get("type").as_str() == Some("move") && to_number(&p.get("hits")) > 0.0
-        });
-    }
-    false
+    obj.look_at_list("body", |parts| parts.map(|p| is_live(&p, "move")).any(|is| is))
+}
+
+fn is_live(part: &Item, kind: &str) -> bool {
+    part.is("type", kind) && part.num("hits") > 0.0
+}
+
+/// How many times as strong a boost makes the part, when it is one of `boosts`.
+fn boosted(part: &Item, boosts: [&str; 3]) -> f64 {
+    part.look("boost", |v| {
+        let at = boosts.iter().position(|b| v == Seen::Str(b));
+        at.map_or(1.0, |i| i as f64 + 2.0)
+    })
 }
 
 fn calc_move_effectiveness(obj: &Rc<Node>) -> f64 {
-    let mut power = 0.0;
-    if let V::Arr(body) = obj.get("body") {
-        for p in body.borrow().iter() {
-            if p.get("type").as_str() == Some("move") && to_number(&p.get("hits")) > 0.0 {
-                let mult = match p.get("boost").as_str() {
-                    Some("ZO") => 2.0,
-                    Some("ZHO2") => 3.0,
-                    Some("XZHO2") => 4.0,
-                    _ => 1.0,
-                };
-                power += mult;
-            }
-        }
-    }
-    power
+    obj.look_at_list("body", |parts| {
+        parts.filter(|p| is_live(p, "move")).map(|p| boosted(&p, ["ZO", "ZHO2", "XZHO2"])).fold(0.0, |all, one| all + one)
+    })
 }
 
 pub fn calc_non_carry_weight(obj: &Rc<Node>) -> usize {
-    match obj.get("body") {
-        V::Arr(body) => body
-            .borrow()
-            .iter()
-            .filter(|p| {
-                let t_v = p.get("type");
-                let t = t_v.as_str().unwrap_or("");
-                t != "move" && t != "carry"
-            })
-            .count(),
-        _ => 0,
-    }
+    obj.look_at_list("body", |parts| parts.filter(|p| !p.is("type", "move") && !p.is("type", "carry")).count())
 }
 
 /// Live carry weight computed from the **end** of `body` (vanilla `movement.js`).
@@ -329,25 +310,15 @@ pub fn calc_resources_weight(obj: &Rc<Node>) -> usize {
     if total_carry <= 0.0 {
         return 0;
     }
-    let mut weight = 0usize;
-    if let V::Arr(body) = obj.get("body") {
-        let items = body.borrow();
-        for part in items.iter().rev() {
+    obj.look_at_list("body", |parts| {
+        let mut weight = 0;
+        for part in parts.rev().filter(|p| is_live(p, "carry")) {
             if total_carry <= 0.0 {
                 break;
             }
-            if part.get("type").as_str() != Some("carry") || to_number(&part.get("hits")) <= 0.0 {
-                continue;
-            }
-            let boost = match part.get("boost").as_str() {
-                Some("KH") => 2.0,
-                Some("KH2O") => 3.0,
-                Some("XKH2O") => 4.0,
-                _ => 1.0,
-            };
-            total_carry -= total_carry.min(CARRY_CAPACITY.get() * boost);
+            total_carry -= total_carry.min(CARRY_CAPACITY.get() * boosted(&part, ["KH", "KH2O", "XKH2O"]));
             weight += 1;
         }
-    }
-    weight
+        weight
+    })
 }

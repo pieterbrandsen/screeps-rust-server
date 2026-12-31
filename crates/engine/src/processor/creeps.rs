@@ -587,7 +587,7 @@ pub fn step(s: &mut Scope, o: &Thing) {
         if let Some(road) = here.iter().find(|t| is(t, "road")) {
             rate = 1.0;
             let wear =
-                if is(o, "powerCreep") { ROAD_WEAROUT_POWER_CREEP } else { ROAD_WEAROUT * parts(o).len() as f64 };
+                if is(o, "powerCreep") { ROAD_WEAROUT_POWER_CREEP } else { ROAD_WEAROUT * count_parts(o) as f64 };
             put(road, atom!("nextDecayTime"), num(road, "nextDecayTime") - wear);
         }
         if !s.is_stopped_by_safe_mode(o) {
@@ -730,6 +730,9 @@ pub fn tick_creep(s: &mut Scope, creep: &Thing) {
 
 /// Damage that boosted TOUGH parts take away, counted from the front of the body.
 fn absorbed(creep: &Node, damage: f64) -> f64 {
+    if damage == 0.0 {
+        return 0.0;
+    }
     let (mut left, mut absorbed) = (damage, 0.0);
     let body = parts(creep);
     if !body.iter().any(|p| truthy(&p.get("boost"))) {
