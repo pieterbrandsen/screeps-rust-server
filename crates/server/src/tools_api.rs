@@ -294,6 +294,8 @@ pub fn version(state: &AppState) -> Json {
                 ("welcomeText", Json::Str("krebs-rs".into())),
                 ("customObjectTypes", empty()),
                 ("historyChunkSize", Json::Num(state.history_chunk_size as f64)),
+                // How many ticks back a client may ask for: older history is gone.
+                ("historyKeepTicks", Json::Num(state.history.config.keep_ticks as f64)),
                 ("renderer", object(vec![("resources", empty()), ("metadata", empty())])),
                 ("socketUpdateThrottle", Json::Num(200.0)),
                 ("features", Json::Arr(vec![object(vec![("name", Json::Str("auth".into())), ("version", Json::Num(1.0))])])),
@@ -410,6 +412,16 @@ mod tests {
         assert_eq!(answer("nothing"), r#"{"ok":1}"#);
         assert!(answer("a").contains("gz:"));
         assert!(answer("b.c").contains("Incorrect memory path"));
+    }
+
+    #[test]
+    fn the_version_says_how_long_history_is_kept() {
+        let (state, _) = crate::player_api::tests::server();
+        let config = modlist::builtins::HistoryConfig { chunk_size: 100, keep_ticks: 50_000 };
+        let mut g = state.lock().unwrap();
+        g.history = std::sync::Arc::new(modlist::builtins::HistoryStore::new(config));
+        let answer = version(&g);
+        assert_eq!(answer.get("serverData").and_then(|d| d.get("historyKeepTicks")), Some(&Json::Num(50_000.0)));
     }
 
     #[test]
