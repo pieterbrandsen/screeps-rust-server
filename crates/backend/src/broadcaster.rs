@@ -24,6 +24,8 @@ pub struct Subscriber {
     pub rooms: HashSet<String>,
     /// The player's own flags in those rooms, as they were last sent; a room without flags is left out.
     pub flags: HashMap<String, String>,
+    /// The places in which the client shows drawings of the last tick, so that it is told when they are gone.
+    pub drawn: HashSet<String>,
     /// The rooms whose dots this client follows on the world map.
     pub map_rooms: HashSet<String>,
     /// The player's own channels this client follows, such as `console`, `cpu` and `memory/a.b`.
@@ -42,6 +44,7 @@ impl Subscriber {
             user_id: None,
             rooms: HashSet::new(),
             flags: HashMap::new(),
+            drawn: HashSet::new(),
             map_rooms: HashSet::new(),
             own_channels: HashSet::new(),
             rights: None,
@@ -58,6 +61,20 @@ impl Subscriber {
         }
         self.tx.send(msg).is_ok()
     }
+
+    /// Notes whether the client now shows a drawing in this place, and tells whether it has to hear of it.
+    fn shows(&mut self, place: &str, is_drawn: bool) -> bool {
+        if is_drawn {
+            self.drawn.insert(place.to_string());
+            return true;
+        }
+        self.drawn.remove(place)
+    }
+
+    /// Drawings are the first to go when a client falls behind, and leave half of what may wait to other messages.
+    fn has_time_for(&self, drawing_len: usize) -> bool {
+        self.waiting.load(Ordering::Relaxed) + drawing_len <= MAX_WS_QUEUE_BYTES / 2
+    }
 }
 
 /// So many rooms a client has on its world map at once, and so many channels of its own.
@@ -66,6 +83,11 @@ const OWN_CHANNELS: usize = 60;
 
 /// The world map, among the channels a client follows.
 const MAP: &str = "map";
+/// What a bot draws in no room in particular shows in every room.
+const ALL_ROOMS: &str = "";
+
+/// What each player drew in the last tick, by place: a room, `ALL_ROOMS` or `MAP`.
+pub type Drawings = HashMap<String, HashMap<String, String>>;
 
 pub struct Broadcaster {
     pub user_room_limit: usize,
@@ -73,6 +95,7 @@ pub struct Broadcaster {
     baselines: HashMap<String, Vec<DocRef>>,
     /// The rooms as they were when their dots were last sent.
     dots: HashMap<String, Arc<RoomSnapshot>>,
+    drawings: Drawings,
     subs: Vec<Subscriber>,
 }
 
@@ -89,6 +112,7 @@ impl Broadcaster {
             socket_update_throttle: 1,
             baselines: HashMap::new(),
             dots: HashMap::new(),
+            drawings: HashMap::new(),
             subs: Vec::new(),
         }
     }
@@ -155,6 +179,41 @@ impl Broadcaster {
         (own().flat_map(|s| s.rooms.iter().cloned()).collect(), own().any(|s| s.own_channels.contains(MAP)))
     }
 
+    /// The places of which a player's own clients show the drawings. A bot is asked for no others.
+    pub fn watched_drawings(&self) -> HashMap<String, Vec<String>> {
+        let mut places: HashMap<&String, BTreeSet<&str>> = HashMap::new();
+        for sub in &self.subs {
+            let Some(user) = &sub.user_id else { continue };
+            if !sub.rooms.is_empty() {
+                places.entry(user).or_default().insert(ALL_ROOMS);
+                places.entry(user).or_default().extend(sub.rooms.iter().map(String::as_str));
+            }
+            if sub.own_channels.contains(MAP) {
+                places.entry(user).or_default().insert(MAP);
+            }
+        }
+        places.into_iter().map(|(user, all)| (user.clone(), all.into_iter().map(String::from).collect())).collect()
+    }
+
+    /// Takes what the players drew in this tick and sends each their own drawings on the world map. Those in rooms go
+    /// along with the rooms.
+    pub fn set_drawings(&mut self, drawings: Drawings) {
+        self.drawings = drawings;
+        let drawings = &self.drawings;
+        // A player can have many clients, so what they get is written once.
+        let mut written: HashMap<String, String> = HashMap::new();
+        self.subs.retain_mut(|s| {
+            let Some(user) = s.user_id.clone().filter(|_| s.own_channels.contains(MAP)) else { return true };
+            let drawing = drawings.get(&user).and_then(|d| d.get(MAP)).filter(|d| s.has_time_for(d.len()));
+            if !s.shows(MAP, drawing.is_some()) {
+                return true;
+            }
+            let Some(drawing) = drawing else { return s.send(map_drawing_message(&user, None)) };
+            let msg = written.entry(user).or_insert_with_key(|user| map_drawing_message(user, Some(drawing)));
+            s.send(msg.clone())
+        });
+    }
+
     pub fn send_all(&mut self, channel: &str, body: &str) {
         self.subs.retain(|s| s.send(format!(r#"["{channel}",{body}]"#)));
     }
@@ -170,6 +229,7 @@ impl Broadcaster {
             sub.own_channels.clear();
             sub.rooms.clear();
             sub.flags.clear();
+            sub.drawn.clear();
             sub.map_rooms.clear();
         }
         sub.user_id = user_id;
@@ -182,7 +242,11 @@ impl Broadcaster {
         let Some(user_id) = &sub.user_id else { return };
         if let Some(owner) = channel.strip_prefix("mapVisual:") {
             if owner.split('/').next() == Some(user_id) {
-                sub.own_channels.insert(MAP.into());
+                // The drawing itself comes with the next tick: until now nobody may have asked the bot for it.
+                let msg = map_drawing_message(user_id, None);
+                if sub.own_channels.insert(MAP.into()) {
+                    sub.send(msg);
+                }
             }
         } else if let Some(room) = channel.strip_prefix("roomMap2:") {
             let Some(snap) = view.rooms.get(room) else { return };
@@ -221,10 +285,12 @@ impl Broadcaster {
         if let Some(room) = channel.strip_prefix("room:") {
             sub.rooms.remove(room);
             sub.flags.remove(room);
+            sub.drawn.remove(room);
         } else if let Some(room) = channel.strip_prefix("roomMap2:") {
             sub.map_rooms.remove(room);
         } else if channel.starts_with("mapVisual:") {
             sub.own_channels.remove(MAP);
+            sub.drawn.remove(MAP);
         } else if let Some((_, topic)) = channel.split_once('/') {
             sub.own_channels.remove(topic);
         }
@@ -278,7 +344,7 @@ impl Broadcaster {
 
     /// Computes room diffs ONCE per subscribed room and pushes frames to subscribers.
     ///
-    /// Flags are only told to the player who placed them, also when nothing else in the room changed.
+    /// Flags and drawings are only told to the player they are of, also when nothing else in the room changed.
     pub fn broadcast(&mut self, report: &TickReport, flags: &PlayerFlags) -> usize {
         if self.subs.is_empty() {
             return 0;
@@ -313,22 +379,40 @@ impl Broadcaster {
         }
 
         let mut pushed = 0usize;
-        // Clients without flags in a room all get the same message, so it is written once.
+        // Clients without flags and drawings in a room all get the same message, so it is written once.
         let mut plain: HashMap<String, String> = HashMap::new();
+        let drawings = &self.drawings;
+        // The drawings of a player in a room, written once for all their clients.
+        let mut written: HashMap<(String, String), String> = HashMap::new();
         self.subs.retain_mut(|s| {
-            for r in &s.rooms {
+            let rooms = std::mem::take(&mut s.rooms);
+            for r in &rooms {
                 let own = s.user_id.as_deref().map(|user| flags.data(user, r)).unwrap_or_default();
                 let is_new = s.flags.get(r).map_or("", String::as_str) != own;
                 let payload = payloads.get(r);
-                if payload.is_none() && !is_new {
+                let drawn = s.user_id.as_deref().and_then(|user| drawings.get_key_value(user)).and_then(|(user, all)| {
+                    let parts = [ALL_ROOMS, r].map(|place| all.get(place).map_or("", String::as_str));
+                    let len = parts[0].len() + parts[1].len();
+                    (len > 0 && s.has_time_for(len)).then_some((user, parts))
+                });
+                let is_drawing_news = s.shows(r, drawn.is_some());
+                if payload.is_none() && !is_new && !is_drawing_news {
                     continue;
                 }
                 let (objects, users) = payload.map_or(("{}", ""), |(objects, users)| (objects, users));
-                let msg = if own.is_empty() && !is_new {
-                    let write = || room_message(r, objects, users, "", report.game_time);
+                let msg = if own.is_empty() && !is_new && drawn.is_none() {
+                    let write = || room_message(r, objects, users, &drawing_part(""), report.game_time);
                     plain.entry(r.clone()).or_insert_with(write).clone()
                 } else {
-                    room_message(r, objects, users, &flags_part(&own), report.game_time)
+                    let mut own_parts = flags_part(&own);
+                    match drawn {
+                        Some((user, parts)) => {
+                            let write = || drawing_part(&parts.concat());
+                            own_parts += written.entry((user.clone(), r.clone())).or_insert_with(write);
+                        }
+                        None => own_parts += &drawing_part(""),
+                    }
+                    room_message(r, objects, users, &own_parts, report.game_time)
                 };
                 if !s.send(msg) {
                     return false;
@@ -340,6 +424,7 @@ impl Broadcaster {
                     s.flags.insert(r.clone(), own);
                 }
             }
+            s.rooms = rooms;
             true
         });
         pushed
@@ -425,8 +510,27 @@ fn flags_part(own: &str) -> String {
     out
 }
 
-fn room_message(room: &str, objects: &str, users: &str, flags: &str, game_time: u64) -> String {
-    format!(r#"["room:{room}",{{"objects":{objects}{users}{flags},"gameTime":{game_time}}}]"#)
+/// The `visual` of a room message. Every tick has its own, so an empty text ends what the last one showed.
+fn drawing_part(drawing: &str) -> String {
+    let mut out = String::from(r#","visual":"#);
+    json::write_json_string(&mut out, drawing);
+    out
+}
+
+/// Without a drawing it holds `null`, as on the official server.
+fn map_drawing_message(user: &str, drawing: Option<&String>) -> String {
+    let mut out = format!(r#"["mapVisual:{user}","#);
+    match drawing {
+        Some(drawing) => json::write_json_string(&mut out, drawing),
+        None => out.push_str("null"),
+    }
+    out.push(']');
+    out
+}
+
+/// `own` holds the parts that are for one player only.
+fn room_message(room: &str, objects: &str, users: &str, own: &str, game_time: u64) -> String {
+    format!(r#"["room:{room}",{{"objects":{objects}{users}{own},"gameTime":{game_time}}}]"#)
 }
 
 fn escape_html(s: &str) -> String {
@@ -569,6 +673,74 @@ mod tests {
         assert_eq!(told(own.recv().unwrap()).as_deref(), Some(""), "the last flag is gone");
         assert_eq!(tick(&flags), 0);
         assert!(other.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_player_sees_only_their_own_drawings_and_only_for_their_tick() {
+        let objects = vec![Doc::new(1, json_obj(r#"{"_id":"s","type":"source"}"#))];
+        let snap = |name: &str| (name.to_string(), Arc::new(RoomSnapshot::new(name.into(), objects.clone())));
+        let view = Arc::new(WorldView {
+            game_time: 1,
+            rooms: Arc::new(HashMap::from([snap("W1N1"), snap("W2N1")])),
+            users: HashMap::new(),
+            market_orders: Arc::new(Vec::new()),
+        });
+        let flags = PlayerFlags::default();
+        let mut bc = Broadcaster::new();
+        let (tx, own) = channel();
+        let (tx2, other) = channel();
+        bc.add_subscriber(Subscriber { user_id: Some("u1".into()), ..Subscriber::new(1, tx) });
+        bc.add_subscriber(Subscriber { user_id: Some("u2".into()), ..Subscriber::new(2, tx2) });
+        assert!(bc.watched_drawings().is_empty(), "nobody looks at anything");
+        bc.subscribe(1, "room:W1N1", &view, &flags);
+        bc.subscribe(1, "mapVisual:u1", &view, &flags);
+        bc.subscribe(2, "room:W1N1", &view, &flags);
+        bc.subscribe(2, "mapVisual:u1", &view, &flags);
+        let places = |all: &[&str]| all.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        assert_eq!(bc.watched_drawings(), HashMap::from([("u1".into(), places(&["", "W1N1", "map"])), ("u2".into(), places(&["", "W1N1"]))]));
+        assert!(own.recv().unwrap().starts_with(r#"["room:W1N1""#));
+        assert_eq!(own.recv().unwrap(), r#"["mapVisual:u1",null]"#);
+        bc.subscribe(1, "mapVisual:u1", &view, &flags);
+        assert!(own.try_recv().is_err(), "it follows the map already");
+        other.recv().unwrap();
+
+        // The room stands still, so every message is about a drawing.
+        let mut tick = |drawn: &[(&str, &str, &str)]| {
+            let mut drawings = Drawings::new();
+            for (user, place, text) in drawn {
+                drawings.entry(user.to_string()).or_default().insert(place.to_string(), text.to_string());
+            }
+            bc.set_drawings(drawings);
+            bc.broadcast(&TickReport { game_time: 2, view: view.clone(), active_rooms: vec![] }, &flags);
+            (own.try_iter().collect::<Vec<_>>(), other.try_iter().collect::<Vec<_>>())
+        };
+        let room = |visual: &str| format!(r#"["room:W1N1",{{"objects":{{}}{visual},"gameTime":2}}]"#);
+        let nothing = Vec::<String>::new();
+        assert_eq!(tick(&[]), (nothing.clone(), nothing.clone()));
+        let drawn = [("u1", "", "all\n"), ("u1", "W1N1", "\"here\"\n"), ("u1", "W2N1", "elsewhere\n"), ("u1", "map", "far\n")];
+        let shown = vec![r#"["mapVisual:u1","far\n"]"#.to_string(), room(r#","flags":"","visual":"all\n\"here\"\n""#)];
+        assert_eq!(tick(&drawn), (shown.clone(), nothing.clone()));
+        assert_eq!(tick(&drawn), (shown, nothing.clone()), "the same drawing is of a new tick");
+        assert_eq!(tick(&[("u2", "W1N1", "mine"), ("u2", "map", "mine")]), (
+            vec![r#"["mapVisual:u1",null]"#.to_string(), room(r#","visual":"""#)],
+            vec![room(r#","flags":"","visual":"mine""#)],
+        ));
+        assert_eq!(tick(&[]), (nothing.clone(), vec![room(r#","visual":"""#)]));
+        assert_eq!(tick(&[]), (nothing.clone(), nothing));
+    }
+
+    #[test]
+    fn a_client_that_is_behind_goes_without_drawings_and_stays() {
+        let mut bc = Broadcaster::new();
+        let (tx, rx) = channel();
+        bc.add_subscriber(Subscriber { user_id: Some("u1".into()), own_channels: HashSet::from([MAP.into()]), ..Subscriber::new(1, tx) });
+        let drawings = || Drawings::from([("u1".into(), HashMap::from([(MAP.into(), "x".repeat(1_000_000))]))]);
+        for _ in 0..20 {
+            bc.set_drawings(drawings());
+        }
+        bc.send_all("news", &"9".repeat(1_500_000));
+        assert!(bc.has_subscribers(), "other messages still fit");
+        assert!(rx.try_iter().filter(|m| m.len() > 1_000_000).count() < 5);
     }
 
     fn json_obj(text: &str) -> Obj {

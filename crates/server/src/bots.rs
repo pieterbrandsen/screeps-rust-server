@@ -69,10 +69,12 @@ impl Bots {
         Ok(Self {})
     }
 
-    pub fn run(&self, world: &World, job: &RunJob) -> RunOutput {
+    /// `places` are those of which somebody wants to see what the player draws.
+    #[cfg_attr(not(feature = "v8-runtime"), allow(unused_variables))]
+    pub fn run(&self, world: &World, job: &RunJob, places: &[String]) -> RunOutput {
         #[cfg(feature = "v8-runtime")]
         if job.runner_mode != STARTER_MODE {
-            return self.js.run(world, job);
+            return self.js.run(world, job, places);
         }
         NativeBotRunner::new(StarterNativeBot).run(world, job)
     }

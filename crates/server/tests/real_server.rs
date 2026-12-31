@@ -201,3 +201,117 @@ fn a_killed_server_goes_on_from_its_last_save() {
     let is_newer = || std::fs::metadata(dir.0.join("data/world.bin")).ok()?.modified().ok().filter(|t| *t > before);
     wait_for("a save by itself", is_newer);
 }
+
+/// A player's client on the game's socket.
+struct Client(TcpStream);
+
+impl Client {
+    fn new(server: &Server, token: &str, channels: &[String]) -> Self {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.http)).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        let ask = "GET /socket/websocket HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        stream.write_all(ask.as_bytes()).unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let mut client = Self(stream);
+        client.say(&format!("auth {token}"));
+        for channel in channels {
+            client.say(&format!("subscribe {channel}"));
+        }
+        client
+    }
+
+    fn say(&mut self, line: &str) {
+        // A mask of zeros leaves the text as it is.
+        let mut frame = vec![0x81, 0x80 | 126, (line.len() >> 8) as u8, line.len() as u8, 0, 0, 0, 0];
+        frame.extend(line.as_bytes());
+        self.0.write_all(&frame).unwrap();
+    }
+
+    fn hear(&mut self) -> String {
+        let mut head = [0u8; 2];
+        self.0.read_exact(&mut head).unwrap();
+        let mut long = [0u8; 8];
+        let len = match head[1] & 127 {
+            126 => {
+                self.0.read_exact(&mut long[6..]).unwrap();
+                u64::from_be_bytes(long)
+            }
+            127 => {
+                self.0.read_exact(&mut long).unwrap();
+                u64::from_be_bytes(long)
+            }
+            short => short as u64,
+        };
+        let mut body = vec![0; len as usize];
+        self.0.read_exact(&mut body).unwrap();
+        String::from_utf8_lossy(&body).into_owned()
+    }
+
+    /// What the next messages on one channel say, as many as are asked for.
+    fn hear_on(&mut self, channel: &str, count: usize) -> Vec<Json> {
+        let start = Instant::now();
+        let mut found = Vec::new();
+        while found.len() < count {
+            assert!(start.elapsed() < PATIENCE, "waited too long for {channel}, got {found:?}");
+            let Ok(Json::Arr(message)) = json::parse(&self.hear()) else { continue };
+            if message[0].as_str() == Some(channel) {
+                found.push(message[1].clone());
+            }
+        }
+        found
+    }
+}
+
+#[test]
+fn a_client_gets_what_its_own_bot_draws_and_nobody_elses() {
+    let dir = Folder::new("drawings");
+    let server = Server::start(&dir.0, 0);
+    let (_, rooms) = server.api("GET", "/api/game/rooms", "", "");
+    let rooms: Vec<&str> = rooms.get("rooms").unwrap().as_arr().unwrap().iter().filter_map(Json::as_str).collect();
+    let tiles: Vec<_> = rooms.iter().flat_map(|room| (20..30).map(move |x| format!(r#"{{"room":"{room}","x":{x},"y":22}}"#))).collect();
+    let player = |name: &str| {
+        let account = format!(r#"{{"username":"{name}","password":"secret","email":"{name}"}}"#);
+        let token = token_of(&server.api("POST", "/api/register/submit", "", &account).1);
+        let main = format!(
+            "new RoomVisual().text('{name} all', 1, 1); for (const n in Game.rooms) Game.rooms[n].visual.text('{name} ' + Game.time, 2, 2); Game.map.visual.text('{name} map', new RoomPosition(3, 3, '{}'));",
+            rooms[0]
+        );
+        let code = json::parse(&format!(r#"{{"branch":"default","modules":{{"main":"{main}"}}}}"#)).unwrap().to_json_string();
+        assert_eq!(server.api("POST", "/api/user/code", &token, &code).0, 200);
+        let spawn = tiles.iter().find(|body| server.api("POST", "/api/game/place-spawn", &token, body).0 == 200);
+        let room = json::parse(spawn.expect("no place for a spawn")).unwrap().get("room").unwrap().as_str().unwrap().to_string();
+        let (_, me) = server.api("GET", "/api/auth/me", &token, "");
+        (token, me.get("_id").unwrap().as_str().unwrap().to_string(), room)
+    };
+    let (alice, bob) = (player("alice"), player("bob"));
+    let map = |id: &str| format!("mapVisual:{id}");
+    let room = format!("room:{}", alice.2);
+    let follow = |who: &(String, String, String)| Client::new(&server, &who.0, &[room.clone(), map(&alice.1), map(&bob.1)]);
+    let (mut of_alice, mut of_bob) = (follow(&alice), follow(&bob));
+
+    let drawn = |messages: &[Json]| -> Vec<String> {
+        messages.iter().filter_map(|m| m.get("visual")?.as_str().map(String::from)).collect()
+    };
+    let has = |texts: &[String], part: &str| texts.iter().any(|t| t.contains(part));
+    let messages = of_alice.hear_on(&room, 200);
+    let texts = drawn(&messages);
+    assert!(has(&texts, r#"{"t":"t","text":"alice all","x":1,"y":1}"#), "{:?}", messages.last());
+    assert!(!has(&texts, "bob"));
+    // The time in the drawing is the tick the bot saw; the message comes with the one after it.
+    let of_tick = |m: &Json| {
+        let time = m.get("gameTime")?.as_f64()?;
+        m.get("visual")?.as_str()?.contains(&format!(r#""text":"alice {}""#, time - 1.0)).then_some(())
+    };
+    assert!(messages.iter().any(|m| of_tick(m).is_some()), "{:?}", messages.last());
+    let told: Vec<Json> = of_alice.hear_on(&map(&alice.1), 20);
+    assert!(told.iter().any(|m| m.as_str().is_some_and(|t| t.contains("alice map") && !t.contains("bob"))), "{told:?}");
+
+    let texts = drawn(&of_bob.hear_on(&room, 200));
+    assert!(has(&texts, "bob all") && !has(&texts, "alice"), "{:?}", texts.last());
+    assert!(of_bob.hear_on(&map(&bob.1), 20).iter().any(|m| m.as_str().is_some_and(|t| t.contains("bob map"))));
+}

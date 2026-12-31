@@ -27,6 +27,8 @@ struct Game {
     world: World,
     engine: TickEngine,
     host: JsHost,
+    /// Where somebody looks at what the bots draw.
+    places: Vec<String>,
 }
 
 fn host(bundle: &str, timeout: Duration) -> JsHost {
@@ -79,14 +81,14 @@ impl Game {
         }
         world.terrain = Arc::new(terrain);
         let _ = world.publish_view();
-        Self { world, engine: TickEngine::new(2, None), host: host(&bundle, timeout) }
+        Self { world, engine: TickEngine::new(2, None), host: host(&bundle, timeout), places: Vec::new() }
     }
 
     fn tick(&mut self) -> HashMap<String, RunOutput> {
         let outs = Mutex::new(HashMap::new());
-        let host = &self.host;
+        let (host, places) = (&self.host, &self.places);
         self.engine.step(&mut self.world, Vec::new(), |w, job| {
-            let out = host.run(w, job);
+            let out = host.run(w, job, places);
             outs.lock().unwrap().insert(out.user_id.clone(), out.clone());
             out
         });
@@ -350,6 +352,74 @@ fn a_bot_that_replaces_the_games_functions_harms_only_itself() {
         // After the first tick its own changes keep the game from starting, so it does no work.
         assert!(if n == 1 { eve.billed_cpu() >= 5 } else { eve.console_error.is_some() }, "{n}: {} {:?}", eve.billed_cpu(), eve.console_error);
     }
+}
+
+#[test]
+fn drawings_come_back_only_for_the_places_somebody_looks_at() {
+    let code = "module.exports.loop = () => {
+        new RoomVisual().text('all', 1, 2);
+        Game.rooms.E1N1.visual.circle(3, 4).text('\u{e9}\u{20ac}', 5, 6);
+        new RoomVisual('W9N9').line(1, 1, 2, 2);
+        Game.map.visual.circle(new RoomPosition(7, 8, 'E1N1'));
+        console.log(Game.rooms.E1N1.visual.export().length);
+        if (Game.time === 4) throw new Error('late');
+        if (Game.time === 5) Game.rooms.E1N1.visual.clear();
+    };";
+    let mut g = Game::new(&[("alice", code), ("bob", COUNTER)]);
+    let out = g.tick().remove("alice").unwrap();
+    assert_eq!(out.console_error, None);
+    assert!(out.visuals.is_empty(), "nobody looks: {:?}", out.visuals);
+
+    g.places = ["", "E1N1", "E2N1", "map", "constructor", "__proto__"].map(String::from).to_vec();
+    let own = "{\"t\":\"c\",\"x\":3,\"y\":4}\n{\"t\":\"t\",\"text\":\"\u{e9}\u{20ac}\",\"x\":5,\"y\":6}\n";
+    let all = "{\"t\":\"t\",\"text\":\"all\",\"x\":1,\"y\":2}\n";
+    let map = "{\"t\":\"c\",\"x\":7,\"y\":8,\"n\":\"E1N1\",\"s\":{}}\n";
+    let drawn = |all_of: &[(&str, &str)]| all_of.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect::<HashMap<_, _>>();
+    for n in 2..=4 {
+        let outs = g.tick();
+        assert_eq!(outs["alice"].visuals, drawn(&[("", all), ("E1N1", own), ("map", map)]), "{n}");
+        assert_eq!(outs["alice"].console_error.is_some(), n == 4, "{:?}", outs["alice"].console_error);
+        assert!(outs["bob"].visuals.is_empty(), "somebody else's drawings");
+    }
+    assert_eq!(g.tick()["alice"].visuals, drawn(&[("", all), ("map", map)]), "cleared");
+}
+
+/// The game allows 500 KB in each room, and somebody can look at many rooms.
+#[test]
+fn drawings_never_cost_a_bot_its_tick() {
+    let code = "module.exports.loop = () => {
+        Object.defineProperty(Object.prototype, 'E3N1', { set() {}, get() { return 'not drawn'; }, configurable: true });
+        for (let i = 1; i <= 60; i++) if (i !== 3) new RoomVisual('E' + i + 'N1').import('\u{20ac}'.repeat(5e5));
+        new RoomVisual('E3N1').text('x', 1, 1);
+        Memory.n = (Memory.n || 0) + 1;
+        console.log('n', Memory.n);
+    };";
+    let mut g = Game::patient(&[("eve", code)]);
+    g.places = (1..=60).map(|i| format!("E{i}N1")).collect();
+    for n in 1..=3 {
+        let out = g.tick().remove("eve").unwrap();
+        assert_eq!((lines(&out), &out.console_error), (vec![format!("n {n}").as_str()], &None));
+        assert_eq!(out.visuals.len(), 11, "1.5 MB each");
+    }
+}
+
+/// The drawings are read after the time of the tick is taken.
+#[test]
+fn a_getter_in_place_of_a_drawing_never_runs() {
+    let code = "module.exports.loop = () => {
+        Object.defineProperty(Object.prototype, 'E1N1', { configurable: true, set() {}, get() {
+            Object.defineProperty(this, 'E1N1', { configurable: true, get() { return 'x'; }, set() {} });
+        } });
+        new RoomVisual('E1N1').text('x', 1, 1);
+        delete Object.prototype.E1N1;
+        console.log('played');
+        Object.defineProperty(Object.prototype, 'value', { configurable: true, get() { return 'its code ran'; } });
+    };";
+    let mut g = Game::new(&[("eve", code)]);
+    g.places = vec!["E1N1".into()];
+    let out = g.tick().remove("eve").unwrap();
+    assert_eq!((lines(&out), &out.console_error), (vec!["played"], &None));
+    assert!(out.visuals.is_empty(), "{:?}", out.visuals);
 }
 
 #[test]

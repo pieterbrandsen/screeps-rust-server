@@ -51,6 +51,10 @@ What came from outside since the bot's last tick goes along: console commands, a
 the API replaced. The commands run after the loop, each one time, and their answers come back with the orders. A bot that calls
 `Game.cpu.halt()` loses that tick and starts afresh in the next.
 
+What a bot draws stays in its process, unless one of its player's clients has that room or the world map open
+(`crates/backend/src/broadcaster.rs::watched_drawings`). Then the bot is asked for those drawings along with the tick and
+hands them over after its time is taken, so looking on costs the player no CPU.
+
 The text of an object is made once and kept with the object (`crates/engine/src/doc.rs::json`), so only what changed is
 written again. The bot still parses all of it.
 
@@ -117,7 +121,8 @@ A full piece of history goes to the history thread, which writes, compresses and
 ## P7: send and wait
 
 Still in the lock, `serve` sends console lines, CPU use and room changes to whoever watches
-(`crates/backend/src/broadcaster.rs::broadcast`). A player's own flags go along with the room, also when only they changed. Then it lets go of the lock and sleeps until the tick rate is reached.
+(`crates/backend/src/broadcaster.rs::broadcast`). A player's own flags go along with the room, also when
+only they changed, and so does what the player's bot drew in this tick. A client that is behind gets no drawings. Then it lets go of the lock and sleeps until the tick rate is reached.
 
 ## Where the time goes
 

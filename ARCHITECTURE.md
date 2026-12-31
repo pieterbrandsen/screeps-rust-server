@@ -103,11 +103,12 @@ game's page and the usual tools work unchanged.
 - `crates/server/src/launcher_api.rs`: names, passwords, lasting tokens and tokens with limited rights (`screepsmod-auth`),
   server numbers, nukes and battles (`screepsmod-admin-utils`).
 - `crates/server/src/channels.rs` and `crates/backend/src/broadcaster.rs`: rooms, the dots of the world map, console, CPU, Memory
-  paths, resources, code and messages over the socket.
+  paths, resources, code and messages over the socket. A player's own drawings (`RoomVisual`, `Game.map.visual`) go along
+  with a room and the world map. The console key `roomVisual:` stays empty: a bot hands over only what a client shows.
 - A player whose document says `codeHidden: true` has code that nobody can read, not even with their login, and a console that
   takes no commands; uploading still works.
-- Not here: more than one branch of code (asking for another is refused), logging in with Steam, GitHub or GitLab, the admin
-  page under `/web`, and what bots draw with `RoomVisual`.
+- Not here: more than one branch of code (asking for another is refused), logging in with Steam, GitHub or GitLab, and the
+  admin page under `/web`.
 
 ## Rules that keep the game right
 

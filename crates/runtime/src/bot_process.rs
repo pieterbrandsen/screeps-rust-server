@@ -156,24 +156,34 @@ fn run_message(run: &RawRun) -> Vec<u8> {
     if let Some(memory) = &run.memory {
         m.js_text(memory);
     }
+    m.number(run.drawings.len() as u64);
+    for (place, text) in &run.drawings {
+        m.bytes(place.as_bytes()).bytes(text.as_bytes());
+    }
     m.0
 }
 
 pub fn read_run_message(message: &[u8]) -> Option<RawRun> {
     let m = &mut PartsReader(message);
-    Some(RawRun {
+    let mut run = RawRun {
         terminated: m.number()? == 1,
         out_of_memory: m.number()? == 1,
         ns_billed: m.number()?,
         error: Some(m.text()?).filter(|e| !e.is_empty()),
         result: m.text()?,
         memory: if m.number()? == 1 { Some(m.js_text()?) } else { None },
-    })
+        drawings: Vec::new(),
+    };
+    for _ in 0..m.number()? {
+        run.drawings.push((m.text()?, m.text()?));
+    }
+    Some(run)
 }
 
 /// The whole life of a bot's process. It ends when the server closes the pipe.
 ///
-/// In: the start, then for each tick the time it may take in milliseconds and the tick data.
+/// In: the start, then for each tick the time it may take in milliseconds, the tick data, and the places of which
+/// somebody wants to see the drawings.
 /// Out: an empty message or an error for the start, then one answer for each tick.
 pub fn main() {
     let (mut stdin, mut stdout) = (io::stdin().lock(), io::stdout().lock());
@@ -186,7 +196,7 @@ pub fn main() {
     // When the computer or the container runs out of memory all the same, a bot goes and not the server.
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     init_v8(1);
-    let (ticks, tick_rx) = channel::<String>();
+    let (ticks, tick_rx) = channel::<(String, Vec<String>)>();
     let (run_tx, runs) = channel::<RawRun>();
     let (ready_tx, ready) = channel();
     // V8 ties an isolate to the stack it was made on, and this one can be large.
@@ -207,7 +217,8 @@ pub fn main() {
     while let Ok(message) = read_message(&mut stdin, MESSAGE_LIMIT) {
         let m = &mut PartsReader(&message);
         let (Some(limit_ms), Some(data)) = (m.number(), m.text()) else { return };
-        if ticks.send(data).is_err() {
+        let Some(places) = m.number().and_then(|n| (0..n).map(|_| m.text()).collect()) else { return };
+        if ticks.send((data, places)).is_err() {
             return;
         }
         let mut run = runs.recv_timeout(Duration::from_millis(limit_ms));
@@ -223,7 +234,7 @@ pub fn main() {
     }
 }
 
-fn run_bot(start: Start, ready: Sender<Result<StopHandle, String>>, ticks: Receiver<String>, runs: Sender<RawRun>) {
+fn run_bot(start: Start, ready: Sender<Result<StopHandle, String>>, ticks: Receiver<(String, Vec<String>)>, runs: Sender<RawRun>) {
     let bot = BotStart {
         code: &start.code,
         shard_name: &start.shard_name,
@@ -244,8 +255,8 @@ fn run_bot(start: Start, ready: Sender<Result<StopHandle, String>>, ticks: Recei
     if ready.send(Ok(runner.stop_handle())).is_err() {
         return;
     }
-    while let Ok(data) = ticks.recv() {
-        if runs.send(runner.run_raw(&data)).is_err() {
+    while let Ok((data, places)) = ticks.recv() {
+        if runs.send(runner.run_raw(&data, &places)).is_err() {
             return;
         }
     }
@@ -264,6 +275,7 @@ mod tests {
             error: Some("oops".into()),
             result: "{\"é\":1}".into(),
             memory: Some(JsStr::from_utf16(vec![0x20ac, 0xd800, 0x41])),
+            drawings: vec![("".into(), "{\"t\":\"é\"}\n".into()), ("map".into(), "x".into())],
         };
         let message = run_message(&run);
         assert_eq!(read_run_message(&message), Some(run));

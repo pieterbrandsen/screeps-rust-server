@@ -523,12 +523,24 @@ globalThis.__krebs_set_code = function(modulesObj, ts) {
     _userCodeTs = ts;
 };
 
+// What the bot drew in its last tick: one text for each room, for all rooms ('') and for the world map ('map').
+let _drawn;
+const _ownProperty = Object.getOwnPropertyDescriptor;
+const _hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+// Asked only about what a client shows, after the time of the tick is taken. So nothing here may run the player's code,
+// also not when a bot made its drawing a property with a getter.
+globalThis.__krebs_drawn_in = function(place) {
+    const text = _drawn && _ownProperty(_drawn, place);
+    return text && _hasOwn(text, 'value') ? text.value : undefined;
+};
+
 let _market;
 globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
     if (lastTickCounted) {
         if (_unsavedMemoryStr !== undefined) _savedMemoryStr = _unsavedMemoryStr;
         for (const id in _unsavedSegments) _savedSegments[id] = _unsavedSegments[id];
     }
+    _drawn = undefined;
     const t0 = __krebs_cpu_ns();
     const data = typeof dataInput === 'string' ? _origJsonParse(dataInput) : dataInput;
     if (data.outsideMemory !== undefined) _savedMemoryStr = data.outsideMemory || '{}';
@@ -614,6 +626,7 @@ globalThis.__krebs_run_tick = function(dataInput, lastTickCounted) {
         errStr = errStr || String((e && e.stack) || e);
     }
     const msgs = _fakeConsole.getMessages(data.user._id) || [];
+    _drawn = _fakeConsole.getVisual(data.user._id);
     const out = {
         intents: intents.list,
         intentsCpu: intents.cpu,

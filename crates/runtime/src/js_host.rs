@@ -142,8 +142,8 @@ impl JsHost {
         self.start(&job, Arc::new(WorldFacts::of(&world))).map(drop)
     }
 
-    /// Runs one player's tick. Whatever the bot does, this returns.
-    pub fn run(&self, world: &World, job: &RunJob) -> RunOutput {
+    /// Runs one player's tick. Whatever the bot does, this returns. What it drew comes back only for `places`.
+    pub fn run(&self, world: &World, job: &RunJob, places: &[String]) -> RunOutput {
         let mut out = RunOutput {
             user_id: job.user_id.clone(),
             runner_mode: job.runner_mode.clone(),
@@ -185,7 +185,10 @@ impl JsHost {
         let has_market = bot.market.take().is_some_and(|m| Arc::ptr_eq(&m, &market));
         let data = build_runtime_data_json(world, &job.user_id, if has_market { "" } else { &market });
         let mut message = Parts::default();
-        message.number(limit.as_millis() as u64).bytes(data.as_bytes());
+        message.number(limit.as_millis() as u64).bytes(data.as_bytes()).number(places.len() as u64);
+        for place in places {
+            message.bytes(place.as_bytes());
+        }
         let run = bot.ask(message.0, limit + STOP_GRACE).and_then(|a| read_run_message(&a).ok_or(RecvTimeoutError::Disconnected));
         match run {
             Ok(run) if run.out_of_memory => {
@@ -198,9 +201,10 @@ impl JsHost {
                 out.console_error = Some(TIMED_OUT.into());
                 out.timed_out = true;
             }
-            Ok(run) => {
+            Ok(mut run) => {
                 // After a run that failed nobody knows how far the bot came with what it was sent.
                 bot.market = run.error.is_none().then_some(market);
+                let drawings = std::mem::take(&mut run.drawings);
                 let (intents, stats) = read_run(run);
                 if stats.halted {
                     // The game drops everything of such a tick, and the next one starts the bot afresh.
@@ -216,6 +220,7 @@ impl JsHost {
                 let shared = stats.inter_shard_memory.filter(|s| s.len() <= INTER_SHARD_BYTES);
                 out.inter_shard_memory = shared.as_deref().map(JsStr::from_utf8);
                 out.console_log = stats.logs;
+                out.visuals = drawings.into_iter().collect();
                 out.cpu_used_clean_ms = (stats.ns_billed / 1e6).min(TICK_LIMIT_MS as f64);
             }
             Err(RecvTimeoutError::Timeout) if hurried => {
