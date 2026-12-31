@@ -100,6 +100,8 @@ mod imp {
         /// Set from outside to end the run of this thread's bot.
         static TL_STOP: RefCell<Arc<AtomicBool>> = RefCell::default();
         static TL_LOOP_START: Cell<u64> = const { Cell::new(0) };
+        /// The memory this thread's bot was given, in bytes.
+        static TL_HEAP_LIMIT: Cell<usize> = const { Cell::new(0) };
         static TL_TERRAIN: RefCell<Arc<PfTerrain>> = RefCell::new(Arc::new(PfTerrain::new()));
     }
 
@@ -124,6 +126,34 @@ mod imp {
             v8::V8::initialize_platform(platform);
             v8::V8::initialize();
         });
+    }
+
+    /// `Game.cpu.getHeapStatistics()`, with every number `isolated-vm` gives on the official server. V8's own limit has
+    /// room on top of what the bot was given, and like there that is left out.
+    fn cb_heap_statistics(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+        let mut heap = v8::HeapStatistics::default();
+        scope.get_heap_statistics(&mut heap);
+        let given = TL_HEAP_LIMIT.with(Cell::get);
+        let extra = heap.heap_size_limit() as f64 - given as f64;
+        let numbers = [
+            ("total_heap_size", heap.total_heap_size() as f64),
+            ("total_heap_size_executable", heap.total_heap_size_executable() as f64),
+            ("total_physical_size", heap.total_physical_size() as f64),
+            ("total_available_size", heap.total_available_size() as f64 - extra),
+            ("used_heap_size", heap.used_heap_size() as f64),
+            ("heap_size_limit", given as f64),
+            ("malloced_memory", heap.malloced_memory() as f64),
+            ("peak_malloced_memory", heap.peak_malloced_memory() as f64),
+            ("does_zap_garbage", heap.does_zap_garbage() as f64),
+            ("externally_allocated_size", heap.external_memory() as f64),
+        ];
+        let result = v8::Object::new(scope);
+        for (name, number) in numbers {
+            let key = v8::String::new(scope, name).unwrap();
+            let value = v8::Number::new(scope, number);
+            result.create_data_property(scope, key.into(), value.into());
+        }
+        rv.set(result.into());
     }
 
     fn cb_cpu_ns(
@@ -514,6 +544,7 @@ mod imp {
         drawn_fn: v8::Global<v8::Function>,
         pf_terrain: Arc<PfTerrain>,
         shard_name: String,
+        heap_limit_bytes: usize,
         heap_guard: Box<HeapGuard>,
         stop_asked: Arc<AtomicBool>,
         /// Whether the last tick counted, so that what it saved is saved.
@@ -580,6 +611,8 @@ mod imp {
                 let global_tmpl = v8::ObjectTemplate::new(hs);
                 let k_cpu = v8::String::new(hs, "__krebs_cpu_ns").unwrap();
                 global_tmpl.set(k_cpu.into(), v8::FunctionTemplate::new(hs, cb_cpu_ns).into());
+                let k_heap = v8::String::new(hs, "__krebs_heap_statistics").unwrap();
+                global_tmpl.set(k_heap.into(), v8::FunctionTemplate::new(hs, cb_heap_statistics).into());
                 let k_started = v8::String::new(hs, "__krebs_loop_started").unwrap();
                 global_tmpl.set(k_started.into(), v8::FunctionTemplate::new(hs, cb_loop_started).into());
                 let k_b64 = v8::String::new(hs, "__krebs_b64_decode").unwrap();
@@ -676,6 +709,7 @@ mod imp {
                 drawn_fn,
                 pf_terrain,
                 shard_name: shard_name.to_string(),
+                heap_limit_bytes: bot.heap_limit_bytes,
                 heap_guard,
                 stop_asked: Arc::default(),
                 accepted: true,
@@ -751,6 +785,7 @@ mod imp {
             self.stop_asked.store(false, Ordering::Relaxed);
             TL_STOP.with(|s| *s.borrow_mut() = self.stop_asked.clone());
             TL_LOOP_START.with(|t| t.set(0));
+            TL_HEAP_LIMIT.with(|t| t.set(self.heap_limit_bytes));
             let run_start = util::sys::thread_cpu_time_ns();
             let mut run_end = None;
 
