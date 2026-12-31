@@ -971,7 +971,10 @@ mod tests {
     fn a_badge_is_kept_and_a_wrong_one_is_refused() {
         let (state, _, token) = settled();
         let badge = r##"{"badge":{"type":5,"color1":"#ff0000","color2":"#00ff00","color3":"#0000ff","param":10,"flip":true}}"##;
+        let own = |token: &str| get(&state, "/api/auth/me", token).get("badge").cloned();
+        assert!(own(&token).is_none());
         assert_eq!(refusal(&post(&state, "/api/user/badge", &token, badge)), "");
+        assert_eq!(own(&token).and_then(|b| b.get("type").and_then(Json::as_f64)), Some(5.0), "the client asks a player without one to make it");
         let found = get(&state, "/api/user/find?username=alice", "");
         assert_eq!(found.get("user").and_then(|u| u.get("badge")).and_then(|b| b.get("type")).and_then(Json::as_f64), Some(5.0));
         for wrong in [badge.replace("\"type\":5", "\"type\":25"), badge.replace("#ff0000", "red"), badge.replace(":10", ":101")] {

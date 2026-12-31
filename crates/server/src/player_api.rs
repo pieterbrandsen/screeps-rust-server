@@ -262,7 +262,13 @@ fn me(world: &World, user_id: &str) -> Answer {
     json::write_json_string(&mut out, user_id);
     out.push_str(r#","username":"#);
     json::write_json_string(&mut out, &user.username);
-    out.push_str(&format!(r#","cpu":{},"gcl":{},"password":true}}"#, user.cpu, user.gcl));
+    out.push_str(&format!(r#","cpu":{},"gcl":{},"password":true"#, user.cpu, user.gcl));
+    // Without it the client asks the player to make a badge.
+    if let Some(badge) = &user.badge {
+        out.push_str(r#","badge":"#);
+        out.push_str(&badge.to_json_string());
+    }
+    out.push('}');
     Ok(HttpResponse::json(200, out))
 }
 
