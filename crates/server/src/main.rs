@@ -40,6 +40,7 @@ mod lane_rules;
 mod launcher_api;
 mod player_api;
 mod shared;
+mod sign_in_key;
 mod tools_api;
 
 use shared::Shared;
@@ -447,8 +448,10 @@ fn cmd_serve(args: &[String]) {
         std::process::exit(2);
     });
 
-    let mut secret = vec![0u8; 32];
-    let _ = util::sys::os_random_bytes(&mut secret);
+    let secret = sign_in_key::of(data_dir.as_deref(), is_saved).unwrap_or_else(|e| {
+        eprintln!("error: no key for the players' sign-ins: {e}");
+        std::process::exit(2);
+    });
 
     let cli_cfg = cfg.cli_cfg.clone();
     let start_cli_tcp = config_path.is_some();

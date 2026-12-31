@@ -162,6 +162,9 @@ fn a_stopped_server_goes_on_where_it_was() {
     let server = Server::start(&dir.0, 0);
     let started_at = server.time();
     assert!(started_at >= stopped_after, "tick {started_at} after {stopped_after}");
+    // Nobody has to sign in again.
+    assert_eq!(server.api("GET", "/api/user/code", &token, "").0, 200);
+    assert_eq!(server.api("GET", "/api/user/code", &format!("{token}x"), "").0, 401);
     let login = r#"{"email":"alice","password":"secret"}"#;
     let (status, answer) = server.api("POST", "/api/auth/signin", "", login);
     assert_eq!(status, 200, "{answer:?}");

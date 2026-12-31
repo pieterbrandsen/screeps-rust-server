@@ -146,6 +146,8 @@ All of it is in the `data` folder. Without one, everything is gone when the serv
   on `system.save()` in the console, and when it stops. The tick only takes a cheap copy
   (`crates/engine/src/persist.rs::Checkpoint`); another thread writes it. A server that is killed loses what came after its last
   save. A pause and a pace set on the console are part of it. With a saved world, `world.original` is not read again.
+- **The key of the players' sign-ins**, in `sign-in.key` (`crates/server/src/sign_in_key.rs::of`), so that nobody has to sign in again. A new
+  world gets a new key. Whoever reads it can act as any player, so do not hand it out with a copy of the world.
 - When neither save can be read the server does not start, so that no new world is written over them.
 - **Room history**, in `room-history/<room>/<first tick>.json.gz` (`crates/modlist/src/builtins.rs::HistoryStore`), until it is
   `keepTicks` old. The first tick of a file shows the whole room and later ticks show what changed. It is read at
