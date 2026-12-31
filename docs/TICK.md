@@ -54,6 +54,15 @@ the API replaced. The commands run after the loop, each one time, and their answ
 The text of an object is made once and kept with the object (`crates/engine/src/doc.rs::json`), so only what changed is
 written again. The bot still parses all of it.
 
+The orders and the history of the market are the same for every bot, and can be more than half of what one is given. Their
+text is made once for all (`crates/runtime/src/v8_host.rs::MarketText`) and sent only when it changed; the bot keeps what
+it has. A bot that starts afresh, or whose last tick failed, is sent all of it. The official code hands out copies only, so
+what a bot does to an order is gone in the next tick. Its own orders and its transactions go along every tick.
+
+`Game` is made anew each tick by the official code, which `tools/bundle-api.js` changes in three places where a bot cannot
+notice it: the lists of what stands on each tile are emptied and used again, the list of all rooms is parsed once, and a
+module finds the others it asks for only once.
+
 **A Rust bot** implements `crates/runtime/src/lib.rs::NativeBot`. It reads the world in place through
 `crates/runtime/src/lib.rs::BotView` and hands back orders: no text, no process, no `Game`. Such a bot is compiled into the
 server; `serve` only knows the starter bot.
@@ -111,20 +120,25 @@ Still in the lock, `serve` sends console lines, CPU use and room changes to whoe
 Measured on eight efficiency cores of a home server (`dist-fast` build), in thousandths of a millisecond (us). Compare the
 columns, not the numbers with another computer.
 
-**One JavaScript bot, one room, 1,500 ticks: 3,100 us a tick.** The bot is a large one, at the start of its game.
+**One JavaScript bot, one room, 1,500 ticks: 40,000 us a tick.** The bot is Overmind, a heavy one, at the start of its
+game. The computer was busy with other work, so only the parts say something.
 
 | Step | us | Part |
 |---|---|---|
-| The bot's own code | 2,190 | 70% |
-| Build `Game` | 440 | 14% |
-| Write `Memory` and the orders | 155 | 5% |
-| P3 rooms | 120 | 4% |
-| Parse what the player sees | 52 | 2% |
-| Write what the player sees | 38 | 1% |
-| Read the orders back | 30 | 1% |
-| P2, P4, P5 and P6 together | 47 | 2% |
+| The bot's own code | 37,300 | 93% |
+| Build `Game` | 1,140 | 3% |
+| Write `Memory` and the orders | 460 | 1% |
+| P3 rooms | 455 | 1% |
+| Parse what the player sees | 240 | 1% |
+| Read the orders back | 130 | below 1% |
+| Write what the player sees | 115 | below 1% |
+| P2, P4, P5 and P6 together | 175 | below 1% |
 
-This benchmark runs V8 in the same process. In `serve` the two pipes come on top.
+This benchmark runs V8 in the same process, and has no market. In `serve` the two pipes come on top.
+
+**Seven JavaScript bots in `serve`, a saved game with 476 creeps at tick 64,300: 255 ms of CPU a tick** (253 to 258 in three
+runs, on the same busy computer). With the market sent whole every tick and `Game` made of nothing but new parts, the same
+300 ticks took 333 to 338 ms at the same moment.
 
 **One Rust bot, everything that `serve` keeps** (`multiroom_bench served`, two creeps a room):
 
@@ -146,12 +160,13 @@ Largest first, for each kind of bot.
 
 **JavaScript bots**
 
-1. **The bot's own code (70%).** Only the bot can change this much. V8 settings help a little: `--max-semi-space-size=64` in
-   `KREBS_V8_FLAGS` took 7% less CPU with five bots, but twice the memory (2.0 GB in place of 1.1 GB). Compiling lazily,
-   the baseline compiler and a single thread for clean-up gave nothing that beats the noise.
-2. **Keep `Game` between ticks (up to 17%).** Every tick the bot parses all it sees and builds every object anew. Sending
-   only what changed, and keeping the rest, saves most of the parsing and part of the building. The official API makes new
-   objects each tick, so a bot must not be able to tell the difference.
+1. **The bot's own code.** Only the bot can change this much. A larger young part of V8's
+   memory (`semiSpaceMb` 64 under `runner`) took about 8% less CPU with seven bots, but 2.7 GB in place of 1.5 GB. It is
+   not the default: the size is fixed when a bot starts, so a game that players join later can run out of memory, and then
+   bots are ended. Compiling lazily, the baseline compiler and a single thread for clean-up gave nothing that beats the noise.
+2. **Send only the objects that changed.** Every tick the bot parses all it sees and builds every object anew. The bot could
+   keep the rest of the data, which saves most of the parsing. The official API makes new objects each tick, so a bot must
+   not be able to tell the difference.
 
 **Rust bots**
 

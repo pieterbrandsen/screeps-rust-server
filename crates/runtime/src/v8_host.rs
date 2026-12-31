@@ -512,6 +512,7 @@ mod imp {
         stop_asked: Arc<AtomicBool>,
         /// Whether the last tick counted, so that what it saved is saved.
         accepted: bool,
+        market: MarketText,
     }
 
     /// Ends the current run of a bot, from any thread.
@@ -670,6 +671,7 @@ mod imp {
                 heap_guard,
                 stop_asked: Arc::default(),
                 accepted: true,
+                market: MarketText::default(),
             })
         }
 
@@ -716,7 +718,7 @@ mod imp {
 
         pub fn run_tick(&mut self, world: &World, user_id: &str) -> (UserIntents, V8TickStats) {
             let t0 = util::sys::thread_cpu_time_ns();
-            let data_json = build_runtime_data_json(world, user_id);
+            let data_json = build_runtime_data_json(world, user_id, &self.market.of(world));
             let ns_build_input = (util::sys::thread_cpu_time_ns() - t0) as f64;
             let run = self.run_raw(&data_json);
             let t0 = util::sys::thread_cpu_time_ns();
@@ -940,23 +942,38 @@ mod imp {
         ids
     }
 
-    /// The market and the player's last transactions, as the official driver hands them to a bot.
-    /// Returns the players they traded with.
-    fn write_trade_json<'a>(world: &'a World, user_id: &str, out: &mut String) -> Vec<&'a str> {
-        let is = |o: &Obj, key: &str, value: &str| o.get(key).and_then(Val::as_str) == Some(value);
-        let mut partners = Vec::new();
-        out.push_str(r#""transactions":{"#);
-        for (name, me, other) in [("outgoing", "sender", "recipient"), ("incoming", "recipient", "sender")] {
-            out.push_str(if name == "incoming" { "]," } else { "" });
-            out.push_str(&format!(r#""{name}":["#));
-            let mine = world.market.transactions.iter().rev().filter(|t| is(t, me, user_id));
-            for (i, sent) in mine.take(engine::constants::MARKET_TRANSACTIONS_KEPT).enumerate() {
-                out.push_str(if i > 0 { "," } else { "" });
-                sent.write_json(out);
-                partners.extend(sent.get(other).and_then(Val::as_str));
+    /// What every bot sees of the market: the orders for sale and the history. It is most of what
+    /// a small bot is given and rarely changes, so the text is the same one until it does.
+    #[derive(Default)]
+    pub struct MarketText {
+        orders: Vec<DocRef>,
+        stats: HashMap<String, Vec<Obj>>,
+        text: Option<Arc<str>>,
+    }
+
+    impl MarketText {
+        pub fn of(&mut self, world: &World) -> Arc<str> {
+            let market = &world.market;
+            let is_same_order = |(a, b): (&DocRef, &DocRef)| Arc::ptr_eq(a, b) || a.obj == b.obj;
+            let is_same = self.orders.len() == market.orders.len()
+                && self.orders.iter().zip(&market.orders).all(is_same_order)
+                && self.stats == market.stats;
+            if let Some(text) = self.text.as_ref().filter(|_| is_same) {
+                return text.clone();
+            }
+            let text = market_json(world);
+            self.orders.clone_from(&market.orders);
+            self.stats.clone_from(&market.stats);
+            // An order that is not for sale leaves the text as it was.
+            match &self.text {
+                Some(old) if **old == *text => old.clone(),
+                _ => self.text.insert(text.into()).clone(),
             }
         }
-        out.push_str(r#"]},"market":{"orders":{"#);
+    }
+
+    fn market_json(world: &World) -> String {
+        let mut out = String::from(r#""orders":{"#);
         let mut by_resource: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
         by_resource.insert("all", Vec::new());
         for order in world.market.orders.iter().filter(|o| o.get("active").and_then(Val::as_bool) == Some(true)) {
@@ -970,7 +987,7 @@ mod imp {
         }
         for (i, (resource, entries)) in by_resource.iter().enumerate() {
             out.push_str(if i > 0 { "," } else { "" });
-            json::write_json_string(out, resource);
+            json::write_json_string(&mut out, resource);
             out.push_str(&format!(":{{{}}}", entries.join(",")));
         }
         out.push_str(r#"},"history":{"all":["#);
@@ -980,10 +997,32 @@ mod imp {
         out.push(']');
         for (resource, stats) in &world.market.stats {
             out.push(',');
-            json::write_json_string(out, resource);
+            json::write_json_string(&mut out, resource);
             out.push_str(&format!(":[{}]", days(stats)));
         }
-        out.push_str(r#"},"myOrders":["#);
+        out.push_str("},");
+        out
+    }
+
+    /// The market and the player's last transactions, as the official driver hands them to a bot.
+    /// Returns the players they traded with.
+    fn write_trade_json<'a>(world: &'a World, user_id: &str, market: &str, out: &mut String) -> Vec<&'a str> {
+        let is = |o: &Obj, key: &str, value: &str| o.get(key).and_then(Val::as_str) == Some(value);
+        let mut partners = Vec::new();
+        out.push_str(r#""transactions":{"#);
+        for (name, me, other) in [("outgoing", "sender", "recipient"), ("incoming", "recipient", "sender")] {
+            out.push_str(if name == "incoming" { "]," } else { "" });
+            out.push_str(&format!(r#""{name}":["#));
+            let mine = world.market.transactions.iter().rev().filter(|t| is(t, me, user_id));
+            for (i, sent) in mine.take(engine::constants::MARKET_TRANSACTIONS_KEPT).enumerate() {
+                out.push_str(if i > 0 { "," } else { "" });
+                sent.write_json(out);
+                partners.extend(sent.get(other).and_then(Val::as_str));
+            }
+        }
+        out.push_str(r#"]},"market":{"#);
+        out.push_str(market);
+        out.push_str(r#""myOrders":["#);
         for (i, order) in world.market.orders.iter().filter(|o| is(&o.obj, "user", user_id)).enumerate() {
             out.push_str(if i > 0 { "," } else { "" });
             out.push_str(order.json());
@@ -1045,7 +1084,8 @@ mod imp {
         }
     }
 
-    pub fn build_runtime_data_json(world: &World, user_id: &str) -> String {
+    /// Everything the player sees. `market` is the `MarketText`, or nothing when the bot still has it.
+    pub fn build_runtime_data_json(world: &World, user_id: &str, market: &str) -> String {
         let u = world.users.get(user_id);
         let (username, cpu, cpu_avail, gcl, power, money) = match u {
             Some(u) => (u.username.as_str(), u.cpu, u.cpu_available, u.gcl, u.power, u.money),
@@ -1112,7 +1152,7 @@ mod imp {
             json::write_json_string(&mut out, log);
         }
         out.push_str("},");
-        let partners = write_trade_json(world, user_id, &mut out);
+        let partners = write_trade_json(world, user_id, market, &mut out);
         out.push_str(r#","users":{"#);
         json::write_json_string(&mut out, user_id);
         out.push_str(r#":{"_id":"#);
@@ -1167,7 +1207,7 @@ mod imp {
                 world.market.orders.push(engine::doc::Doc::new(1, object(&order)));
             }
             world.market.transactions.push(object(r#"{"_id":"t1","time":1,"sender":"u2","recipient":"u1"}"#));
-            let data = json::parse(&build_runtime_data_json(&world, "u1")).unwrap();
+            let data = json::parse(&build_runtime_data_json(&world, "u1", &MarketText::default().of(&world))).unwrap();
             let at = |path: &[&str]| path.iter().try_fold(&data, |j, key| j.get(key)).map(|j| j.to_json_string());
             assert_eq!(at(&["user", "resources", "pixel"]).as_deref(), Some("3"));
             assert_eq!(at(&["userPowerCreeps", "p1", "name"]).as_deref(), Some("\"Op\""));
@@ -1176,6 +1216,38 @@ mod imp {
             assert!(at(&["market", "myOrders"]).unwrap().contains("o1"));
             assert!(at(&["transactions", "incoming"]).unwrap().contains("t1"));
             assert!(at(&["users", "u2"]).is_some(), "the other party has a name");
+        }
+
+        #[test]
+        fn the_market_text_is_made_again_only_when_the_market_changed() {
+            let object = |text: &str| match Val::from_json(&json::parse(text).unwrap()) {
+                Val::Obj(o) => o,
+                _ => unreachable!(),
+            };
+            let order = |price: u32| engine::doc::Doc::new(1, object(&format!(r#"{{"_id":"o1","active":true,"resourceType":"H","price":{price}}}"#)));
+            let mut world = World::new(engine::policy::Policy::default());
+            let mut market = MarketText::default();
+            let mut last = market.of(&world);
+            let mut is_kept = |world: &World| {
+                let now = market.of(world);
+                assert_eq!(*now, *MarketText::default().of(world));
+                let same = Arc::ptr_eq(&now, &last);
+                last = now;
+                same
+            };
+            assert!(is_kept(&world));
+            world.market.orders.push(order(5));
+            assert!(!is_kept(&world) && is_kept(&world));
+            world.market.orders[0] = order(5);
+            assert!(is_kept(&world), "the same order written again");
+            world.market.orders[0] = order(6);
+            assert!(!is_kept(&world), "another price");
+            world.market.stats.insert("H".into(), vec![object(r#"{"volume":1}"#)]);
+            assert!(!is_kept(&world), "another history");
+            world.market.orders.push(engine::doc::Doc::new(2, object(r#"{"_id":"o2","active":false,"resourceType":"H"}"#)));
+            assert!(is_kept(&world), "an inactive order is not for sale");
+            world.market.orders.clear();
+            assert!(!is_kept(&world), "no order left");
         }
 
         #[test]
@@ -1203,7 +1275,7 @@ mod imp {
                 let docs = docs.into_iter().map(|(seq, id, kind, user, more)| engine::doc::Doc::new(seq, object(id, kind, user, more)));
                 world.install_room(std::sync::Arc::new(engine::world::RoomSnapshot::new(room.into(), docs.collect())));
             }
-            let data = json::parse(&build_runtime_data_json(&world, "u1")).unwrap();
+            let data = json::parse(&build_runtime_data_json(&world, "u1", &MarketText::default().of(&world))).unwrap();
             let keys = |key: &str| data.get(key).and_then(|v| v.as_obj()).unwrap().iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>();
             // The site in E3N1 is there, the source beside it is not, because that room is out of sight.
             assert_eq!(keys("roomObjects"), ["s2", "x4", "sa", "s1", "o3", "c6", "c7", "b8", "c9"]);
@@ -1215,7 +1287,7 @@ mod imp {
             let mut world = World::new(engine::policy::Policy::default());
             world.flags.import("u1", "E1N1", "home~1~2~3~4");
             world.flags.import("u2", "E1N1", "theirs~1~2~3~4");
-            let data = json::parse(&build_runtime_data_json(&world, "u1")).unwrap();
+            let data = json::parse(&build_runtime_data_json(&world, "u1", &MarketText::default().of(&world))).unwrap();
             let flags = data.get("flags").and_then(|v| v.as_arr()).unwrap();
             assert_eq!(flags.len(), 1);
             assert_eq!(flags[0].get("room").and_then(|v| v.as_str()), Some("E1N1"));
@@ -1225,4 +1297,4 @@ mod imp {
 }
 
 #[cfg(feature = "v8-runtime")]
-pub use imp::{flags_with_semi_space, build_runtime_data_json, init_v8, read_run, BotStart, StopHandle, V8BotRunner, WorldFacts};
+pub use imp::{flags_with_semi_space, build_runtime_data_json, init_v8, read_run, BotStart, MarketText, StopHandle, V8BotRunner, WorldFacts};
