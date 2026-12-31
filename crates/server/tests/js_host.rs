@@ -29,12 +29,12 @@ struct Game {
     host: JsHost,
 }
 
-fn host(bundle: &str) -> JsHost {
+fn host(bundle: &str, timeout: Duration) -> JsHost {
     JsHost::new(JsHostConfig {
         program: env!("CARGO_BIN_EXE_krebs").into(),
         api_bundle: bundle.into(),
         shard_name: "shard0".into(),
-        timeout: Duration::from_millis(1500),
+        timeout,
         heap_limit_mb: 128,
         semi_space_mb: None,
     })
@@ -43,6 +43,16 @@ fn host(bundle: &str) -> JsHost {
 impl Game {
     /// One room for each player, with their controller and spawn.
     fn new(bots: &[(&str, &str)]) -> Self {
+        Self::with_timeout(bots, Duration::from_millis(1500))
+    }
+
+    /// For what a bot does with its memory: a slow computer may not run out of time first. A bot's
+    /// very first tick has a limit of its own, so slow work belongs in a later one.
+    fn patient(bots: &[(&str, &str)]) -> Self {
+        Self::with_timeout(bots, Duration::from_secs(60))
+    }
+
+    fn with_timeout(bots: &[(&str, &str)], timeout: Duration) -> Self {
         let bundle = std::env::var("KREBS_API_BUNDLE").unwrap_or_else(|_| BUNDLE.into());
         let bundle = std::fs::read_to_string(&bundle)
             .unwrap_or_else(|e| panic!("{bundle}: {e}. Make it with tools/bundle-api.js"));
@@ -69,7 +79,7 @@ impl Game {
         }
         world.terrain = Arc::new(terrain);
         let _ = world.publish_view();
-        Self { world, engine: TickEngine::new(2, None), host: host(&bundle) }
+        Self { world, engine: TickEngine::new(2, None), host: host(&bundle, timeout) }
     }
 
     fn tick(&mut self) -> HashMap<String, RunOutput> {
@@ -412,11 +422,16 @@ fn code_that_needs_long_to_start_waits_for_a_long_start() {
 
 #[test]
 fn uploading_again_does_not_end_the_rest_after_repeated_crashes() {
-    let bomb = "module.exports.loop = () => { const a = []; for (;;) a.push([1]); };";
-    let mut g = Game::new(&[("eve", bomb)]);
-    assert!(g.tick()["eve"].timed_out);
+    let bomb = "module.exports.loop = () => { if (Game.time > 1) { const a = []; for (;;) a.push([1]); } };";
+    let mut g = Game::patient(&[("eve", bomb)]);
+    assert!(!g.tick()["eve"].timed_out);
+    let crash = |g: &mut Game| {
+        let error = g.tick().remove("eve").unwrap().console_error.unwrap_or_default();
+        assert!(error.contains("memory"), "{error}");
+    };
+    crash(&mut g);
     g.set_code("eve", bomb);
-    assert!(g.tick()["eve"].timed_out, "the first new code starts at once");
+    crash(&mut g); // the first new code starts at once
     g.set_code("eve", bomb);
     assert!(!g.tick()["eve"].timed_out, "it rests");
 }
@@ -437,13 +452,14 @@ fn a_tick_that_does_not_count_saves_nothing() {
 
 #[test]
 fn a_binary_module_loaded_again_counts_as_memory() {
-    let mut g = Game::new(&[("eve", "")]);
-    let main = "const keep = []; module.exports.loop = () => { try { for (let i = 0; i < 100; i++) { delete require.cache.lib; keep.push(require('lib')); } console.log('all', keep[0] === keep[1]); } catch (e) { console.log(e.name); } };";
+    let mut g = Game::patient(&[("eve", "")]);
+    let main = "const keep = []; module.exports.loop = () => { if (Game.time < 2) return; try { for (let i = 0; i < 100; i++) { delete require.cache.lib; keep.push(require('lib')); } console.log('all', keep[0] === keep[1]); } catch (e) { console.log(e.name); } };";
     let modules = HashMap::from([
         ("main".to_string(), CodeModule::from(main)),
         ("lib".to_string(), CodeModule::Binary("AAAA".repeat(1 << 20))),
     ]);
     g.world.users.get_mut("eve").unwrap().set_code(modules, 0);
+    g.tick();
     let out = g.tick().remove("eve").unwrap();
     assert!(lines(&out) == ["RangeError"] || lines(&out) == ["all true"], "{:?} {:?}", lines(&out), out.console_error);
 }
@@ -519,7 +535,7 @@ fn an_observer_shows_an_empty_room_too() {
 #[test]
 fn a_server_whose_game_api_is_incomplete_finds_out_before_it_plays() {
     assert_eq!(Game::new(&[]).host.check(), Ok(()));
-    let error = host("throw new Error('API module not found: heap');").check().unwrap_err();
+    let error = host("throw new Error('API module not found: heap');", Duration::from_millis(1500)).check().unwrap_err();
     assert!(error.contains("API module not found: heap"), "{error}");
 }
 
