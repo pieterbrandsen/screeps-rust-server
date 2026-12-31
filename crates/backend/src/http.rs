@@ -4,6 +4,17 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// A player's code is the one thing that may be larger. It leaves room above the limit the server sets on code, so that
+/// code a little over it gets an answer that says so.
+pub const MAX_CODE_BODY_BYTES: usize = 22 * 1024 * 1024;
+
+fn body_limit(method: &str, path: &str) -> usize {
+    if method == "POST" && path == "/api/user/code" {
+        MAX_CODE_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct HttpRequest {
@@ -143,6 +154,7 @@ pub fn read_request(reader: &mut BufReader<&mut TcpStream>) -> std::io::Result<O
         }
     }
 
+    let limit = body_limit(&method, &path);
     let mut body = Vec::new();
     if chunked {
         loop {
@@ -155,7 +167,7 @@ pub fn read_request(reader: &mut BufReader<&mut TcpStream>) -> std::io::Result<O
                 let _ = reader.read_line(&mut line);
                 break;
             }
-            if body.len() + sz > MAX_BODY_BYTES {
+            if body.len() + sz > limit {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "request body too large",
@@ -168,7 +180,7 @@ pub fn read_request(reader: &mut BufReader<&mut TcpStream>) -> std::io::Result<O
             let _ = reader.read_line(&mut line);
         }
     } else if content_length > 0 {
-        if content_length > MAX_BODY_BYTES {
+        if content_length > limit {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "request body too large",
@@ -200,5 +212,42 @@ mod tests {
         assert!(s.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(s.contains("Content-Length: 8\r\n"));
         assert!(s.ends_with(r#"{"ok":1}"#));
+    }
+
+    /// Whether a request with a body of this size is read, sent with its length or in chunks.
+    fn is_read(path: &str, size: usize, chunked: bool) -> bool {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let path = path.to_string();
+        let sender = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            let body = vec![b'x'; size];
+            let head = if chunked { "Transfer-Encoding: chunked".to_string() } else { format!("Content-Length: {size}") };
+            // A refused request is closed while it is still being sent.
+            let _ = write!(stream, "POST {path} HTTP/1.1\r\n{head}\r\n\r\n");
+            if chunked {
+                let _ = write!(stream, "{size:x}\r\n");
+            }
+            let _ = stream.write_all(&body);
+            if chunked {
+                let _ = stream.write_all(b"\r\n0\r\n\r\n");
+            }
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        let read = read_request(&mut BufReader::new(&mut stream));
+        drop(stream);
+        sender.join().unwrap();
+        read.is_ok_and(|r| r.unwrap().body.len() == size)
+    }
+
+    #[test]
+    fn only_code_may_be_larger_than_other_requests() {
+        for chunked in [false, true] {
+            assert!(is_read("/api/user/code", MAX_BODY_BYTES + 1, chunked));
+            assert!(is_read("/api/user/code", MAX_CODE_BODY_BYTES, chunked));
+            assert!(!is_read("/api/user/code", MAX_CODE_BODY_BYTES + 1, chunked));
+            assert!(is_read("/api/user/memory", MAX_BODY_BYTES, chunked));
+            assert!(!is_read("/api/user/memory", MAX_BODY_BYTES + 1, chunked));
+        }
     }
 }

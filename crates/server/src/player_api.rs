@@ -17,8 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use util::hmac::ct_eq;
 use util::json::{self, Json};
 
-/// The official limit on a player's code.
-const CODE_LIMIT_BYTES: usize = 5 * 1024 * 1024;
+/// The most a player's code may be. The official server takes 5 MB.
+const CODE_LIMIT_BYTES: usize = 20 * 1024 * 1024;
 /// Clients send a login and short channel names, nothing longer.
 const SOCKET_FRAME_LIMIT: usize = 4096;
 const PASSWORD_ROUNDS: u32 = 4096;
@@ -293,7 +293,7 @@ fn read_code(world: &World, user_id: &str) -> Answer {
 /// Takes the upload of the usual tools. There is one branch, the active one, whatever they name.
 fn upload_code(req: &HttpRequest, body: Option<&Json>, world: &mut World, user_id: &str) -> Answer {
     if req.body.len() > CODE_LIMIT_BYTES {
-        return Err((413, "code length exceeds 5 MB limit"));
+        return Err((413, "code length exceeds 20 MB limit"));
     }
     let modules = body.and_then(|b| b.get("modules")).ok_or((400, "invalid params"))?;
     let given = modules.as_obj().ok_or((400, "invalid params"))?.len();
@@ -574,6 +574,8 @@ pub mod tests {
         }
         let big = format!(r#"{{"modules":{{"main":"{}"}}}}"#, "x".repeat(CODE_LIMIT_BYTES));
         assert_eq!(ask(&state, "POST", "/api/user/code", &alice, &big).0, 413);
+        let most = format!(r#"{{"modules":{{"main":"{}"}}}}"#, "x".repeat(CODE_LIMIT_BYTES - 100));
+        assert_eq!(ask(&state, "POST", "/api/user/code", &alice, &most).0, 200);
     }
 
     #[test]
