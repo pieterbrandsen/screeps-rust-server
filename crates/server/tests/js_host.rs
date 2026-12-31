@@ -344,12 +344,14 @@ fn a_bot_sees_its_real_memory_use() {
         console.log(Object.keys(after).join());
         console.log(Object.values(after).every(Number.isInteger), after.heap_size_limit / 1024 / 1024);
         console.log(after.used_heap_size - before.used_heap_size > 1.5e7, after.externally_allocated_size - before.externally_allocated_size >= 1 << 24);
+        keep.push(new WebAssembly.Memory({ initial: 1024 }));
+        console.log('wasm', Game.cpu.getHeapStatistics().externally_allocated_size - after.externally_allocated_size < 1 << 20);
         console.log(before.used_heap_size > 1e6, after.total_heap_size >= after.used_heap_size, after.total_available_size > 0, after.total_available_size <= after.heap_size_limit);
     };";
     let mut g = Game::patient(&[("alice", code)]);
     let out = g.tick().remove("alice").unwrap();
     let names = "total_heap_size,total_heap_size_executable,total_physical_size,total_available_size,used_heap_size,heap_size_limit,malloced_memory,peak_malloced_memory,does_zap_garbage,externally_allocated_size";
-    assert_eq!((lines(&out), out.console_error.clone()), (vec![names, "true 128", "true true", "true true true true"], None));
+    assert_eq!((lines(&out), out.console_error.clone()), (vec![names, "true 128", "true true", "wasm true", "true true true true"], None));
 }
 
 #[test]

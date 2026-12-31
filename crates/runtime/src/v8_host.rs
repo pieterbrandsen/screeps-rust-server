@@ -102,6 +102,7 @@ mod imp {
         static TL_LOOP_START: Cell<u64> = const { Cell::new(0) };
         /// The memory this thread's bot was given, in bytes.
         static TL_HEAP_LIMIT: Cell<usize> = const { Cell::new(0) };
+        static TL_BUFFER_BYTES: RefCell<Arc<AtomicUsize>> = RefCell::default();
         static TL_TERRAIN: RefCell<Arc<PfTerrain>> = RefCell::new(Arc::new(PfTerrain::new()));
     }
 
@@ -129,7 +130,8 @@ mod imp {
     }
 
     /// `Game.cpu.getHeapStatistics()`, with every number `isolated-vm` gives on the official server. V8's own limit has
-    /// room on top of what the bot was given, and like there that is left out.
+    /// room on top of what the bot was given, and like there that is left out. The memory of WebAssembly is not in any of
+    /// them, there neither: V8's `external_memory` has it, and a .NET bot that counts it thinks its heap is full.
     fn cb_heap_statistics(scope: &mut v8::HandleScope, _args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
         let mut heap = v8::HeapStatistics::default();
         scope.get_heap_statistics(&mut heap);
@@ -145,7 +147,7 @@ mod imp {
             ("malloced_memory", heap.malloced_memory() as f64),
             ("peak_malloced_memory", heap.peak_malloced_memory() as f64),
             ("does_zap_garbage", heap.does_zap_garbage() as f64),
-            ("externally_allocated_size", heap.external_memory() as f64),
+            ("externally_allocated_size", TL_BUFFER_BYTES.with(|b| b.borrow().load(Ordering::Relaxed)) as f64),
         ];
         let result = v8::Object::new(scope);
         for (name, number) in numbers {
@@ -451,13 +453,13 @@ mod imp {
     /// that asks for more gets the usual `RangeError`.
     struct BufferQuota {
         limit: usize,
-        used: AtomicUsize,
+        used: Arc<AtomicUsize>,
     }
 
     const BUFFER_ALIGN: usize = 16;
 
     impl BufferQuota {
-        fn allocator(limit: usize) -> v8::UniqueRef<v8::Allocator> {
+        fn allocator(limit: usize, used: Arc<AtomicUsize>) -> v8::UniqueRef<v8::Allocator> {
             static VTABLE: v8::RustAllocatorVtable<BufferQuota> = v8::RustAllocatorVtable {
                 allocate: BufferQuota::allocate,
                 allocate_uninitialized: BufferQuota::allocate,
@@ -465,7 +467,7 @@ mod imp {
                 reallocate: BufferQuota::reallocate,
                 drop: BufferQuota::drop,
             };
-            let quota = Box::into_raw(Box::new(BufferQuota { limit, used: AtomicUsize::new(0) }));
+            let quota = Box::into_raw(Box::new(BufferQuota { limit, used }));
             // SAFETY: V8 owns the quota from here and gives it back once, to `drop`.
             unsafe { v8::new_rust_allocator(quota, &VTABLE) }
         }
@@ -546,6 +548,8 @@ mod imp {
         shard_name: String,
         heap_limit_bytes: usize,
         heap_guard: Box<HeapGuard>,
+        /// What its buffers take now, outside its heap.
+        buffer_bytes: Arc<AtomicUsize>,
         stop_asked: Arc<AtomicBool>,
         /// Whether the last tick counted, so that what it saved is saved.
         accepted: bool,
@@ -589,8 +593,9 @@ mod imp {
 
         pub fn start(api_bundle_js: &str, facts: &WorldFacts, bot: &BotStart) -> Result<Self, String> {
             let shard_name = bot.shard_name;
+            let buffer_bytes = Arc::new(AtomicUsize::new(0));
             let mut params = v8::CreateParams::default()
-                .array_buffer_allocator(BufferQuota::allocator(bot.heap_limit_bytes));
+                .array_buffer_allocator(BufferQuota::allocator(bot.heap_limit_bytes, buffer_bytes.clone()));
             // Larger initial heap reduces young-gen scavenge storms on 4+ MB bot bundles.
             params = params.heap_limits(32 * 1024 * 1024, bot.heap_limit_bytes.max(64 * 1024 * 1024));
             let mut isolate = v8::Isolate::new(params);
@@ -711,6 +716,7 @@ mod imp {
                 shard_name: shard_name.to_string(),
                 heap_limit_bytes: bot.heap_limit_bytes,
                 heap_guard,
+                buffer_bytes,
                 stop_asked: Arc::default(),
                 accepted: true,
                 market: MarketText::default(),
@@ -786,6 +792,7 @@ mod imp {
             TL_STOP.with(|s| *s.borrow_mut() = self.stop_asked.clone());
             TL_LOOP_START.with(|t| t.set(0));
             TL_HEAP_LIMIT.with(|t| t.set(self.heap_limit_bytes));
+            TL_BUFFER_BYTES.with(|b| *b.borrow_mut() = self.buffer_bytes.clone());
             let run_start = util::sys::thread_cpu_time_ns();
             let mut run_end = None;
 
