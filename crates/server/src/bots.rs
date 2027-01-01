@@ -2,12 +2,10 @@
 
 use engine::runner::{RunJob, RunOutput};
 use engine::world::World;
-use runtime::native_starter::StarterNativeBot;
-use runtime::{BotRunner, NativeBotRunner};
-
-/// The runner mode of a player who is played by the built-in starter bot.
-#[cfg_attr(not(feature = "v8-runtime"), allow(dead_code))]
-const STARTER_MODE: &str = "native:starter";
+use runtime::native_host::{NativeHost, NATIVE_MODE};
+use runtime::{native_starter, NativeBotKind};
+use std::collections::HashMap;
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 #[cfg_attr(not(feature = "v8-runtime"), allow(dead_code))]
@@ -17,6 +15,8 @@ pub struct BotsConfig {
     pub timeout_ms: u64,
     pub heap_mb: usize,
     pub semi_space_mb: Option<usize>,
+    /// The players who are played by a Rust bot, each with the name of that bot.
+    pub native: HashMap<String, String>,
 }
 
 impl Default for BotsConfig {
@@ -27,18 +27,42 @@ impl Default for BotsConfig {
             timeout_ms: 1500,
             heap_mb: 256,
             semi_space_mb: None,
+            native: HashMap::new(),
         }
     }
 }
 
 pub struct Bots {
+    native: NativeHost,
+    /// The mode of each player in `runner.nativeBots`, by their username.
+    native_modes: HashMap<String, String>,
     #[cfg(feature = "v8-runtime")]
     js: runtime::js_host::JsHost,
 }
 
 impl Bots {
+    /// `kinds` are the Rust bots that came with this program.
+    pub fn new(cfg: &BotsConfig, shard_name: &str, kinds: Vec<NativeBotKind>) -> Result<Self, String> {
+        let native = NativeHost::new(kinds.into_iter().chain([native_starter::kind()]), Duration::from_millis(cfg.timeout_ms))?;
+        for (player, bot) in &cfg.native {
+            let known = native.names();
+            if !known.contains(&bot.as_str()) {
+                return Err(format!("runner.nativeBots.{player}: this server has no bot called {bot}, only {}", known.join(", ")));
+            }
+        }
+        let native_modes = cfg.native.iter().map(|(player, bot)| (player.clone(), format!("{NATIVE_MODE}{bot}"))).collect();
+        #[cfg(feature = "v8-runtime")]
+        return Ok(Self { native, native_modes, js: Self::js_host(cfg, shard_name)? });
+        #[cfg(not(feature = "v8-runtime"))]
+        {
+            let _ = shard_name;
+            eprintln!("warning: built without v8-runtime, so the starter bot plays for everyone who is not in runner.nativeBots");
+            Ok(Self { native, native_modes })
+        }
+    }
+
     #[cfg(feature = "v8-runtime")]
-    pub fn new(cfg: &BotsConfig, shard_name: &str) -> Result<Self, String> {
+    fn js_host(cfg: &BotsConfig, shard_name: &str) -> Result<runtime::js_host::JsHost, String> {
         let mut bundle = std::fs::read_to_string(&cfg.api_bundle).map_err(|e| {
             format!(
                 "cannot read {}: {e}. Make it with tools/bundle-api.js and name it in runner.apiBundle or KREBS_API_BUNDLE",
@@ -55,38 +79,46 @@ impl Bots {
             program: std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?,
             api_bundle: bundle.into(),
             shard_name: shard_name.to_string(),
-            timeout: std::time::Duration::from_millis(cfg.timeout_ms),
+            timeout: Duration::from_millis(cfg.timeout_ms),
             heap_limit_mb: cfg.heap_mb,
             semi_space_mb: cfg.semi_space_mb,
         });
         js.check().map_err(|e| format!("no bot can run with {}: {e}", cfg.api_bundle))?;
-        Ok(Self { js })
+        Ok(js)
     }
 
-    #[cfg(not(feature = "v8-runtime"))]
-    pub fn new(_cfg: &BotsConfig, _shard_name: &str) -> Result<Self, String> {
-        eprintln!("warning: built without v8-runtime, so every player is played by the starter bot");
-        Ok(Self {})
+    /// The settings decide who is played by a Rust bot. A player who is no longer in them goes on with their own code.
+    pub fn before_tick(&self, world: &mut World) {
+        for user in world.users.values_mut() {
+            match self.native_modes.get(&user.username) {
+                Some(mode) if *mode != user.runner_mode => user.runner_mode = mode.clone(),
+                None if user.runner_mode.starts_with(NATIVE_MODE) => user.runner_mode = "strict".into(),
+                _ => {}
+            }
+        }
     }
 
     /// `places` are those of which somebody wants to see what the player draws.
-    #[cfg_attr(not(feature = "v8-runtime"), allow(unused_variables))]
     pub fn run(&self, world: &World, job: &RunJob, places: &[String]) -> RunOutput {
-        #[cfg(feature = "v8-runtime")]
-        if job.runner_mode != STARTER_MODE {
-            return self.js.run(world, job, places);
+        if let Some(bot) = job.runner_mode.strip_prefix(NATIVE_MODE) {
+            return self.native.run(bot, world, job, places);
         }
-        NativeBotRunner::new(StarterNativeBot).run(world, job)
+        #[cfg(feature = "v8-runtime")]
+        return self.js.run(world, job, places);
+        #[cfg(not(feature = "v8-runtime"))]
+        self.native.run(native_starter::NAME, world, job, places)
     }
 
     /// Ends a player's bot, which starts afresh in the next tick.
-    pub fn restart(&self, _user: &str) {
+    pub fn restart(&self, user: &str) {
+        self.native.restart(user);
         #[cfg(feature = "v8-runtime")]
-        self.js.restart(_user);
+        self.js.restart(user);
     }
 
-    pub fn forget_missing(&self, _world: &World) {
+    pub fn forget_missing(&self, world: &World) {
+        self.native.forget_missing(world);
         #[cfg(feature = "v8-runtime")]
-        self.js.forget_missing(_world);
+        self.js.forget_missing(world);
     }
 }

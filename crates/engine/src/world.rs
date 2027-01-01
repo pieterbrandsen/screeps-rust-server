@@ -542,6 +542,11 @@ impl UserState {
 }
 
 impl UserState {
+    /// Whether something plays for this player: their own code, or a bot that is built into the server.
+    pub fn has_bot(&self) -> bool {
+        !self.code_modules.is_empty() || self.runner_mode.starts_with("native:")
+    }
+
     pub fn earn_control(&mut self, amount: f64) {
         self.gcl += amount;
         self.score.control += amount;

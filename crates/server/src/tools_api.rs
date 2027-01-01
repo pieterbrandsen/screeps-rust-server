@@ -7,6 +7,7 @@ use backend::routes::query_param;
 use engine::db;
 use engine::doc::{Obj, Val};
 use engine::world::World;
+use runtime::native_host::NATIVE_MODE;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use util::json::{self, Json};
@@ -93,11 +94,61 @@ pub fn console(body: Option<&Json>, world: &mut World, user: &str) -> Answer {
     queue(world, user, expression, body.and_then(|b| b.get("hidden")) == Some(&Json::Bool(true)))
 }
 
+/// Does to saved Memory what `Memory.a.b = value` does for `a.b`, or `delete` without a value. False where JavaScript would throw.
+fn change(memory: &mut Json, path: &str, value: Option<Json>) -> bool {
+    let (holder, last) = path.rsplit_once('.').unwrap_or(("", path));
+    let mut at = memory;
+    for part in holder.split('.').filter(|_| !holder.is_empty()) {
+        let next = match at {
+            Json::Arr(items) => part.parse::<usize>().ok().and_then(|i| items.get_mut(i)),
+            other => other.get_mut(part),
+        };
+        let Some(next) = next else { return false };
+        at = next;
+    }
+    match (at, value) {
+        (Json::Obj(fields), None) => fields.retain(|(key, _)| key != last),
+        (Json::Obj(fields), Some(value)) => match fields.iter_mut().find(|(key, _)| key == last) {
+            Some((_, old)) => *old = value,
+            None => fields.push((last.to_string(), value)),
+        },
+        (Json::Arr(items), value) => match last.parse::<usize>() {
+            Ok(i) if i < items.len() => items[i] = value.unwrap_or(Json::Null),
+            Ok(i) if i == items.len() => items.extend(value),
+            _ => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// A Rust bot runs no JavaScript, so for its player the server changes what is saved, and the bot is told.
+fn write_saved_memory(body: Option<&Json>, world: &mut World, user: &str) -> Answer {
+    let user = world.users.get_mut(user).ok_or((400, "invalid params"))?;
+    let value = body.and_then(|b| b.get("value")).cloned();
+    let memory = match body.and_then(|b| b.get("path")).and_then(Json::as_str).filter(|p| !p.is_empty()) {
+        Some(path) => {
+            let text = user.memory.to_utf8_lossy();
+            let mut memory = json::parse(if text.is_empty() { "{}" } else { &text }).map_err(|_| (400, "this bot's memory is not JSON"))?;
+            if !change(&mut memory, path, value) {
+                return Err((400, "Incorrect memory path"));
+            }
+            memory
+        }
+        None => value.filter(|v| v.as_obj().is_some()).unwrap_or(Json::Obj(Vec::new())),
+    };
+    user.set_memory(JsStr::from_utf8(&memory.to_json_string()));
+    Ok(ok(Json::Null))
+}
+
 /// `POST /api/user/memory`: the bot's next tick changes its own Memory, as on the official server.
 pub fn write_memory(body: Option<&Json>, world: &mut World, user: &str) -> Answer {
     let value = body.and_then(|b| b.get("value")).map(Json::to_json_string);
     if value.as_ref().is_some_and(|v| v.len() > MEMORY_WRITE_LIMIT) {
         return Err((400, "memory size is too large"));
+    }
+    if world.users.get(user).is_some_and(|u| u.runner_mode.starts_with(NATIVE_MODE)) {
+        return write_saved_memory(body, world, user);
     }
     let expression = match body.and_then(|b| b.get("path")).and_then(Json::as_str).filter(|p| !p.is_empty()) {
         Some(path) => {
@@ -281,7 +332,7 @@ pub fn map_stats(body: Option<&Json>, world: &World) -> Answer {
 
 /// `GET /api/version`
 pub fn version(state: &AppState) -> Json {
-    let players = state.world.users.values().filter(|u| u.active > 0 && u.cpu > 0 && !u.code_modules.is_empty()).count();
+    let players = state.world.users.values().filter(|u| u.active > 0 && u.cpu > 0 && u.has_bot()).count();
     let empty = || Json::Obj(Vec::new());
     object(vec![
         ("ok", Json::Num(1.0)),
@@ -412,6 +463,27 @@ mod tests {
         assert_eq!(answer("nothing"), r#"{"ok":1}"#);
         assert!(answer("a").contains("gz:"));
         assert!(answer("b.c").contains("Incorrect memory path"));
+    }
+
+    #[test]
+    fn memory_of_a_rust_bot_is_changed_where_it_is_saved() {
+        let mut world = World::new(Default::default());
+        let mut user = engine::world::UserState::new("u".into(), "u".into(), 20, 0);
+        (user.runner_mode, user.memory) = ("native:starter".into(), r#"{"a":{"b":[1,2]},"c":3}"#.into());
+        world.users.insert("u".into(), user);
+        let mut write = |body: &str| {
+            let is_done = write_memory(Some(&json::parse(body).unwrap()), &mut world, "u").is_ok();
+            (is_done, world.users["u"].memory.to_utf8_lossy())
+        };
+        let same = |text: &str| (false, text.to_string());
+        let done = |text: &str| (true, text.to_string());
+        assert_eq!(write(r#"{"path":"a.b.1","value":{"x":5}}"#), done(r#"{"a":{"b":[1,{"x":5}]},"c":3}"#));
+        assert_eq!(write(r#"{"path":"c"}"#), done(r#"{"a":{"b":[1,{"x":5}]}}"#));
+        assert_eq!(write(r#"{"path":"new","value":"d"}"#), done(r#"{"a":{"b":[1,{"x":5}]},"new":"d"}"#));
+        assert_eq!(write(r#"{"path":"no.way","value":1}"#), same(r#"{"a":{"b":[1,{"x":5}]},"new":"d"}"#));
+        assert_eq!(write(r#"{"path":"new.way","value":1}"#), same(r#"{"a":{"b":[1,{"x":5}]},"new":"d"}"#));
+        assert_eq!(write(r#"{"path":"","value":{"all":1}}"#), done(r#"{"all":1}"#));
+        assert!(world.users["u"].outside_memory.is_memory_new && world.users["u"].console_commands.is_empty());
     }
 
     #[test]

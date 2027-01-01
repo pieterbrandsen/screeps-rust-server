@@ -10,7 +10,7 @@ pub fn users_to_run(world: &World) -> Vec<RunJob> {
     let mut ids: Vec<String> = world
         .users
         .values()
-        .filter(|u| u.active > 0 && u.cpu > 0 && !u.code_modules.is_empty())
+        .filter(|u| u.active > 0 && u.cpu > 0 && u.has_bot())
         .map(|u| u.id.clone())
         .collect();
     world.policy.order_users(&mut ids);
@@ -50,7 +50,10 @@ pub fn save_run(world: &mut World, out: &RunOutput) {
     if out.wall_reset || out.total_error {
         return;
     }
-    user.outside_memory = Default::default();
+    // Nor what was written from outside.
+    if !out.is_resting {
+        user.outside_memory = Default::default();
+    }
     if let Some(mem) = &out.memory {
         user.memory = mem.clone();
     }
@@ -69,18 +72,22 @@ pub fn save_run(world: &mut World, out: &RunOutput) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use util::jsstr::JsStr;
 
     #[test]
-    fn a_command_waits_for_a_bot_that_rests() {
+    fn a_command_and_new_memory_wait_for_a_bot_that_rests() {
         let mut world = World::new(crate::policy::Policy::default());
         let mut user = crate::world::UserState::new("u".into(), "u".into(), 20, 0);
         user.console_commands.push(("1".into(), false));
+        user.set_memory(JsStr::from_utf8("new"));
         world.users.insert("u".into(), user);
         let mut out = RunOutput { user_id: "u".into(), is_resting: true, ..Default::default() };
         save_run(&mut world, &out);
         assert_eq!(world.users["u"].console_commands.len(), 1);
+        assert!(world.users["u"].outside_memory.is_memory_new);
         out.is_resting = false;
         save_run(&mut world, &out);
         assert!(world.users["u"].console_commands.is_empty());
+        assert!(!world.users["u"].outside_memory.is_memory_new);
     }
 }

@@ -1,0 +1,13 @@
+# A server with a bot in Rust. In a repository of its own this is all there is to it: one dependency, one `main`.
+[package]
+name = "native-bot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# The players who do have JavaScript need V8. Without it the built-in starter bot plays for them.
+v8-runtime = ["server/v8-runtime"]
+
+[dependencies]
+server = { path = "../../crates/server" }

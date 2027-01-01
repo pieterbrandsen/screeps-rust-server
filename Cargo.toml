@@ -8,6 +8,7 @@ members = [
     "crates/backend",
     "crates/modlist",
     "crates/server",
+    "examples/native-bot",
 ]
 
 [workspace.package]

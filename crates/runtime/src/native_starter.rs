@@ -1,18 +1,22 @@
-//! Built-in pure-Rust starter bot (`RunnerMode::Native`) for M1 verification & fast local sims.
+//! The small Rust bot that every server has, for simulations and for a build without V8.
 
-use crate::{BotView, NativeBot};
+use crate::{NativeBot, NativeBotKind, NativeTick};
 use engine::atom;
 use engine::doc::{Obj, Val};
-use engine::intents::UserIntents;
+
+/// The name of this bot in the settings.
+pub const NAME: &str = "starter";
+
+pub fn kind() -> NativeBotKind {
+    NativeBotKind::new(NAME, || StarterNativeBot)
+}
 
 pub struct StarterNativeBot;
 
 impl NativeBot for StarterNativeBot {
-    fn bot_id(&self) -> &'static str {
-        "starter"
-    }
-
-    fn tick(&mut self, view: &BotView<'_>, intents: &mut UserIntents) {
+    fn tick(&mut self, tick: &mut NativeTick<'_>) {
+        let view = tick.view();
+        let intents = &mut tick.intents;
         let rooms = view.visible_rooms();
         for room_name in rooms {
             let Some(snap) = view.room(room_name) else {
