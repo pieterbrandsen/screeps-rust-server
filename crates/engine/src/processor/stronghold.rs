@@ -13,7 +13,9 @@ use crate::processor::rules;
 use crate::processor::scope::*;
 use std::collections::BTreeMap;
 
-/// The room as the core sees it.
+mod targeting;
+
+/// The room as the core sees it. To strongholds of level 4 and 5 only the dangerous enemies are `hostiles`.
 struct Fort {
     core: Thing,
     level: usize,
@@ -63,6 +65,9 @@ pub fn decide(s: &mut Scope, core: &Thing, wishes: &mut Wishes) {
     if !fills_towers && !matches!(behavior.as_str(), "" | "default" | "bunker3") {
         fill_defender(&fort, wishes);
     }
+    if matches!(behavior.as_str(), "bunker4" | "bunker5") {
+        fort.hostiles.retain(targeting::is_dangerous);
+    }
     if matches!(behavior.as_str(), "bunker2" | "bunker3" | "bunker4" | "bunker5") {
         if !truthy(&core.get("population")) {
             let crew = crew(s, &behavior);
@@ -78,7 +83,7 @@ pub fn decide(s: &mut Scope, core: &Thing, wishes: &mut Wishes) {
     }
     if matches!(behavior.as_str(), "bunker4" | "bunker5") {
         maintain(&mut fort, wishes);
-        strike_hardest(s, &fort, wishes);
+        targeting::strike(s, &fort, wishes);
     } else {
         strike_closest(&fort, wishes);
     }
@@ -215,8 +220,7 @@ fn reward(s: &mut Scope, goods: &[(&'static str, f64)], worth: f64, kinds: usize
     let mut so_far = 0.0;
     for (i, at) in order.iter().enumerate() {
         let is_last = i + 1 == order.len();
-        // The official rule prices the last kind as if the goods were not shuffled.
-        let price = if is_last { goods[i].1 } else { goods[*at].1 };
+        let price = goods[*at].1;
         let share = if is_last { 1.0 } else { s.dice() };
         let amount = (share * (worth - so_far) / price).round().max(0.0);
         so_far += amount * price;
@@ -474,25 +478,6 @@ fn expect_nukes(s: &Scope, fort: &Fort) {
 fn strike_closest(fort: &Fort, wishes: &mut Wishes) {
     if let Some(target) = lowest(&fort.hostiles, |c| range(c, &fort.core) as f64) {
         strike(fort, target, &fort.towers, wishes);
-    }
-}
-
-/// Everything aims at the enemy that can be hurt most.
-fn strike_hardest(s: &Scope, fort: &Fort, wishes: &mut Wishes) {
-    let is_loaded = |t: &&Thing| stored(t, "energy") >= TOWER_ENERGY_COST.get();
-    let towers: Vec<Thing> = fort.towers.iter().filter(is_loaded).cloned().collect();
-    let damage = |enemy: &Thing| {
-        let shots = towers.iter().map(|t| super::structures::tower_power(s, t, enemy, TOWER_POWER_ATTACK.get()));
-        let blows = fort.defenders.iter().map(|d| {
-            let reaches = |reach: i32, part: &str, action: &str, power: f64| {
-                if range(d, enemy) <= reach { strength(d, part, action, power) } else { 0.0 }
-            };
-            reaches(3, "ranged_attack", "rangedAttack", RANGED_ATTACK_POWER.get()) + reaches(1, "attack", "attack", ATTACK_POWER.get())
-        });
-        shots.chain(blows).sum::<f64>()
-    };
-    if let Some(target) = lowest(&fort.hostiles, |enemy| -damage(enemy)) {
-        strike(fort, target, &towers, wishes);
     }
 }
 

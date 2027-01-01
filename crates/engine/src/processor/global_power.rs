@@ -43,7 +43,7 @@ pub fn process(world: &mut World, rooms: &mut RoomEdits, orders: &[(String, User
     for id in alive {
         let Some(room) = world.index.object_room.get(&id).cloned() else { continue };
         let Some(creep) = rooms.find(world, &room, &id) else { continue };
-        if tick as f64 >= num(&creep.obj, "ageTime") - 1.0 || num(&creep.obj, "hits") <= 0.0 {
+        if tick as f64 >= num(&creep.obj, "ageTime") - 1.0 || num(&creep.obj, "hits") <= 0.0 || is_nuked(&creep.obj) {
             die(world, rooms, &room, &creep.obj, tick);
         }
     }
@@ -209,7 +209,26 @@ fn suicide(world: &mut World, rooms: &mut RoomEdits, user: &str, order: &Obj, ti
     Some(())
 }
 
+fn is_nuked(creep: &Obj) -> bool {
+    creep.get("killedByNuke").and_then(Val::as_bool) == Some(true)
+}
+
+/// It leaves what it carried in a tombstone, unless a nuke killed it.
 fn die(world: &mut World, rooms: &mut RoomEdits, room: &str, creep: &Obj, tick: u64) {
+    let id = text(creep, "_id").to_string();
+    if !is_nuked(creep) {
+        leave_tombstone(world, rooms, room, creep, tick);
+    }
+    rooms.remove(world, room, &id);
+
+    let ready = world.policy.vclock.now_ms() + POWER_CREEP_SPAWN_COOLDOWN_MS;
+    if let Some(own) = owned(world, text(creep, "user"), "_id", &id) {
+        own.set(atom!("shard"), Val::Null);
+        own.set(atom!("spawnCooldownTime"), Val::Num(ready as f64));
+    }
+}
+
+fn leave_tombstone(world: &mut World, rooms: &mut RoomEdits, room: &str, creep: &Obj, tick: u64) {
     let id = text(creep, "_id").to_string();
     let (x, y) = (num(creep, "x"), num(creep, "y"));
     let mut left: Vec<(Atom, f64)> = Vec::new();
@@ -272,11 +291,4 @@ fn die(world: &mut World, rooms: &mut RoomEdits, room: &str, creep: &Obj, tick: 
     }
     let seq = world.ids.next_seq();
     rooms.put(world, room, Doc::new(seq, tomb));
-    rooms.remove(world, room, &id);
-
-    let ready = world.policy.vclock.now_ms() + POWER_CREEP_SPAWN_COOLDOWN_MS;
-    if let Some(own) = owned(world, text(creep, "user"), "_id", &id) {
-        own.set(atom!("shard"), Val::Null);
-        own.set(atom!("spawnCooldownTime"), Val::Num(ready as f64));
-    }
 }

@@ -171,7 +171,6 @@ fn transfer(
     note: Option<(Atom, Val)>,
     tick: u64,
 ) -> bool {
-    let size = world.meta.width.max(world.meta.height) as i32;
     let Some(source) = terminals.at(world, rooms, from) else { return false };
     let (sender, has) = (text(&source.obj, "user").to_string(), source.stored(resource));
     if !sender.is_empty() && has < amount {
@@ -183,7 +182,7 @@ fn transfer(
     if amount.is_nan() || amount <= 0.0 {
         return false;
     }
-    let range = calc_rooms_distance(from, to, size, true).unwrap_or(0);
+    let range = calc_rooms_distance(from, to).unwrap_or(0);
     let Some(paying) = terminals.at(world, rooms, payer) else { return false };
     let mut cost = calc_transaction_cost(amount, range);
     if paying.ease(tick) != 1.0 {
@@ -329,9 +328,8 @@ fn run_market(
         }
     }
 
-    let size = world.meta.width.max(world.meta.height) as i32;
     let distance =
-        |d: &Deal| calc_rooms_distance(&d.room, text(&orders[d.order].obj, "roomName"), size, true).unwrap_or(i32::MAX);
+        |d: &Deal| calc_rooms_distance(&d.room, text(&orders[d.order].obj, "roomName")).unwrap_or(i32::MAX);
     deals.sort_by_key(distance);
     for deal in deals {
         settle(world, rooms, terminals, &mut orders[deal.order], &deal, tick);

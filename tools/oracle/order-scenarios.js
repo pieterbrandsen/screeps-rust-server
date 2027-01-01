@@ -450,6 +450,49 @@ add('core falls', [controller(8, { user: '2', downgradeTime: T + 4990 }), strong
 add('small core falls', [wild({ reservation: { user: '2', endTime: T + 90 } }), core(0, [25, 25], { hits: 20 }), creep('a', 'owner', [26, 25], '5attack move')], { a: { attack: { id: 'core' } } }, { ticks: 2 });
 add('stronghold collapses', [controller(8, { user: '2', downgradeTime: T + 4990 }), ...fort(3).map(o => Object.assign(o, { effects: [collapse(T + 2)] }))], null, { ticks: 4 });
 
+// Whom strongholds of level 4 and 5 shoot at. Every throw of the dice is 0.5 here, so a pick of three is the second.
+const fighter = (id, pos, parts) => creep(id, 'owner', pos, parts);
+const guards = () => [guard(0, [24, 25], '25attack:UH2O 25move'), guard(1, [25, 24], '25ranged_attack:KHO2 25move')];
+const armed = (level, towers, ...enemies) => [stronghold(level, crew(['boostedDefender', 'coordinated'], ['boostedRanger', 'coordinated'])),
+    ...fort(level).slice(1), ...towers.map((p, i) => ours(tower, 't' + i, p)), ...guards(), ...enemies];
+const both = [[26, 26], [26, 24]];
+const hulk = '20tough:XGHO2 10move 10work 10heal:XLHO2';
+for (const level of [4, 5]) {
+    const siege = (name, towers, ...enemies) => add(`stronghold ${level} ${name}`, armed(level, towers, ...enemies), null, { ticks: 3 });
+    siege('leaves the harmless alone', both, fighter('a', [30, 25], '10move'), fighter('b', [31, 25], 'claim move'), fighter('c', [32, 25], '5carry 5move'));
+    siege('kills the weak one', both, fighter('a', [30, 25], hulk), fighter('b', [33, 25], '5work 5move'), fighter('c', [31, 28], hulk));
+    siege('picks one of three that it can kill', both, fighter('a', [30, 25], '5work 5move'), fighter('b', [33, 25], '5heal 5move'), fighter('c', [31, 28], '5attack 5move'));
+    siege('prefers who is not healed', both, fighter('a', [30, 25], '11work 11move'), fighter('h', [31, 25], '30heal:XLHO2 10move'), fighter('b', [35, 35], '5work 5move'));
+    siege('kills who may be healed', [[26, 26]], fighter('a', [30, 25], '3work 2move'), fighter('h', [31, 25], '30heal:XLHO2 10move'));
+    siege('spreads its fire', both, fighter('a', [28, 25], hulk), fighter('b', [33, 25], hulk));
+    siege('spreads its fire over a crowd', both, fighter('a', [27, 24], hulk), fighter('b', [27, 25], hulk), fighter('c', [27, 23], hulk));
+    siege('has enemies at its walls', both, fighter('a', [23, 25], hulk), fighter('b', [23, 24], hulk), fighter('c', [30, 25], '5work 5move'));
+    siege('has one enemy at its walls', both, fighter('a', [23, 25], hulk), fighter('c', [35, 35], '5work 5move'));
+    siege('without energy', [], fighter('a', [23, 25], hulk), fighter('b', [27, 24], hulk));
+    siege('fears a dead part no more', both, creep('a', 'owner', [30, 25], 'work 5move', { hits: 500, body: [{ type: 'work', hits: 0 }, ...body('5move')] }));
+}
+const weakens = pc('p1', { 11: 1 }), helps = pc('p1', { 1: 1 });
+add('stronghold 4 shoots a power creep that weakens towers', armed(4, both, inRoom(weakens, [30, 25])), null, { powerCreeps: [weakens], ticks: 3 });
+add('stronghold 4 leaves another power creep alone', armed(4, both, inRoom(helps, [30, 25])), null, { powerCreeps: [helps], ticks: 3 });
+
+// ---- what engine 4.4 changed besides ----
+const around = (user, parts = 'move') => [[10, 9], [11, 9], [11, 10], [11, 11], [10, 11], [9, 11], [9, 10], [9, 9]].map((p, i) => creep('e' + i, user, p, parts));
+add('birth past an enemy in safe mode', [controller(3, { safeMode: T + 900 }), spawn('s', [10, 10], busy), baby, ...around('rival')], null, { ticks: 5 });
+add('birth waits for friends in safe mode', [controller(3, { safeMode: T + 900 }), spawn('s', [10, 10], busy), baby, ...around('owner')], null, { ticks: 5 });
+add('birth waits while other sides are open', [controller(3), spawn('s', [10, 10], { spawning: Object.assign({ directions: [1] }, busy.spawning), store: { energy: 300 } }), baby, creep('e', 'rival', [10, 9], 'move')], null, { ticks: 5 });
+add('suicide is the last order', [controller(3), creep('a', 'owner', [39, 40], '2work carry move', { store: { energy: 30 } })], { a: { suicide: {}, upgradeController: { id: 'ctrl' }, signController: { id: 'ctrl', sign: 'late' } } });
+add('nuke kills a power creep', [controller(8), nuke(), inRoom(op, [40, 11])], null, { powerCreeps: [op], ticks: 3 });
+add('withdraw what is not there', [controller(3), creep('a', 'owner', [10, 10], 'carry move'), container('c', [11, 10], { store: { energy: 50 } })], { a: { withdraw: { id: 'c', resourceType: 'H', amount: 5 } } });
+add('withdraw from what has no store', [controller(3), creep('a', 'owner', [10, 10], 'carry move'), road('r', [11, 10])], { a: { withdraw: { id: 'r', resourceType: 'energy', amount: 5 } } });
+// Nineteen rooms away in a world of twenty: it does not go on at the other side.
+const AWAY = 'E20N1';
+const edges = { [AWAY]: plain };
+const wide = [market[0], market[1], terminal('u', [10, 10, AWAY], { user: 'rival', store: { energy: 20000, O: 5000 } }), Object.assign(controller(6), { _id: 'ctrl2', user: 'rival', room: AWAY })];
+const there = (id, more) => order(id, 'rival', 'sell', 'O', 1500, 900, Object.assign({ roomName: AWAY }, more));
+add('send across the whole world', wide, { t: { send: { targetRoomName: AWAY, resourceType: 'H', amount: 1000, description: '' } } }, { terrain: edges });
+add('deal across the whole world', wide, null, Object.assign({ terrain: edges, users: rich, orders: [there('r')] }, globalOrder('deal', { orderId: 'r', amount: 400, targetRoomName: HOME })));
+add('deal in pixels without the money', market, null, Object.assign({ users: { owner: { money: 5000 }, rival: { money: 0, resources: { pixel: 9 } } }, orders: [order('r', 'rival', 'sell', 'pixel', 1500, 9, { roomName: undefined })] }, globalOrder('deal', { orderId: 'r', amount: 4, targetRoomName: '' })));
+
 // ---- what the event log tells ----
 add('heal without a wound', [creep('a', 'owner', [10, 10], 'heal move')], { a: { heal: { id: 'a' } } }, { ticks: 3 });
 add('harvest the last mineral', [controller(6), creep('a', 'owner', [10, 10], '10work carry move'), mineral('m', [11, 10], { mineralAmount: 3 }), extractor('x', [11, 10])], { a: { harvest: { id: 'm' } } });

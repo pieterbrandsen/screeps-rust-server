@@ -416,7 +416,6 @@ impl TickEngine {
 
         let world_ref: &World = world;
         let now_ms = world.policy.vclock.now_ms();
-        let world_size = world.meta.width.max(world.meta.height) as i32;
         let rooms_ref = &world.rooms;
         let terrain_ref = &world.terrain;
         let intents_ref = &room_intents;
@@ -438,7 +437,6 @@ impl TickEngine {
                 rooms: rooms_ref,
                 users: &world_ref.users,
                 now_ms,
-                world_size,
                 novice,
                 protected: novice || is_ahead(&world_ref.meta.respawn_area),
             };

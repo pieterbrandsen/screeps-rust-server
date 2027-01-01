@@ -397,7 +397,7 @@ fn launch_nuke(s: &mut Scope, nuker: &Thing, order: &Obj) {
 fn send(s: &mut Scope, terminal: &Thing, order: &Obj) {
     let (to, resource) = (order_text(order, "targetRoomName"), order_text(order, "resourceType"));
     let amount = order_num(order, "amount");
-    let Some(range) = calc_rooms_distance(s.room, to, s.around.world_size, true) else { return };
+    let Some(range) = calc_rooms_distance(s.room, to) else { return };
     if !rules::is_resource(resource) || !(amount > 0.0 && stored(terminal, resource) >= amount) {
         return;
     }

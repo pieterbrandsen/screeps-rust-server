@@ -104,7 +104,8 @@ Each active room is worked out by itself from its own state of the last tick.
 
 - **Normal path**, `crates/engine/src/processor/room_tick.rs::process_room_m1`: first the game's own creatures decide what they
   want, source keepers and raiders in `crates/engine/src/processor/npc.rs`, strongholds in
-  `crates/engine/src/processor/stronghold.rs::decide`; a room without them skips this. Then room orders, then the orders
+  `crates/engine/src/processor/stronghold.rs::decide`, whose largest two kinds pick what to shoot in
+  `crates/engine/src/processor/stronghold/targeting.rs::strike`; a room without them skips this. Then room orders, then the orders
   to each object in the order in which the bot gave them (`crates/engine/src/intents.rs::ObjectOrders`), then movement (`crates/engine/src/processor/movement.rs`), then the upkeep of every object
   (`crates/engine/src/processor/upkeep.rs::tick_object`). A room that fails keeps its last state.
   A room in which nothing happened sleeps until something in it is due.
@@ -230,8 +231,10 @@ These make a tick look cheaper than on the official server, so keep them in mind
 - The fast path of P3 keeps no event log, so `Room.getEventLog()` is empty there. `serve` does not use that path.
 - An event log is not saved, so a bot misses that of the last tick before a restart.
 
-Three things differ from the official server on purpose:
+The rules are those of the official engine 4.4.4, held to its own answers (`tools/oracle/orders.js`,
+`crates/engine/tests/official_orders.rs`). Four things differ from the official server on purpose:
 
+- Terminals need no terminal nodes: every terminal reaches every other, as before engine 4.4.
 - A raid can come to any room. The official job passes over rooms that are being worked out at that very moment.
 - Deposits appear. In the open source server a missing backslash keeps its job from ever finding a sector, and it never says
   which kind belongs to which highway; here each quarter of a new map has one kind (`crates/engine/src/mapgen.rs`).

@@ -717,6 +717,28 @@ fn a_server_whose_game_api_is_incomplete_finds_out_before_it_plays() {
     assert!(error.contains("API module not found: heap"), "{error}");
 }
 
+/// What engine 4.4 changed in the game's own JavaScript.
+#[test]
+fn a_bot_gets_the_answers_of_engine_4_4() {
+    let code = r#"module.exports.loop = () => {
+        const {controller} = Game.rooms.E1N1, answers = [];
+        // Ten rooms apart, whatever the size of the world.
+        answers.push(Game.market.calcTransactionCost(1000, 'E1N1', 'E11N1'));
+        answers.push(controller.destroy(), Game.spawns.Home.destroy());
+        answers.push(Game.map.hasTerminalConnection('E1N1', 'E11N1'), Game.map.hasTerminalConnection('E1N1', 'sim'));
+        const way = () => JSON.stringify(Game.spawns.Home.pos.findPathTo(40, 30, {ignoreCreeps: true}));
+        const before = way();
+        PathFinder.use(false);
+        answers.push(before === way());
+        console.log(JSON.stringify(answers));
+    };"#;
+    let mut game = Game::new(&[("alice", code)]);
+    let out = &game.tick()["alice"];
+    let said = lines(out);
+    assert!(said.contains(&"[284,-7,0,true,false,true]"), "{said:?}");
+    assert!(said.iter().any(|line| line.contains("`PathFinder.use` is deprecated and has no effect")), "{said:?}");
+}
+
 #[test]
 fn errors_and_broken_code_reach_the_player() {
     let mut g = Game::new(&[("alice", "module.exports.loop = () => { Memory.a = 1; throw new Error('oops'); };"), ("bob", "this is not code")]);
