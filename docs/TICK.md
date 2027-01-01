@@ -4,7 +4,7 @@ What happens between two game times, where the time goes, and what can still be 
 fails when a phase of the tick is missing here or when a name below no longer exists in the code.
 
 ```
-        serve loop (crates/server/src/main.rs), holds the state lock from P0 to P6
+        serve loop (crates/server/src/lib.rs), holds the state lock from P0 to P6
  P0 commands
  P1 bots            one bot per worker, slowest first ---> bot process: parse, build Game, loop, answer
  P2 save and route  one thread
@@ -22,7 +22,8 @@ result does not depend on which worker was first: the same seed and the same bot
 
 Before the tick, `serve` lets waiting requests go first (`crates/server/src/shared.rs::lock_for_tick`), for at most 5 ms.
 A paused game does not get to the tick, unless the console asked for a number of ticks with `system.runTicks`. The rules of
-the lane then set each player's CPU (`crates/server/src/lane_rules.rs::before_tick`), and a new month on the real calendar puts the scores of the last one away
+the lane then set each player's CPU (`crates/server/src/lane_rules.rs::before_tick`), the settings
+who is played by a Rust bot (`crates/server/src/bots.rs::before_tick`), and a new month on the real calendar puts the scores of the last one away
 (`crates/server/src/leaderboard.rs::follow_calendar`).
 
 `crates/engine/src/tick.rs::step` starts the room history afresh when somebody moved the clock, and adds what changed between
@@ -31,7 +32,8 @@ that begins there shows the room as it was before.
 
 ## P1: bots
 
-1. `crates/engine/src/runner/make.rs::users_to_run` lists the players who are active, have CPU and have code.
+1. `crates/engine/src/runner/make.rs::users_to_run` lists the players who are active, have CPU and have code or
+   a Rust bot.
 2. `crates/engine/src/runner/data.rs::build_input` gives each its saved memory and segments.
 3. `crates/server/src/bots.rs::run` picks what plays: JavaScript, or a Rust bot that is built into the server.
 4. `crates/engine/src/tick.rs::run_bots` gives each worker a bot, and the next one when that has ended. The bot that usually
@@ -79,9 +81,16 @@ what a bot does to an order is gone in the next tick. Its own orders and its tra
 A getter such as `creep.my` keeps its answer on the object as `_my`, where a bot can see it. So `Game` asks the same getters in
 the same order as the official code does.
 
-**A Rust bot** implements `crates/runtime/src/lib.rs::NativeBot`. It reads the world in place through
-`crates/runtime/src/lib.rs::BotView` and hands back orders: no text, no process, no `Game`. Such a bot is compiled into the
-server; `serve` only knows the starter bot.
+**A Rust bot** is played by `crates/runtime/src/native_host.rs::NativeHost`, on the worker itself: no text, no process, no `Game`.
+
+1. A bot that still has to pay for a tick that took too long skips this one. Its console commands, and the news that
+   `Memory` was written from outside, wait for it.
+2. The bot of the last tick goes on. There is a new one at the start, after a panic, a halt or a restart from the console, or
+   in another world.
+3. It reads the world in place and gives its orders through `crates/runtime/src/native_host.rs::NativeTick`. Then it answers the console
+   commands. The worker's CPU time is taken around all of this.
+4. A panic ends here. Its tick gives no orders and saves nothing, but is billed. So is a tick that took too long, which is
+   noticed only when the bot returns; until then the whole tick waits (`ARCHITECTURE.md`, "Rust bots").
 
 ## P2: save and route
 
@@ -208,7 +217,6 @@ Largest first, for each kind of bot.
 1. **The fast path in `serve` (40% of the tick with 50 rooms).** It is off because the history and the clients need
    complete objects. It could run and write out only the rooms that someone follows, and the history once per piece.
 2. **P4.** One thread still goes through the objects of each changed room, though only through their `DocFacts`.
-3. **Rust bots that keep something between ticks**, such as paths. `serve` makes the bot anew every tick.
 
 **Both**
 

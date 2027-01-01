@@ -41,7 +41,8 @@ A crate only uses what is left of it. `runtime` and `backend` do not know each o
 | `runtime` | Runs bots, and the JavaScript of the console | the only crate that links V8 (feature `v8-runtime`) |
 | `backend` | HTTP, web sockets, tokens, and who follows which room | no V8, nothing from outside |
 | `modlist` | Extensions that are compiled in, such as room history | |
-| `server` | The `krebs` program: settings, API, console and the loop that runs the ticks | |
+| `server` | The `krebs` program: settings, API, console and the loop that runs the ticks. As a library, for a program with Rust bots of its own | |
+| `examples/native-bot` | Such a program, with a small bot | uses only `server` |
 
 ## The world
 
@@ -72,12 +73,37 @@ A player's `runner_mode` decides. `crates/server/src/bots.rs::run` picks the run
 
 ### Rust bots
 
-- A bot implements `crates/runtime/src/lib.rs::NativeBot`. It gets a `crates/runtime/src/lib.rs::BotView`, which shows only the
-  rooms its player sees, and gives its orders through `crates/runtime/src/lib.rs::IntentEmitter`.
-- It runs in the server's process, on a worker of the tick. There is no text, no copy and no pipe in between. It can also
-  slow down or fill the memory of the whole server, so only run Rust bots you trust.
-- It must be compiled in. `serve` knows one: `crates/runtime/src/native_starter.rs::StarterNativeBot`, as mode
-  `native:starter`. It is made anew for every tick, so it cannot remember anything yet.
+- A bot implements `crates/runtime/src/native_host.rs::NativeBot` and is built into the server. The server itself has only
+  `crates/runtime/src/native_starter.rs::StarterNativeBot`, called `starter`. A program of your own has more: its `main` calls
+  `crates/server/src/lib.rs::run` with a list of `crates/runtime/src/native_host.rs::NativeBotKind`, and is then `krebs` with
+  those bots. `examples/native-bot` is such a program, and needs nothing but the crate `server`.
+- `"runner": {"nativeBots": {"alice": "starter"}}` in the settings lets a bot play for a player. That player needs no
+  code. Who is taken out of the list goes on with their own code after the restart. A name that this server does not know
+  stops it at the start.
+- It runs in the server's process, on a worker of the tick (`crates/runtime/src/native_host.rs::NativeHost`), at the same time as the other
+  bots. There is no text, no copy and no pipe in between. It stays alive from tick to tick.
+- `crates/runtime/src/native_host.rs::NativeTick` is all that a bot has in a tick: the whole `World`, its orders, and what follows.
+  `NativeTick::view` gives a `crates/runtime/src/lib.rs::BotView`, which shows only what the player may know;
+  `crates/runtime/src/lib.rs::IntentEmitter` writes the usual orders. That a bot looks no further is up to the bot.
+
+| What | As for JavaScript | Different |
+|---|---|---|
+| `Memory`, segments, `InterShardMemory` | The same places and limits, so a player can change from one kind to the other. A segment is there from the tick after it was asked for. Making segments public does nothing | Nothing is read, written or copied unless the bot asks. It is told when `Memory` or a segment was changed from outside. The API changes the saved `Memory` itself, which has to be JSON for that |
+| Console | Lines, commands and errors go the same way, with the same limits. A command gets one try, after the tick | The bot says itself what a command does (`NativeBot::command`) |
+| Drawings | The same text, kept only for what somebody looks at | |
+| CPU | The same limit, bucket, tick limit and 0.2 for each order | Making the bot and reading the world count as its time; only the time of its own thread does |
+| A tick that takes too long | Lost, and billed for 500 ms | It cannot be stopped. It is billed for all the time it took, and what the bucket cannot pay costs the next ticks. The bot is told that the tick was lost |
+| A crash | Billed, and the bot starts afresh from what was saved | After a panic that is in the next tick, without a rest. The console says in which line it was |
+
+What the server cannot do for a Rust bot, so only run one that you trust:
+
+- **Stop it.** A bot that never returns stops the whole game, the API and the saving too. After 5 seconds the log names it, and
+  the only way out is to kill the server, which loses what came after the last save.
+- **Survive** a stack overflow, `abort`, a second panic during a panic, or a bot that fills the memory. A program built with
+  `panic = "abort"` ends at every panic.
+- **Count** the time of threads that a bot starts itself, or limit its memory.
+- **Hide** what the player cannot see, or drop a `crates/engine/src/intents.rs::TypedIntent` for the object of another player. It does
+  drop the other orders for those.
 
 ## Threads
 
@@ -87,6 +113,7 @@ A player's `runner_mode` decides. `crates/server/src/bots.rs::run` picks the run
 | `krebs-w0`, `krebs-w1`, ... | Bots in P1 and rooms in P3. `runner.threads`, or one per core that the server may use |
 | `history` | Writes and compresses finished room history |
 | one per save | Writes the saved world |
+| `native-watch` | Names a Rust bot that hangs in the log |
 | `snapshot-drop` | Frees views of the world that nobody needs any more |
 | `http-accept`, and one per connection | API and sockets. They wait for the lock, so between ticks |
 
@@ -159,9 +186,9 @@ All of it is in the `data` folder. Without one, everything is gone when the serv
 
 ## Settings
 
-`krebs serve --config krebs.json`, read by `crates/server/src/main.rs::load_krebs_config`: `http`, `cli`, `data`,
+`krebs serve --config krebs.json`, read by `crates/server/src/lib.rs::load_krebs_config`: `http`, `cli`, `data`,
 `world.original` (a world from an official private server), `engine` (tick rate, history size, time between saves, jobs to leave out) and
-`runner` (threads, time limit, memory per bot, API bundle). `<data>/ucs.json` holds what our own lanes need: the shard's name,
+`runner` (threads, time limit, memory per bot, API bundle, and who is played by a Rust bot). `<data>/ucs.json` holds what our own lanes need: the shard's name,
 the folder of the browser client, history, and the rules in `crates/server/src/lane_rules.rs::LaneRules`. `KREBS_V8_FLAGS` replaces the V8 settings of every bot.
 
 `constants` changes the rules of the game by their official names, such as `{"CREEP_LIFE_TIME": 3000, "CONTROLLER_LEVELS": {"3": 9}}`

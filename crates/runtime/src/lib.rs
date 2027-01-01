@@ -1,4 +1,4 @@
-//! Pluggable per-account runner runtime (`Strict`, `FastJs`, `Native`).
+//! Runs the bots of the players: JavaScript in V8, or Rust that is built into the server.
 //!
 //! ONLY `runtime` (and transitively `server`) may link `v8`.
 
@@ -8,6 +8,8 @@ pub mod doc_reuse;
 pub mod bot_process;
 #[cfg(feature = "v8-runtime")]
 pub mod js_host;
+mod limits;
+pub mod native_host;
 pub mod native_starter;
 pub mod sched;
 pub mod server_isolate;
@@ -15,34 +17,17 @@ pub mod store;
 pub mod typed_view;
 pub mod v8_host;
 
+pub use native_host::{NativeBot, NativeBotKind, NativeTick};
+
+/// Whether this build can play JavaScript bots.
+pub const HAS_V8: bool = cfg!(feature = "v8-runtime");
+
 use engine::intents::UserIntents;
-use engine::runner::{RunJob, RunOutput};
 use engine::world::{RoomSnapshot, RoomTerrain, World};
 use engine::doc::{Atom, Obj, Val};
 use engine::system::{intent_schema, sanitize_intent, UNSUPPORTED_INTENTS};
 use std::sync::Arc;
 use util::json::Json;
-
-/// Per-account execution mode isolated behind `BotRunner`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RunnerMode {
-    /// Default: 1:1 vanilla JS API fidelity, safe against prototype patches.
-    Strict,
-    /// Opt-in for trusted JS/TS bots that do not patch global prototypes or Proxy.
-    FastJs,
-    /// Optional: in-process Rust bot runner (zero V8/JSON/ValueSerializer overhead).
-    Native { bot_id: &'static str },
-}
-
-impl RunnerMode {
-    pub fn as_log_str(&self) -> String {
-        match self {
-            RunnerMode::Strict => "strict".to_string(),
-            RunnerMode::FastJs => "fast_js".to_string(),
-            RunnerMode::Native { bot_id } => format!("native:{bot_id}"),
-        }
-    }
-}
 
 /// CPU metering strategy for bot execution.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,7 +40,7 @@ pub enum CpuMeter {
     Fixed { ms_per_tick: f64 },
 }
 
-/// Safe read-only visibility-scoped view over `World` for `RunnerMode::Native`.
+/// What one player sees of the world, for a bot in Rust.
 pub struct BotView<'a> {
     world: &'a World,
     user_id: &'a str,
@@ -195,7 +180,7 @@ impl<'a> BotView<'a> {
     }
 }
 
-/// Typed ergonomic intent writer over `UserIntents` for `NativeBot` implementations.
+/// Writes the usual orders into `UserIntents`, for a bot in Rust.
 pub struct IntentEmitter<'a> {
     intents: &'a mut UserIntents,
 }
@@ -323,47 +308,6 @@ impl<'a> IntentEmitter<'a> {
             .entry("createConstructionSite".to_string())
             .or_default()
             .push(o);
-    }
-}
-
-/// Unified trait implemented by `Strict`, `FastJs`, and `Native` runners.
-pub trait BotRunner: Send {
-    fn mode(&self) -> RunnerMode;
-    fn run(&mut self, world: &World, job: &RunJob) -> RunOutput;
-}
-
-/// Helper adapter allowing pure-Rust bots to implement `BotRunner` without V8.
-pub trait NativeBot: Send {
-    fn bot_id(&self) -> &'static str;
-    fn tick(&mut self, view: &BotView<'_>, intents: &mut UserIntents);
-}
-
-pub struct NativeBotRunner<B: NativeBot> {
-    bot: B,
-}
-
-impl<B: NativeBot> NativeBotRunner<B> {
-    pub fn new(bot: B) -> Self {
-        Self { bot }
-    }
-}
-
-impl<B: NativeBot> BotRunner for NativeBotRunner<B> {
-    fn mode(&self) -> RunnerMode {
-        RunnerMode::Native {
-            bot_id: self.bot.bot_id(),
-        }
-    }
-
-    fn run(&mut self, world: &World, job: &RunJob) -> RunOutput {
-        let mut out = RunOutput {
-            user_id: job.user_id.clone(),
-            runner_mode: self.mode().as_log_str(),
-            ..Default::default()
-        };
-        let view = BotView::new(world, &job.user_id);
-        self.bot.tick(&view, &mut out.intents);
-        out
     }
 }
 

@@ -6,6 +6,7 @@
 //! fills its memory or crashes costs only its own tick.
 
 use crate::bot_process::{read_message, read_run_message, start_message, write_message, Parts, ANSWER_LIMIT};
+use crate::limits::*;
 use crate::v8_host::{build_runtime_data_json, read_run, BotStart, MarketText, WorldFacts};
 use engine::policy::{Compat, Policy};
 use engine::runner::{CodeBundle, CodeModule, RunInput, RunJob, RunOutput};
@@ -18,21 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use util::jsstr::JsStr;
 
-/// A bot that starts compiles all its code first, which takes seconds for the largest ones.
-const FIRST_RUN: Duration = Duration::from_secs(10);
-/// How many ticks apart one player may have such a start.
-const LONG_START_EVERY: u64 = 100;
 /// How long a stopped bot may take to come to a halt before its process is ended.
 const STOP_GRACE: Duration = Duration::from_millis(500);
 /// Crashes further apart than this have nothing to do with each other.
 const CRASH_MEMORY: u64 = 1000;
-/// The most a tick may cost, as `Game.cpu.tickLimit` says.
-const TICK_LIMIT_MS: i64 = 500;
-const ERROR_CHARS: usize = 10_000;
-/// The official limit on `InterShardMemory`.
-const INTER_SHARD_BYTES: usize = 100 * 1024;
-
-const TIMED_OUT: &str = "Script execution timed out: CPU time limit reached";
 
 #[derive(Clone)]
 pub struct JsHostConfig {
@@ -174,7 +164,7 @@ impl JsHost {
             },
         };
 
-        let mut limit = self.tick_timeout(job);
+        let mut limit = tick_timeout(self.config.timeout, job);
         let mut hurried = std::mem::take(&mut bot.first_run);
         if hurried && job.game_time >= place.long_start_from {
             place.long_start_from = job.game_time + LONG_START_EVERY;
@@ -259,12 +249,6 @@ impl JsHost {
         if let Some(slot) = self.bots.lock().unwrap().remove(user) {
             slot.lock().unwrap().bot = None;
         }
-    }
-
-    /// A player with an empty CPU bucket gets less time, so an endless loop soon costs little.
-    fn tick_timeout(&self, job: &RunJob) -> Duration {
-        let allowed_ms = (job.cpu_limit as i64 + job.cpu_bucket).clamp(20, TICK_LIMIT_MS);
-        self.config.timeout.mul_f64(allowed_ms as f64 / TICK_LIMIT_MS as f64)
     }
 
     fn facts_of(&self, world: &World) -> Arc<WorldFacts> {
