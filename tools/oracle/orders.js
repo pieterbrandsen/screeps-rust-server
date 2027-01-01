@@ -145,6 +145,15 @@ Module._resolveFilename = function (request, ...rest) {
 };
 process.env.DRIVER_MODULE = driverFile;
 
+// Since 4.4.0 the official engine grows terminal nodes, and only terminals that they connect can trade. A world here has
+// none, as on a private server without the season's mod: every terminal reaches every other.
+const network = path.join(root, 'engine/src/terminal-network.js');
+if (fs.existsSync(network)) {
+    require(network).isConnected = () => true;
+    const respawn = path.join(root, 'engine/src/processor/intents/terminal-nodes/respawn.js');
+    require.cache[respawn] = Object.assign(new Module(respawn), { filename: respawn, loaded: true, exports() {} });
+}
+
 const problems = [];
 const print = console.log;
 console.log = (...args) => { if (String(args[0]).startsWith('Error')) problems.push(args.join(' ')); };

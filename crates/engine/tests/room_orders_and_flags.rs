@@ -410,7 +410,7 @@ fn a_creep_waits_inside_while_every_chosen_side_is_taken() {
 }
 
 #[test]
-fn an_enemy_that_closes_in_a_spawn_is_crushed() {
+fn an_enemy_that_closes_in_a_spawn_keeps_the_creep_inside() {
     let wall = |i: usize, x: i32, y: i32| {
         format!(r#"{{"_id":"w{i}","type":"constructedWall","room":"E1N1","x":{x},"y":{y},"hits":1000,"hitsMax":1000}}"#)
     };
@@ -420,11 +420,9 @@ fn an_enemy_that_closes_in_a_spawn_is_crushed() {
     objects.push(SPAWN.to_string());
     let all: Vec<&str> = objects.iter().map(String::as_str).collect();
     let order = r#"{"name":"new","body":["move"]}"#;
-    assert_eq!(born_at(&mut world(2, &all), order), (29.0, 29.0));
-    // With another way out the bot has to wait for the one it chose.
-    let mut w = world(2, &all[1..]);
-    assert_eq!(born_at(&mut w, r#"{"name":"new","body":["move"],"directions":[8]}"#), (30.0, 30.0));
-    assert_eq!(of_type(&w, "creep").len(), 2);
+    let mut w = world(2, &all);
+    assert_eq!(born_at(&mut w, order), (30.0, 30.0));
+    assert_eq!(of_type(&w, "creep").len(), 2, "the enemy lives");
 }
 
 #[test]

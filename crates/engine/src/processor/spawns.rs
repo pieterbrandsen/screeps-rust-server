@@ -196,8 +196,7 @@ pub fn remove_boosts(creep: &Thing) -> bool {
     boosted.map(|p| p.set(atom!("boost"), V::Null)).count() > 0
 }
 
-/// Puts the creep on a free tile beside its spawn. When every side is blocked, one of the enemies
-/// there is crushed.
+/// Puts the creep on a free tile beside its spawn. Enemies block a side, except for the room's owner in safe mode.
 pub fn give_birth(s: &mut Scope, spawn: &Thing, creep: &Thing) -> bool {
     let sides: Vec<u8> = match spawn.get("spawning").get("directions") {
         V::Arr(list) => list.borrow().iter().filter_map(V::as_f64).map(|d| d as u8).collect(),
@@ -205,37 +204,18 @@ pub fn give_birth(s: &mut Scope, spawn: &Thing, creep: &Thing) -> bool {
     };
     let (sx, sy) = pos(spawn);
     let tile = |d: u8| offsets_by_direction(d).map(|(dx, dy)| (sx + dx, sy + dy));
-    let is_free = |s: &Scope, (x, y): (i32, i32), road_opens_wall: bool| {
+    let passes_enemies = s.in_safe_mode() && s.owns_room(spawn);
+    let is_free = |s: &Scope, (x, y): (i32, i32)| {
         let here = s.objects.near(x, y);
+        let is_passed = |o: &Thing| passes_enemies && is_any(o, &["creep", "powerCreep"]) && !same_owner(o, spawn);
         let blocks = |o: &Thing| {
-            is_obstacle_type(&text(o, "type"))
+            is_obstacle_type(&text(o, "type")) && !is_passed(o)
                 || is(o, "constructionSite") && is_obstacle_type(&text(o, "structureType"))
         };
-        let is_wall = s.is_terrain(x, y, TERRAIN_MASK_WALL)
-            && !(road_opens_wall && here.iter().any(|o| is(o, "road")));
+        let is_wall = s.is_terrain(x, y, TERRAIN_MASK_WALL) && !here.iter().any(|o| is(o, "road"));
         !here.iter().any(blocks) && !s.movement.is_tile_busy(x, y) && !is_wall
     };
-    let mut enemy = None;
-    let mut place = None;
-    for at in sides.iter().filter_map(|d| tile(*d)) {
-        if is_free(s, at, true) {
-            place = Some(at);
-            break;
-        }
-        if enemy.is_none() {
-            let here = s.objects.near(at.0, at.1);
-            enemy = here.into_iter().find(|o| is(o, "creep") && !same_owner(o, spawn));
-        }
-    }
-    if let (None, Some(enemy)) = (place, enemy) {
-        let others = (1..=8).filter(|d| !sides.contains(d)).filter_map(tile);
-        if others.into_iter().any(|at| is_free(s, at, false)) {
-            return false;
-        }
-        place = Some(pos(&enemy));
-        s.die(&enemy, CREEP_CORPSE_RATE.get(), None);
-    }
-    let Some((x, y)) = place else { return false };
+    let Some((x, y)) = sides.iter().filter_map(|d| tile(*d)).find(|at| is_free(s, *at)) else { return false };
     put(creep, atom!("x"), x as f64);
     put(creep, atom!("y"), y as f64);
     s.objects.moved(&id_of(creep));

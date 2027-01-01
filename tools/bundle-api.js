@@ -423,6 +423,45 @@ patch('@screeps/engine/src/game/map', [
     }
     const accessibleRooms = roomsList;`],
 ]);
+// What engine 4.4 changed for players, in the files of 4.3.2. Its terminal nodes are left out: a world here has none, so every
+// terminal reaches every other.
+patch('@screeps/engine/src/game/market', [
+    ['utils.calcRoomsDistance(roomName1, roomName2, true)', 'utils.calcRoomsDistance(roomName1, roomName2)'],
+]);
+patch('@screeps/engine/src/game/structures', [
+    ['utils.calcRoomsDistance(data(this.id).room, targetRoomName, true)', 'utils.calcRoomsDistance(data(this.id).room, targetRoomName)'],
+    ["        intents.pushByName('room', 'destroyStructure', {", `        const structure = data(this.id);
+        if(!C.CONSTRUCTION_COST[structure.type] ||
+            (structure.type == C.STRUCTURE_WALL && structure.decayTime && !structure.user)) {
+            return C.ERR_INVALID_TARGET;
+        }
+
+        intents.pushByName('room', 'destroyStructure', {`],
+    ['!(target instanceof globals.Structure) && !(target instanceof globals.StructureSpawn)) {',
+        '!(target instanceof globals.Structure) && !(target instanceof globals.StructureSpawn) ||\n            !C.CONSTRUCTION_COST[target.structureType]) {'],
+]);
+patch('@screeps/engine/src/game/creeps', [
+    ['!(target instanceof globals.Structure) && !(target instanceof globals.StructureSpawn)) {\n            register.assertTargetObject(target);\n            return C.ERR_INVALID_TARGET;\n        }\n        if(!this.pos.inRangeTo(target, 3)',
+        '!(target instanceof globals.Structure) && !(target instanceof globals.StructureSpawn) ||\n            !C.CONSTRUCTION_COST[target.structureType]) {\n            register.assertTargetObject(target);\n            return C.ERR_INVALID_TARGET;\n        }\n        if(!this.pos.inRangeTo(target, 3)'],
+]);
+patch('@screeps/engine/src/game/map', [
+    ['        getRoomLinearDistance(roomName1, roomName2, continuous) {\n', `        getRoomLinearDistance(roomName1, roomName2, continuous) {
+            if(continuous) {
+                register.deprecated('Parameter \`continuous\` of \`Game.map.getRoomLinearDistance\` is deprecated and will be removed. No game mechanic uses the wrapped distance; terminal transfer costs use the distance without it.');
+            }
+`],
+    ['            return driver.getWorldSize();\n        },\n', `            return driver.getWorldSize();
+        },
+
+        hasTerminalConnection(roomName1, roomName2) {
+            return [roomName1, roomName2].every(name => /^[WE]\\d+[NS]\\d+$/.test(name));
+        },
+`],
+]);
+patch('@screeps/engine/src/game/path-finder', [
+    ['`PathFinder.use` is considered deprecated and will be removed soon.', '`PathFinder.use` is deprecated and has no effect. The legacy pathfinder has been removed.'],
+    ['                register._useNewPathFinder = !!isActive;\n', ''],
+]);
 if (mods['@screeps/engine/src/game/console']) {
     mods['@screeps/engine/src/game/console'] = mods['@screeps/engine/src/game/console'].replace(
         'addVisual: {\n            value: sandboxedFunctionWrapper(function(roomName, data) {',

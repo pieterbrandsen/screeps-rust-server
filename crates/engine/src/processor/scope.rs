@@ -30,7 +30,6 @@ pub struct Around<'a> {
     pub rooms: &'a HashMap<String, Arc<RoomSnapshot>>,
     pub users: &'a HashMap<String, UserState>,
     pub now_ms: u64,
-    pub world_size: i32,
     /// The room is a novice area now.
     pub novice: bool,
     /// The room is a novice or respawn area now, where no nuke may land or start.

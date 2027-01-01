@@ -316,7 +316,10 @@ fn explode(s: &mut Scope, nuke: &Thing) {
         let Some(o) = s.objects.get(key.as_str()) else { continue };
         match text(&o, "type").as_str() {
             "creep" => s.die(&o, 0.0, Some(Attack::Nuke)),
-            "powerCreep" => put(&o, atom!("hits"), 0.0),
+            "powerCreep" => {
+                put(&o, atom!("hits"), 0.0);
+                o.set(atom!("killedByNuke"), V::Bool(true));
+            }
             "constructionSite" | "energy" | "tombstone" | "ruin" => s.remove(&o),
             "spawn" if is_busy_spawning(&o) => o.set(atom!("spawning"), V::Null),
             _ => {}

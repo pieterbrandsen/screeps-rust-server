@@ -165,17 +165,11 @@ pub fn get_diff(old_docs: &[DocRef], new_docs: &[DocRef]) -> Obj {
     result
 }
 
-/// Computes `utils.calcRoomsDistance(r1, r2, continuous)`.
-pub fn calc_rooms_distance(room1: &str, room2: &str, world_size: i32, continuous: bool) -> Option<i32> {
+/// How many rooms lie between these two. The world has edges: it does not go on at the other side.
+pub fn calc_rooms_distance(room1: &str, room2: &str) -> Option<i32> {
     let (x1, y1) = room_name_to_xy(room1)?;
     let (x2, y2) = room_name_to_xy(room2)?;
-    let mut dx = (x2 - x1).abs();
-    let mut dy = (y2 - y1).abs();
-    if continuous && world_size > 0 {
-        dx = dx.min(world_size - dx);
-        dy = dy.min(world_size - dy);
-    }
-    Some(dx.max(dy))
+    Some((x2 - x1).abs().max((y2 - y1).abs()))
 }
 
 /// Computes `utils.calcNeededGcl(gclLevel)`.
@@ -194,7 +188,7 @@ mod tests {
         assert_eq!(room_name_to_xy("W0N0"), Some((-1, -1)));
         assert_eq!(room_name_to_xy("E0S0"), Some((0, 0)));
         assert_eq!(get_room_name_from_xy(-8, -4), "W7N3");
-        assert_eq!(calc_rooms_distance("W0N0", "E1N0", 20, false), Some(2));
+        assert_eq!(calc_rooms_distance("W0N0", "E1N0"), Some(2));
         assert_eq!(calc_needed_gcl(1), 0.0);
         assert_eq!(calc_needed_gcl(2), 1_000_000.0);
 

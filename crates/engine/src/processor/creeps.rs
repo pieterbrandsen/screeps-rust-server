@@ -65,7 +65,8 @@ pub fn creep_orders(s: &mut Scope, creep: &Thing, orders: &Orders) {
             "say" => say(s, creep, order),
             "suicide" => {
                 let rate = if owner_of(creep).as_deref() == Some(INVADER) { 0.0 } else { CREEP_CORPSE_RATE.get() };
-                s.die(creep, rate, None);
+                // Nothing comes after it.
+                return s.die(creep, rate, None);
             }
             "claimController" => claim_controller(s, creep, order),
             "upgradeController" => upgrade_controller(s, creep, order),
@@ -150,13 +151,10 @@ pub fn withdraw(s: &mut Scope, creep: &Thing, order: &Obj) {
         return;
     }
     let amount = amount.min(free).min(stored(&target, resource));
-    if amount < 0.0 {
+    if amount <= 0.0 {
         return;
     }
     s.moved_goods(&target, creep, resource, amount);
-    if amount == 0.0 {
-        return;
-    }
     add_stored(creep, resource, amount);
     add_stored(&target, resource, -amount);
     if is(&target, "lab") && resource != "energy" && stored(&target, resource) == 0.0 {
@@ -712,8 +710,7 @@ pub fn tick_creep(s: &mut Scope, creep: &Thing) {
             return s.die(creep, 0.0, None);
         }
     }
-    let damage = num(creep, "_damage");
-    let mut hits = hits_before - (damage - absorbed(creep, damage).round());
+    let mut hits = hits_before - damage_taken(creep, num(creep, "_damage"));
     hits = (hits + num(creep, "_heal")).min(num(creep, "hitsMax"));
     if hits == hits_before {
         return;
@@ -726,6 +723,11 @@ pub fn tick_creep(s: &mut Scope, creep: &Thing) {
     if hits < hits_before {
         s.drop_overflow(creep);
     }
+}
+
+/// What is left of this much damage behind the boosted TOUGH parts.
+pub(super) fn damage_taken(creep: &Node, damage: f64) -> f64 {
+    damage - absorbed(creep, damage).round()
 }
 
 /// Damage that boosted TOUGH parts take away, counted from the front of the body.
